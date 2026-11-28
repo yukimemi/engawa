@@ -9,7 +9,7 @@ license = "MIT"
 crate-type = ["cdylib"]
 
 [dependencies]
-anyhow = "1"
+anyhow = "1.0.105"
 blake3 = "1"
 ed25519-dalek = "3"
 futures-lite = "2"
