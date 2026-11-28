@@ -3,25 +3,17 @@ use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail, ensure};
-use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use ed25519_dalek::{Signer, SigningKey};
 use rusqlite::{Connection, OptionalExtension, params};
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::network::{Cmd, Event};
+use crate::protocol::{
+    Body, DEFAULTS, FRAME, PAGE, POSTS, Packet, Record, Room, SKEW, WEEK, digest, is_hex,
+};
 
-const WEEK: i64 = 7 * 24 * 60 * 60 * 1000;
-const SKEW: i64 = 60_000;
 const PRESENCE: i64 = 90_000;
-const POSTS: usize = 200;
 const ROOMS: usize = 512;
-const FRAME: usize = 3600;
-const PAGE: usize = 20;
-const DEFAULTS: [(&str, &str, bool); 3] = [
-    ("雑談", "lounge", true),
-    ("もくもく", "focus", false),
-    ("質問", "questions", true),
-];
 
 fn now() -> i64 {
     SystemTime::now()
@@ -30,202 +22,10 @@ fn now() -> i64 {
         .as_millis() as i64
 }
 
-fn digest(domain: &'static str, fields: &[&[u8]]) -> blake3::Hash {
-    let mut h = blake3::Hasher::new_derive_key(domain);
-    for field in fields {
-        h.update(&(field.len() as u64).to_be_bytes());
-        h.update(field);
-    }
-    h.finalize()
-}
-
-fn is_hex(s: &str, len: usize) -> bool {
-    s.len() == len
-        && s.bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct Room {
-    id: String,
-    name: String,
-    history: bool,
-}
-
-impl Room {
-    fn new(name: &str, history: bool) -> Result<Self> {
-        ensure!(
-            !name.is_empty()
-                && name.len() <= 96
-                && name.trim() == name
-                && !name.starts_with('#')
-                && !name.chars().any(char::is_control),
-            "部屋名は空白だけにせず、96バイト以内で入力してください"
-        );
-        let builtin = DEFAULTS
-            .iter()
-            .find(|(n, _, h)| *n == name && *h == history);
-        let (kind, key) = builtin.map_or(("custom", name), |(_, slug, _)| ("builtin", *slug));
-        let id = digest(
-            "engawa/v1/room",
-            &[kind.as_bytes(), key.as_bytes(), &[u8::from(history)]],
-        );
-        Ok(Self {
-            id: id.to_hex().to_string(),
-            name: name.into(),
-            history,
-        })
-    }
-
-    fn consistent(&self) -> bool {
-        Self::new(&self.name, self.history).is_ok_and(|r| r.id == self.id)
-    }
-}
-
 struct Listing {
     room: Room,
     pinned: bool,
     seen: Option<i64>,
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
-enum Body {
-    Message { nonce: String, text: String },
-    Withdrawal { signature: String },
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct Record {
-    author: String,
-    stamp: i64,
-    // The original post signature identifies it even when its nonce and text are erased.
-    reference: String,
-    body: Body,
-}
-
-fn valid_text(text: &str) -> bool {
-    !text.trim().is_empty()
-        && text.len() <= 1024
-        && !text
-            .chars()
-            .any(|c| c.is_control() && c != '\n' && c != '\t')
-}
-
-impl Record {
-    fn post_digest(room: &str, stamp: i64, nonce: &str, text: &str) -> blake3::Hash {
-        digest(
-            "engawa/v1/post",
-            &[
-                room.as_bytes(),
-                &stamp.to_be_bytes(),
-                nonce.as_bytes(),
-                text.as_bytes(),
-            ],
-        )
-    }
-
-    fn new(key: &SigningKey, room: &str, stamp: i64, text: &str) -> Result<Self> {
-        ensure!(
-            valid_text(text),
-            "本文は空白だけにせず、1024バイト以内で入力してください"
-        );
-        let mut nonce = [0u8; 16];
-        getrandom::fill(&mut nonce)?;
-        let nonce = hex::encode(nonce);
-        let message = Self::post_digest(room, stamp, &nonce, text);
-        Ok(Self {
-            author: hex::encode(key.verifying_key().to_bytes()),
-            stamp,
-            reference: hex::encode(key.sign(message.as_bytes()).to_bytes()),
-            body: Body::Message {
-                nonce,
-                text: text.into(),
-            },
-        })
-    }
-
-    fn id(&self, room: &str) -> String {
-        digest(
-            "engawa/v1/post-id",
-            &[
-                room.as_bytes(),
-                self.author.as_bytes(),
-                &self.stamp.to_be_bytes(),
-                self.reference.as_bytes(),
-            ],
-        )
-        .to_hex()
-        .to_string()
-    }
-
-    fn erase(&mut self, key: &SigningKey, room: &str) -> Result<()> {
-        ensure!(
-            self.author == hex::encode(key.verifying_key().to_bytes()) && !self.dead(),
-            "このセッションの発言だけ取り消せます"
-        );
-        let proof = digest("engawa/v1/withdraw", &[self.id(room).as_bytes()]);
-        self.body = Body::Withdrawal {
-            signature: hex::encode(key.sign(proof.as_bytes()).to_bytes()),
-        };
-        Ok(())
-    }
-
-    fn dead(&self) -> bool {
-        matches!(self.body, Body::Withdrawal { .. })
-    }
-
-    fn verified(&self, room: &str, oldest: i64, time: i64) -> bool {
-        if self.stamp <= oldest
-            || self.stamp > time + SKEW
-            || !is_hex(&self.author, 64)
-            || !is_hex(&self.reference, 128)
-        {
-            return false;
-        }
-        let mut author = [0; 32];
-        if hex::decode_to_slice(&self.author, &mut author).is_err() {
-            return false;
-        }
-        let Ok(key) = VerifyingKey::from_bytes(&author) else {
-            return false;
-        };
-        let (sig, data) = match &self.body {
-            Body::Message { nonce, text } if valid_text(text) && is_hex(nonce, 32) => (
-                &self.reference,
-                Self::post_digest(room, self.stamp, nonce, text),
-            ),
-            Body::Withdrawal { signature } if is_hex(signature, 128) => (
-                signature,
-                digest("engawa/v1/withdraw", &[self.id(room).as_bytes()]),
-            ),
-            _ => return false,
-        };
-        let mut signature = [0; 64];
-        hex::decode_to_slice(sig, &mut signature).is_ok()
-            && key
-                .verify_strict(data.as_bytes(), &Signature::from_bytes(&signature))
-                .is_ok()
-    }
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-enum Packet {
-    Item(Record),
-    Hello,
-    Offer(Vec<(String, bool)>),
-    Need(Vec<(String, bool)>),
-}
-
-impl Packet {
-    fn encode(&self) -> Result<Vec<u8>> {
-        let bytes = serde_json::to_vec(self)?;
-        ensure!(bytes.len() <= FRAME, "パケットが大きすぎます");
-        Ok(bytes)
-    }
 }
 
 fn field<'a>(data: &'a Value, key: &str) -> Result<&'a str> {
@@ -275,6 +75,7 @@ impl View {
 
 struct Joined {
     room: Room,
+    subscribed: bool,
     key: SigningKey,
     author: String,
     since: i64,
@@ -292,6 +93,7 @@ pub struct Model {
     session: [u8; 32],
     listings: BTreeMap<String, Listing>,
     joined: Option<Joined>,
+    invite_endpoint: Option<(String, String)>,
     status: String,
     version: i64,
 }
@@ -356,6 +158,7 @@ impl Model {
             session,
             listings,
             joined: None,
+            invite_endpoint: None,
             status: "ロビーで参加者を探しています".into(),
             version,
         })
@@ -375,7 +178,18 @@ impl Model {
             .filter(|m| m.stamp > time - WEEK)
             .map(|m| json!({"id": m.id, "text": m.text, "mine": m.mine, "author": m.author}))
             .collect();
-        json!({"rooms": rooms, "room": current, "messages": messages, "status": self.status})
+        let invite = self
+            .joined
+            .as_ref()
+            .filter(|j| j.subscribed)
+            .zip(self.invite_endpoint.as_ref())
+            .map(|(j, (peer, relay))| {
+                json!({
+                    "v": 1, "room": j.room.id, "name": j.room.name, "history": j.room.history,
+                    "peer": peer, "relay": relay,
+                })
+            });
+        json!({"rooms": rooms, "room": current, "messages": messages, "status": self.status, "invite": invite})
     }
 
     fn db(&self, history: bool) -> &Connection {
@@ -440,6 +254,7 @@ impl Model {
             key,
             author,
             room,
+            subscribed: false,
             since: time,
             visible: vec![],
             ephemeral_floor: None,
@@ -654,6 +469,12 @@ impl Model {
         let time = now();
         match event {
             Event::Status(s) => self.status = s,
+            Event::InviteEndpoint(addr) => self.invite_endpoint = addr,
+            Event::Subscribed(id) => {
+                if let Some(j) = self.joined.as_mut() {
+                    j.subscribed = j.room.id == id;
+                }
+            }
             Event::Lobby(bytes) => {
                 if bytes.len() <= 512
                     && let Ok(room) = serde_json::from_slice::<Room>(&bytes)

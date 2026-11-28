@@ -41,7 +41,18 @@
       <section id="welcome" class="panel welcome"><p class="kicker" lang="en">ENGAWA / LOBBY</p><h1>作業の合間に、縁側へ。</h1><p>部屋を選ぶと、そこに居合わせた人と話せます。</p><p class="muted">誰もいないときは、あなたが最初のひとりです。</p></section>
       <section id="chat" class="panel" hidden aria-labelledby="title">
         <div class="room-head"><div><p class="kicker" lang="en">ENGAWA / ROOM</p><h1 id="title"></h1></div><button id="leave" type="button">退室</button></div>
-        <p id="description" class="muted"></p><h2>この端末に届いた発言</h2>
+        <p id="description" class="muted"></p>
+        <details><summary>この部屋に招待する</summary>
+          <p>この PC で部屋を開いたまま、相手のスマートフォンにリンクを送ってください。相手はブラウザーから参加できます。</p>
+          <p id="invite-unavailable" class="muted">接続先を確認中です。招待リンクはまだ使えません。</p>
+          <div id="invite-controls" hidden>
+            <label for="invite-link">参加者用のリンク</label><input id="invite-link" type="url" readonly dir="ltr" spellcheck="false">
+            <button type="button" id="invite-copy">コピー</button>
+            <button type="button" id="invite-share" hidden>共有…</button>
+          </div>
+          <p id="invite-feedback" role="status"></p>
+        </details>
+        <h2>この端末に届いた発言</h2>
         <ol id="messages" class="messages" aria-label="発言一覧" tabindex="0"></ol><p id="no-messages" class="muted">まだ発言は届いていません。</p>
         <form id="compose" autocomplete="off"><label for="draft">発言を書く</label><textarea id="draft" rows="3" required spellcheck="false"></textarea>
           <div class="send-row"><small>Ctrl / ⌘ + Enter でも送信</small><button class="primary" type="submit">送信</button></div>
@@ -63,8 +74,52 @@
     const label = (node, value) => { if (node.textContent !== value) node.textContent = value; };
     let room = null, reading = false, writing = false, version = 0, synced = false;
     function error(message) { label($('error'), message); $('error').hidden = !message; }
+    function inviteUrl(state, current) {
+      const i = state.invite;
+      if (!current || !i || i.v !== 1 || i.room !== current.id || i.name !== current.name ||
+          i.history !== current.history || typeof i.history !== 'boolean' ||
+          !/^[a-f0-9]{64}$/.test(i.room) || !/^[a-f0-9]{64}$/.test(i.peer)) return '';
+      try {
+        const relay = new URL(i.relay);
+        if (relay.protocol !== 'https:' || relay.username || relay.password || relay.search || relay.hash) return '';
+        const url = new URL(state.invite_base ?? 'https://yukimemi.github.io/engawa/');
+        const local = url.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+        if ((!local && url.protocol !== 'https:') || url.username || url.password || url.search || url.hash) return '';
+        url.hash = new URLSearchParams({v: '1', room: i.room, name: i.name, history: i.history ? '1' : '0', peer: i.peer, relay: i.relay});
+        return url.href;
+      } catch { return ''; }
+    }
+    function setInvite(link) {
+      if ($('invite-link').value !== link) {
+        $('invite-link').value = link;
+        label($('invite-feedback'), '');
+      }
+      $('invite-unavailable').hidden = !!link;
+      $('invite-controls').hidden = !link;
+      $('invite-share').hidden = typeof navigator.share !== 'function';
+    }
+    $('invite-copy').onclick = async () => {
+      const input = $('invite-link'), link = input.value;
+      if (!link) return;
+      try { await navigator.clipboard.writeText(link); }
+      catch {
+        if (input.value !== link) return;
+        input.focus(); input.select(); input.setSelectionRange(0, link.length);
+        let copied = false;
+        try { copied = document.execCommand('copy'); } catch {}
+        if (!copied) { label($('invite-feedback'), 'リンクを選択しました。長押しまたは Ctrl / ⌘ + C でコピーしてください。'); return; }
+      }
+      if (input.value === link) label($('invite-feedback'), '招待リンクをコピーしました。');
+    };
+    $('invite-share').onclick = async () => {
+      const link = $('invite-link').value;
+      if (!link) return;
+      try { await navigator.share({title: $('title').textContent + ' — engawa', url: link}); }
+      catch (e) { if (e.name !== 'AbortError' && $('invite-link').value === link) label($('invite-feedback'), '共有できませんでした。「コピー」を使ってください。'); }
+    };
     async function api(op, body) {
       const options = { method: body ? 'POST' : 'GET', headers: { Authorization: 'Bearer ' + token }, cache: 'no-store', credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer' };
+      if (!body) options.signal = AbortSignal.timeout(6000);
       if (body) { options.headers['Content-Type'] = 'application/json'; options.body = JSON.stringify(body); }
       const response = await fetch('/api/' + op, options);
       if (!response.ok) throw new Error(await response.text() || 'HTTP ' + response.status);
@@ -112,6 +167,7 @@
       $('no-rooms').hidden = !!state.rooms.length; label($('no-rooms'), 'まだ部屋は見つかっていません。新しく作ることもできます。');
       const current = state.rooms.find(r => r.id === room);
       $('welcome').hidden = room !== null; $('chat').hidden = room === null;
+      setInvite(inviteUrl(state, current));
       label($('title'), current ? '#' + current.name : '現在の部屋');
       label($('description'), current ? policy(current.history) + (current.history ? '。履歴を持つ参加者と接続すると同期します。' : '。入室中の発言のみ表示します。') : '');
       const list = $('messages'), atEnd = list.scrollHeight - list.scrollTop - list.clientHeight < 6;
@@ -125,11 +181,12 @@
       if (!token || reading || writing) return;
       const start = version; reading = true;
       try { const state = await api('state'); if (start === version) { render(state); synced = true; } }
-      catch { if (start === version) { synced = false; label($('status'), '接続できません。engawa が起動中か確認してください。'); } }
+      catch { if (start === version) { synced = false; setInvite(''); label($('status'), '接続できません。engawa が起動中か確認してください。'); } }
       finally { reading = false; if (start !== version && !writing) refresh(); }
     }
     async function act(op, body, accepted) {
       if (!token || writing || !synced) return;
+      if (['join', 'leave', 'rooms'].includes(op)) setInvite('');
       writing = true; synced = false; version++; error('');
       try { await api(op, body); if (accepted) accepted(); }
       catch (e) { error(e.message); }
@@ -138,6 +195,9 @@
     $('create').onsubmit = e => { e.preventDefault(); const name = $('name').value.trim(); if (name) act('rooms', {name, history: $('policy').value === 'on'}, () => { $('create').reset(); $('create').closest('details').open = false; }); };
     $('leave').onclick = () => act('leave', {});
     $('compose').onsubmit = e => { e.preventDefault(); const text = $('draft').value; if (room && text.trim()) act('send', {text}, () => { if ($('draft').value === text) $('draft').value = ''; }); };
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden && token) { synced = false; version++; setInvite(''); refresh(); }
+    });
     $('draft').onkeydown = e => { if (!e.isComposing && e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); $('compose').requestSubmit(); } };
     if (token) { refresh(); setInterval(refresh, 1500); }
     else { label($('status'), '認証情報がありません'); error('ターミナルから engawa web で開き直してください。'); }

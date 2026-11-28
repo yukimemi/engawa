@@ -1,5 +1,6 @@
 mod model;
 mod network;
+mod protocol;
 
 use std::{
     collections::VecDeque,
@@ -115,8 +116,30 @@ async fn action(
     Ok(StatusCode::NO_CONTENT)
 }
 
+fn invite_base(value: &str) -> Result<String> {
+    let url = url::Url::parse(value).context("invalid ENGAWA_INVITE_BASE URL")?;
+    let loopback = match url.host() {
+        Some(url::Host::Domain(host)) => host == "localhost",
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    };
+    anyhow::ensure!(
+        (url.scheme() == "https" || (url.scheme() == "http" && loopback))
+            && url.host().is_some()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.port() != Some(0)
+            && url.query().is_none()
+            && url.fragment().is_none(),
+        "ENGAWA_INVITE_BASE requires a clean HTTPS URL (HTTP allowed only on loopback)"
+    );
+    Ok(url.into())
+}
+
 async fn worker(
     mut model: model::Model,
+    invite_base: String,
     mut jobs: mpsc::Receiver<RequestJob>,
     commands: mpsc::Sender<network::Cmd>,
     mut events: mpsc::Receiver<network::Event>,
@@ -146,6 +169,8 @@ async fn worker(
                 let Some(job) = job else { break };
                 let result = if job.op == "state" {
                     let mut state = model.state();
+                    state["invite_base"] = json!(invite_base);
+                    if !online { state["invite"] = Value::Null; }
                     if let Some(error) = failure { state["status"] = json!(error); }
                     Ok(state)
                 } else if !online || pending.len() > 2048 {
@@ -162,6 +187,11 @@ async fn worker(
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    let invite_base = match std::env::var("ENGAWA_INVITE_BASE") {
+        Ok(value) => invite_base(&value)?,
+        Err(std::env::VarError::NotPresent) => "https://yukimemi.github.io/engawa/".into(),
+        Err(e) => return Err(e).context("invalid ENGAWA_INVITE_BASE"),
+    };
     let stdio = matches!(cli.command, Some(Command::Serve { stdio: true }));
     let dir = cli
         .data_dir
@@ -180,7 +210,7 @@ async fn main() -> Result<()> {
             eprintln!("engawa: network unavailable: {e:#}");
         }
     });
-    let model_task = tokio::spawn(worker(model, requests, commands, event_rx));
+    let model_task = tokio::spawn(worker(model, invite_base, requests, commands, event_rx));
     let api = Api {
         jobs,
         authorization: format!("Bearer {token}").into(),

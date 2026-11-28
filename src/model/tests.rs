@@ -16,6 +16,72 @@ fn sent(cmds: Vec<Cmd>) -> Vec<Vec<u8>> {
 }
 
 #[test]
+fn invite_requires_a_connected_relay_and_the_current_subscription() -> Result<()> {
+    let dir = tempdir()?;
+    let mut m = Model::open(dir.path())?;
+    let room = enter(&mut m, "本棚", false)?;
+    assert!(m.state()["invite"].is_null());
+    let peer = "01".repeat(32);
+    let relay = "https://relay.example.org/";
+    m.event(Event::InviteEndpoint(Some((peer.clone(), relay.into()))))?;
+    m.event(Event::Subscribed("ab".repeat(32)))?;
+    assert!(m.state()["invite"].is_null());
+    m.event(Event::Subscribed(room.clone()))?;
+    assert_eq!(
+        m.state()["invite"],
+        json!({
+            "v": 1, "room": room, "name": "本棚", "history": false, "peer": peer, "relay": relay
+        })
+    );
+    let other = enter(&mut m, "本棚", true)?;
+    assert!(m.state()["invite"].is_null());
+    m.event(Event::Subscribed(other.clone()))?;
+    assert_eq!(m.state()["invite"]["room"], other);
+    m.event(Event::InviteEndpoint(None))?;
+    assert!(m.state()["invite"].is_null());
+    m.action("leave", Value::Null)?;
+    m.event(Event::InviteEndpoint(Some((peer, relay.into()))))?;
+    assert!(m.state()["invite"].is_null());
+    Ok(())
+}
+
+#[test]
+fn invite_urls_never_embed_credentials_or_direct_peer_addresses() -> Result<()> {
+    use crate::{invite_base, protocol::public_relay};
+
+    assert!(public_relay(&url::Url::parse(
+        "https://relay.example.org./"
+    )?));
+    for invalid in [
+        "http://relay.example.org/",
+        "https://127.0.0.1/",
+        "https://[::1]/",
+        "https://localhost/",
+        "https://router.home.arpa./",
+        "https://relay.local/",
+        "https://user:secret@relay.example.org/",
+        "https://relay.example.org/?token=x",
+        "https://relay.example.org/#token=x",
+        "https://relay.example.org/private",
+    ] {
+        assert!(!public_relay(&url::Url::parse(invalid)?), "{invalid}");
+    }
+    for valid in ["https://static.example.org/chat/", "http://127.0.0.1:1234/"] {
+        assert_eq!(invite_base(valid)?, valid);
+    }
+    for invalid in [
+        "http://public.example.org/",
+        "javascript:alert(1)",
+        "https://secret@static.example.org/",
+        "https://static.example.org/?token=x",
+        "https://static.example.org/#token=x",
+    ] {
+        assert!(invite_base(invalid).is_err(), "{invalid}");
+    }
+    Ok(())
+}
+
+#[test]
 fn history_policy_is_part_of_immutable_advertised_identity() -> Result<()> {
     let dir = tempdir()?;
     let mut m = Model::open(dir.path())?;

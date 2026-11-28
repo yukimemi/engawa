@@ -15,7 +15,7 @@ use distributed_topic_tracker::{AutoDiscoveryGossip, RecordPublisher, TopicId as
 use ed25519_dalek::SigningKey;
 use futures_lite::StreamExt;
 use iroh::{
-    Endpoint, EndpointAddr, EndpointId, SecretKey, Signature,
+    Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, SecretKey, Signature, Watcher,
     address_lookup::memory::MemoryLookup,
     endpoint::{NetReportConfig, PortmapperConfig, presets},
     protocol::Router,
@@ -24,13 +24,13 @@ use iroh_gossip::{
     Event as GossipEvent, Gossip, GossipReceiver, GossipSender, JoinOptions, TopicId,
 };
 use serde::Deserialize;
-use tokio::{sync::mpsc, time};
+use tokio::{sync::mpsc, task::JoinSet, time};
+
+use crate::protocol::{MAX_ROOM_FRAME, ROOM_TRAILER, public_relay};
 
 const LOBBY: &str = "engawa/public-lobby/v1";
 const NOTICE_TAG: &[u8] = b"engawa/notice/v1\0";
 const MAX_NOTICE: usize = 1024;
-const MAX_ROOM_FRAME: usize = 4096;
-const ROOM_TRAILER: usize = 16;
 const REFRESH: Duration = Duration::from_secs(20);
 const HINT_TTL: Duration = Duration::from_secs(120);
 const MAX_HINT_ROOMS: usize = 256;
@@ -48,6 +48,8 @@ pub enum Cmd {
 pub enum Event {
     Lobby(Vec<u8>),
     Room(String, Vec<u8>),
+    Subscribed(String),
+    InviteEndpoint(Option<(String, String)>),
     Ready(String),
     Status(String),
 }
@@ -178,6 +180,15 @@ fn explicit_peer(value: &str) -> Result<Option<EndpointAddr>> {
     Ok(Some(EndpointAddr::new(id).with_ip_addr(addr.into())))
 }
 
+fn explicit_relay(value: &str) -> Result<RelayUrl> {
+    let relay: RelayUrl = value.parse().context("invalid ENGAWA_INVITE_RELAY URL")?;
+    ensure!(
+        public_relay(&relay),
+        "ENGAWA_INVITE_RELAY requires a public HTTPS relay origin"
+    );
+    Ok(relay)
+}
+
 async fn emit(tx: &mpsc::Sender<Event>, event: Event) -> Result<()> {
     tx.send(event)
         .await
@@ -186,6 +197,12 @@ async fn emit(tx: &mpsc::Sender<Event>, event: Event) -> Result<()> {
 
 pub async fn run(mut cmd: mpsc::Receiver<Cmd>, events: mpsc::Sender<Event>) -> Result<()> {
     let local = env::var_os("ENGAWA_PEER");
+    let relay = env::var_os("ENGAWA_INVITE_RELAY");
+    ensure!(
+        local.is_none() || relay.is_none(),
+        "choose ENGAWA_PEER or ENGAWA_INVITE_RELAY, not both"
+    );
+    let discover = local.is_none() && relay.is_none();
     let (endpoint, seed) = if let Some(value) = &local {
         let peer = explicit_peer(value.to_str().context("ENGAWA_PEER must be UTF-8")?)?;
         let seed = peer.as_ref().map(|p| p.id);
@@ -198,6 +215,19 @@ pub async fn run(mut cmd: mpsc::Receiver<Cmd>, events: mpsc::Sender<Event>) -> R
             .bind()
             .await?;
         (endpoint, seed)
+    } else if let Some(value) = &relay {
+        let relay = explicit_relay(
+            value
+                .to_str()
+                .context("ENGAWA_INVITE_RELAY must be UTF-8")?,
+        )?;
+        let endpoint = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::custom([relay]))
+            .clear_ip_transports()
+            .portmapper_config(PortmapperConfig::Disabled)
+            .bind()
+            .await?;
+        (endpoint, None)
     } else {
         (Endpoint::bind(presets::N0).await?, None)
     };
@@ -219,23 +249,24 @@ pub async fn run(mut cmd: mpsc::Receiver<Cmd>, events: mpsc::Sender<Event>) -> R
         .await?
         .split();
 
-    // Both subscriptions share the same gossip tree. The tracker drives discovery while
-    // our receiver consumes notices without waiting for the first DHT record or neighbor.
-    let tracker = if local.is_none() {
+    // DHT startup can take a long time. A relay invitation does not need the public lobby.
+    let mut discovery = JoinSet::new();
+    let mut tracker = None;
+    if discover {
         let publisher = RecordPublisher::builder(
             tracker_topic,
             SigningKey::from_bytes(&key.to_bytes()),
             LOBBY.as_bytes(),
         )
         .build();
-        Some(
+        let gossip = gossip.clone();
+        discovery.spawn(async move {
             gossip
                 .subscribe_and_join_with_auto_discovery_no_wait(publisher)
-                .await?,
-        )
-    } else {
-        None
-    };
+                .await
+        });
+    }
+    let mut relay_status = endpoint.home_relay_status().stream();
     let status = if local.is_some() {
         let addr = endpoint
             .bound_sockets()
@@ -243,6 +274,8 @@ pub async fn run(mut cmd: mpsc::Receiver<Cmd>, events: mpsc::Sender<Event>) -> R
             .find(|a| a.ip().is_loopback())
             .context("missing loopback socket")?;
         format!("local peer {me}@{addr}")
+    } else if !discover {
+        "招待用リレーに接続中".into()
     } else {
         "公開ロビーのピアを探索中".into()
     };
@@ -254,6 +287,30 @@ pub async fn run(mut cmd: mpsc::Receiver<Cmd>, events: mpsc::Sender<Event>) -> R
     refresh.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
+            Some(result) = discovery.join_next(), if !discovery.is_empty() => {
+                match result.context("public lobby discovery task stopped").and_then(|r| r) {
+                    Ok(topic) => tracker = Some(topic),
+                    Err(e) => {
+                        eprintln!("engawa: public lobby unavailable: {e:#}");
+                        emit(&events, Event::Status("公開ロビーに接続できません（招待で参加できます）".into())).await?;
+                    }
+                }
+            },
+            change = relay_status.next(), if local.is_none() => {
+                let statuses = change.context("relay status stream closed")?;
+                let addr = statuses.iter()
+                    .find(|r| r.is_connected() && public_relay(r.url()))
+                    .map(|r| (me.to_string(), r.url().to_string()));
+                if let Some(err) = statuses.iter().find_map(|r| r.last_error()) && addr.is_none() {
+                    let status = format!("招待用リレーに接続できません: {err:#}");
+                    eprintln!("engawa: {status}");
+                    emit(&events, Event::Status(status)).await?;
+                } else if !discover {
+                    let status = if addr.is_some() { "招待用リレーに接続" } else { "招待用リレーに接続中" };
+                    emit(&events, Event::Status(status.into())).await?;
+                }
+                emit(&events, Event::InviteEndpoint(addr)).await?;
+            },
             command = cmd.recv() => match command {
                 None => break,
                 Some(Cmd::Leave) => room = None,
@@ -263,6 +320,7 @@ pub async fn run(mut cmd: mpsc::Receiver<Cmd>, events: mpsc::Sender<Event>) -> R
                     if room.as_ref().is_some_and(|r| r.topic == topic) { continue; }
                     let opts = JoinOptions::with_bootstrap(hints.peers(topic)).with_subscription_capacity(256);
                     let (tx, rx) = gossip.subscribe_with_opts(topic, opts).await?.split();
+                    emit(&events, Event::Subscribed(id.clone())).await?;
                     room = Some(Room { topic, id, tx, rx, notice: None });
                 }
                 Some(Cmd::Announce(notice)) => {
@@ -295,9 +353,9 @@ pub async fn run(mut cmd: mpsc::Receiver<Cmd>, events: mpsc::Sender<Event>) -> R
                 }
                 GossipEvent::NeighborUp(_) => {
                     announce(&lobby_tx, room.as_ref(), key, &mut seq).await?;
-                    if local.is_none() { emit(&events, Event::Status("公開ロビーに接続".into())).await?; }
+                    if discover { emit(&events, Event::Status("公開ロビーに接続".into())).await?; }
                 }
-                GossipEvent::NeighborDown(_) if local.is_none() && !lobby_rx.is_joined() => {
+                GossipEvent::NeighborDown(_) if discover && !lobby_rx.is_joined() => {
                     emit(&events, Event::Status("公開ロビーのピアを探索中".into())).await?;
                 }
                 _ => {}

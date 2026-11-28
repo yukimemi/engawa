@@ -13,6 +13,28 @@ engawa web
 
 Select a room in the dashboard, or create one and choose whether it keeps history. Stop the process with Ctrl-C. The browser UI runs on your own machine, not on a hosted website. For Neovim, see [engawa.nvim](https://github.com/yukimemi/engawa.nvim).
 
+### Invite someone on a phone
+
+From a room in `engawa web`, copy its **invite link**, not the address bar. Keep Engawa running and stay in the room until your friend joins. They open the link in a modern mobile browser, check the room name and history policy, and tap **Join**. No CLI, VPN, or shared Wi-Fi is required on the phone.
+
+The phone runs its own iroh endpoint and signs its own posts; it never receives your local API token. The link fragment contains the room, policy, inviting endpoint and relay address. It is a bootstrap hint for a **public** room, not a private access key. Browsers use a secure relay connection instead of native UDP/DHT discovery. Opening a link after its inviter has left or restarted may require a fresh invitation.
+
+Guest messages and keys live in tab memory. Retained rooms can supply recent posts from online peers; a reload or new guest session loses the ability to withdraw that session's posts. A live-only room never supplies history.
+
+### Host the static invite page
+
+The `invite-pages.yml` workflow builds the browser guest and deploys it to GitHub Pages on `main` (select **GitHub Actions** under repository Settings → Pages). For another HTTPS static host, build the same bundle:
+
+```sh
+rustup target add wasm32-unknown-unknown
+cargo install wasm-bindgen-cli --version 0.2.130 --locked
+python browser/build.py
+```
+
+Serve the contents of `target/invite-site/` with `application/wasm` for `.wasm`. Before starting the desktop peer, set `ENGAWA_INVITE_BASE` to the URL of that page (default: `https://yukimemi.github.io/engawa/`). A loopback HTTP URL is also supported for local development. Only the static client is hosted: room discovery, messages and history do not pass through the static site.
+
+For an opt-in end-to-end check, build the native binary and site, install Python Playwright and its WebKit engine, then run `python tests/browser_invite.py target/debug/engawa` (`.exe` on Windows). It uses a temporary profile, an actual HTTPS iroh relay, and a phone-sized WebKit browser. It does not announce the test room to the public lobby.
+
 ## What survives when everyone leaves?
 
 Built-in rooms always appear in the lobby. Other rooms are announced by their participants. An activity indicator means a peer was seen recently, not that an exact number of people are online.
