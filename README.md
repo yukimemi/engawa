@@ -17,9 +17,13 @@ Engawa uses [kaishin](https://github.com/yukimemi/kaishin) to check for a binary
 
 ### Invite someone on a phone
 
-From a room in `engawa web`, copy its **invite link**, not the address bar. Keep Engawa running and stay in the room until your friend joins. They open the link in a modern mobile browser, check the room name and history policy, and tap **Join**. No CLI, VPN, or shared Wi-Fi is required on the phone.
+The desktop dashboard offers two links. **Invite to lobby** works even when the desktop has not joined a room. **Invite to room** opens one particular room. Share the link from the dashboard, not the address bar. No CLI, VPN, or shared Wi-Fi is required on the phone.
 
-The phone runs its own iroh endpoint and signs its own posts; it never receives your local API token. The link fragment contains the room, policy, inviting endpoint and relay address. It is a bootstrap hint for a **public** room, not a private access key. Browsers use a secure relay connection instead of native UDP/DHT discovery. Opening a link after its inviter has left or restarted may require a fresh invitation.
+Open a lobby invitation and tap to connect. The phone joins the public lobby through the inviting peer and lists built-in rooms and recently announced rooms. Choose a room after checking its history policy, or create one. Return to the lobby to switch rooms without a page reload. This does not move anyone on the desktop. From a direct room invitation, you can also choose the lobby instead.
+
+The phone runs its own iroh endpoint and signs its own posts; it never receives your local API token. Links carry the bootstrap endpoint and relay, not a private access key or a global list of users. Keep the inviting PC online for the initial connection. A direct room invite also needs a peer in that room. The static site's address alone cannot discover the lobby.
+
+Room listings come from signed gossip announcements, not a central directory. To reach a participant on another relay, the mobile lobby can use iroh's public address lookup for an endpoint ID and relay address. Room names, policies, and chat messages are not published to that lookup service.
 
 Guest messages and keys live in tab memory. Retained rooms can supply recent posts from online peers; a reload or new guest session loses the ability to withdraw that session's posts. A live-only room never supplies history.
 

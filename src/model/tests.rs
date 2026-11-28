@@ -46,6 +46,72 @@ fn invite_requires_a_connected_relay_and_the_current_subscription() -> Result<()
 }
 
 #[test]
+fn lobby_invite_needs_only_a_live_public_relay() -> Result<()> {
+    let dir = tempdir()?;
+    let mut model = Model::open(dir.path())?;
+    assert!(model.state()["lobby_invite"].is_null());
+    let peer = "01".repeat(32);
+    let relay = "https://relay.example.org/";
+    let expected = json!({"v": 1, "kind": "lobby", "peer": peer, "relay": relay});
+    model.event(Event::InviteEndpoint(Some((peer, relay.into()))))?;
+    assert!(model.state()["room"].is_null());
+    assert!(model.state()["invite"].is_null());
+    assert_eq!(model.state()["lobby_invite"], expected);
+    let id = enter(&mut model, "本棚", false)?;
+    model.event(Event::Subscribed(id))?;
+    assert_eq!(model.state()["lobby_invite"], expected);
+    model.action("leave", Value::Null)?;
+    assert!(model.state()["invite"].is_null());
+    assert_eq!(model.state()["lobby_invite"], expected);
+    model.event(Event::InviteEndpoint(None))?;
+    assert!(model.state()["lobby_invite"].is_null());
+    Ok(())
+}
+
+#[tokio::test]
+async fn transport_failure_invalidates_even_an_already_issued_invite() -> Result<()> {
+    use tokio::sync::{mpsc, oneshot};
+
+    let dir = tempdir()?;
+    let mut model = Model::open(dir.path())?;
+    let id = enter(&mut model, "本棚", true)?;
+    model.event(Event::Subscribed(id))?;
+    model.event(Event::InviteEndpoint(Some((
+        "01".repeat(32),
+        "https://relay.example.org/".into(),
+    ))))?;
+    assert!(model.state()["invite"].is_object());
+    assert!(model.state()["lobby_invite"].is_object());
+
+    let (commands, network) = mpsc::channel(1);
+    let (events, net_events) = mpsc::channel(1);
+    drop((network, events));
+    let (send, jobs) = mpsc::channel(1);
+    let (reply, response) = oneshot::channel();
+    assert!(
+        send.try_send(crate::RequestJob {
+            op: "state".into(),
+            data: Value::Null,
+            reply,
+        })
+        .is_ok()
+    );
+    drop(send);
+    crate::worker(
+        model,
+        "https://site.example.org/".into(),
+        jobs,
+        commands,
+        net_events,
+    )
+    .await;
+    let state = response.await??;
+    assert!(state["invite"].is_null());
+    assert!(state["lobby_invite"].is_null());
+    Ok(())
+}
+
+#[test]
 fn invite_urls_never_embed_credentials_or_direct_peer_addresses() -> Result<()> {
     use crate::{invite_base, protocol::public_relay};
 
@@ -89,11 +155,10 @@ fn history_policy_is_part_of_immutable_advertised_identity() -> Result<()> {
     let r = Room::new("本棚", true)?;
     let ephemeral = Room::new("本棚", false)?;
     assert_ne!(r.id, ephemeral.id);
-    let mut forged = serde_json::to_value(&r)?;
-    forged["history"] = json!(false);
-    m.event(Event::Lobby(serde_json::to_vec(&forged)?))?;
+    let seconds = (now() / 1000) as u64;
+    m.event(Event::Lobby(r.clone(), seconds - 100))?;
     assert!(!m.listings.contains_key(&r.id));
-    m.event(Event::Lobby(serde_json::to_vec(&r)?))?;
+    m.event(Event::Lobby(r.clone(), seconds))?;
     assert!(m.listings[&r.id].room.history);
     assert_eq!(enter(&mut m, " #本棚 ", true)?, r.id);
     assert_eq!(enter(&mut m, "本棚", false)?, ephemeral.id);

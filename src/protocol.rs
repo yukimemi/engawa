@@ -11,6 +11,8 @@ pub(crate) const FRAME: usize = 3600;
 pub(crate) const PAGE: usize = 20;
 pub(crate) const ROOM_TRAILER: usize = 16;
 pub(crate) const MAX_ROOM_FRAME: usize = 4096;
+pub(crate) const PRESENCE: i64 = 90_000;
+pub(crate) const ROOMS: usize = 512;
 pub(crate) const DEFAULTS: [(&str, &str, bool); 3] = [
     ("雑談", "lounge", true),
     ("もくもく", "focus", false),
@@ -84,7 +86,7 @@ pub(crate) struct Room {
 }
 
 impl Room {
-    pub(crate) fn new(name: &str, history: bool) -> Result<Self> {
+    fn identity(name: &str, history: bool) -> Result<blake3::Hash> {
         ensure!(
             !name.is_empty()
                 && name.len() <= 96
@@ -97,19 +99,22 @@ impl Room {
             .iter()
             .find(|(n, _, h)| *n == name && *h == history);
         let (kind, key) = builtin.map_or(("custom", name), |(_, slug, _)| ("builtin", *slug));
-        let id = digest(
+        Ok(digest(
             "engawa/v1/room",
             &[kind.as_bytes(), key.as_bytes(), &[u8::from(history)]],
-        );
+        ))
+    }
+
+    pub(crate) fn new(name: &str, history: bool) -> Result<Self> {
         Ok(Self {
-            id: id.to_hex().to_string(),
+            id: Self::identity(name, history)?.to_hex().to_string(),
             name: name.into(),
             history,
         })
     }
 
     pub(crate) fn consistent(&self) -> bool {
-        Self::new(&self.name, self.history).is_ok_and(|r| r.id == self.id)
+        Self::identity(&self.name, self.history).is_ok_and(|hash| hash.to_hex().as_str() == self.id)
     }
 }
 

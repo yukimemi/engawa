@@ -1,0 +1,459 @@
+use std::{collections::VecDeque, future::pending, time::Duration};
+
+use anyhow::{Context, Result, ensure};
+use ed25519_dalek::SigningKey;
+use futures_lite::StreamExt;
+use iroh::{
+    Endpoint, EndpointId, RelayMode, SecretKey,
+    address_lookup::{
+        AddrFilter,
+        memory::MemoryLookup,
+        pkarr::{PkarrPublisher, PkarrResolver},
+    },
+    endpoint::presets,
+    protocol::Router,
+};
+use iroh_gossip::{Event, Gossip, GossipReceiver, GossipSender, JoinOptions, TopicId};
+use js_sys::Function;
+use n0_future::time;
+use serde::Serialize;
+use tokio::sync::mpsc;
+
+use crate::{
+    Action, Command,
+    directory::{Directory, Rooms},
+    invite::Bootstrap,
+    lobby_wire::{InviteRelay, REFRESH, lobby_topic, open_notice, room_topic, signed_notice},
+    notify, now,
+    protocol::{FRAME, MAX_ROOM_FRAME, Packet, ROOM_TRAILER, Room},
+    transcript::{Messages, Transcript},
+};
+
+struct Subscription {
+    topic: TopicId,
+    tx: GossipSender,
+    rx: GossipReceiver,
+}
+
+impl Subscription {
+    async fn new(
+        gossip: &Gossip,
+        topic: TopicId,
+        peers: impl IntoIterator<Item = EndpointId>,
+        capacity: usize,
+    ) -> Result<Self> {
+        let opts = JoinOptions::with_bootstrap(peers).with_subscription_capacity(capacity);
+        let (tx, rx) = gossip.subscribe_with_opts(topic, opts).await?.split();
+        Ok(Self { topic, tx, rx })
+    }
+
+    async fn next(sub: Option<&mut Self>) -> Result<Event> {
+        match sub {
+            Some(s) => Ok(s.rx.next().await.context("購読が終了しました")??),
+            None => pending().await,
+        }
+    }
+}
+
+struct Joined {
+    sub: Subscription,
+    transcript: Transcript,
+}
+
+struct Public {
+    sub: Subscription,
+    directory: Directory,
+    cache: VecDeque<Transcript>,
+}
+
+impl Public {
+    fn park(&mut self, mut transcript: Transcript) {
+        // A tab is not a disk-backed native peer. Only recently visited transcripts occupy
+        // memory. The room-specific signing key can be regenerated after cache eviction.
+        const CACHED_ROOMS: usize = 8;
+        transcript.leave();
+        if self.cache.len() == CACHED_ROOMS {
+            self.cache.pop_front();
+        }
+        self.cache.push_back(transcript);
+    }
+}
+
+pub struct Session {
+    gossip: Gossip,
+    key: SecretKey,
+    seed: EndpointId,
+    sequence: u64,
+    public: Option<Public>,
+    room: Option<Joined>,
+    last_hello: time::Instant,
+}
+
+fn seconds() -> u64 {
+    (now().max(0) as u64) / 1000
+}
+
+impl Session {
+    pub async fn connect(
+        bootstrap: Bootstrap,
+        direct: Option<Room>,
+        owner: &mut Option<Router>,
+        callback: &Function,
+    ) -> Result<Self> {
+        let seed = bootstrap.host.id;
+        let builder = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::custom([bootstrap.relay.clone()]))
+            .addr_filter(AddrFilter::relay_only());
+        let builder = if direct.is_none() {
+            // Older native peers advertise their endpoint IDs, not their relay URLs.
+            // Use signed n0 address records, with the invited relay as an isolated-group route.
+            builder
+                .address_lookup(InviteRelay(bootstrap.relay))
+                .address_lookup(PkarrPublisher::n0_dns())
+                .address_lookup(PkarrResolver::n0_dns())
+        } else {
+            builder.address_lookup(MemoryLookup::from_endpoint_info([bootstrap.host]))
+        };
+        #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+        let builder = builder.clear_ip_transports();
+        let ep = builder.bind().await.context("ピアを起動できません")?;
+        let key = ep.secret_key().clone();
+        let gossip = Gossip::builder()
+            .max_message_size(MAX_ROOM_FRAME + 128)
+            .spawn(ep.clone());
+        *owner = Some(
+            Router::builder(ep.clone())
+                .accept(iroh_gossip::ALPN, gossip.clone())
+                .spawn(),
+        );
+        ep.online().await;
+        let mut session = Self {
+            gossip,
+            key,
+            seed,
+            sequence: 0,
+            public: None,
+            room: None,
+            last_hello: time::Instant::now(),
+        };
+        if let Some(room) = direct {
+            session.enter(room).await?;
+            session
+                .room
+                .as_mut()
+                .expect("just entered")
+                .sub
+                .rx
+                .joined()
+                .await
+                .context("部屋のピアに接続できません")?;
+            session.hello().await?;
+        } else {
+            let mut sub = Subscription::new(&session.gossip, lobby_topic(), [seed], 128).await?;
+            sub.rx
+                .joined()
+                .await
+                .context("ロビーのピアに接続できません")?;
+            session.public = Some(Public {
+                sub,
+                directory: Directory::new(),
+                cache: VecDeque::new(),
+            });
+        }
+        session.update(callback)?;
+        Ok(session)
+    }
+
+    fn current(&self) -> Option<TopicId> {
+        self.room.as_ref().map(|r| r.sub.topic)
+    }
+
+    fn update(&self, callback: &Function) -> Result<()> {
+        #[derive(Serialize)]
+        struct LobbyView<'a> {
+            room: Option<&'a str>,
+            rooms: Rooms<'a>,
+        }
+        #[derive(Serialize)]
+        struct Snapshot<'a> {
+            status: &'static str,
+            connected: bool,
+            #[serde(flatten)]
+            lobby: Option<LobbyView<'a>>,
+            messages: Messages<'a>,
+        }
+        let room = self.room.as_ref();
+        let room_connected = room.is_some_and(|r| r.sub.rx.is_joined());
+        let connected = self
+            .public
+            .as_ref()
+            .map_or(room_connected, |p| p.sub.rx.is_joined());
+        let status = match (&self.public, connected, room, room_connected) {
+            (Some(_), false, _, _) => "公開ロビーに再接続中",
+            (Some(_), true, None, _) => "公開ロビーに接続しました",
+            (_, _, _, true) => "部屋に接続しました",
+            (Some(_), _, Some(_), false) => "入室しました。他の参加者を待っています",
+            _ => "ピアとの接続が切れました",
+        };
+        let snapshot = Snapshot {
+            status,
+            connected,
+            lobby: self.public.as_ref().map(|p| LobbyView {
+                room: room.map(|r| r.transcript.room().id.as_str()),
+                rooms: Rooms(&p.directory, self.current()),
+            }),
+            messages: Messages(room.map(|r| &r.transcript)),
+        };
+        notify(callback, &serde_json::to_string(&snapshot)?)
+    }
+
+    fn peers(&self, topic: TopicId) -> Vec<EndpointId> {
+        if let Some(p) = &self.public {
+            p.directory.peers(topic, seconds()).collect()
+        } else {
+            vec![self.seed]
+        }
+    }
+
+    async fn enter(&mut self, room: Room) -> Result<bool> {
+        let topic = room_topic(&room.id).context("部屋IDが不正です")?;
+        ensure!(topic != lobby_topic(), "公開ロビーは部屋として開けません");
+        if self.current() == Some(topic) {
+            return Ok(false);
+        }
+        let peers = self.peers(topic);
+        // subscribe only; awaiting joined() here would deadlock the first occupant, and
+        // prevent us from reading the first advertiser that could actually connect it.
+        let sub = Subscription::new(&self.gossip, topic, peers, 256).await?;
+        let mut cached = None;
+        if let Some(p) = &mut self.public {
+            p.directory.select(topic, &room, seconds())?;
+            if let Some(index) = p.cache.iter().position(|t| t.room().id == room.id) {
+                cached = p.cache.remove(index);
+            }
+            if let Some(old) = self.room.take() {
+                p.park(old.transcript);
+            }
+        }
+        let transcript = if let Some(mut t) = cached {
+            t.resume(now());
+            t
+        } else {
+            let secret = blake3::keyed_hash(&self.key.to_bytes(), room.id.as_bytes());
+            Transcript::new(room, now(), SigningKey::from_bytes(secret.as_bytes()))
+        };
+        self.room = Some(Joined { sub, transcript });
+        self.announce().await?;
+        Ok(true)
+    }
+
+    async fn announce(&mut self) -> Result<()> {
+        if let (Some(p), Some(r)) = (&self.public, &self.room) {
+            self.sequence += 1;
+            let notice = signed_notice(&self.key, seconds(), self.sequence, r.transcript.room());
+            p.sub.tx.broadcast(notice.into()).await?;
+        }
+        Ok(())
+    }
+
+    async fn broadcast(&mut self, mut bytes: Vec<u8>) -> Result<()> {
+        let room = self.room.as_ref().context("入室していません")?;
+        self.sequence += 1;
+        bytes.reserve(ROOM_TRAILER);
+        bytes.extend_from_slice(&self.key.public().as_bytes()[..8]);
+        bytes.extend_from_slice(&self.sequence.to_be_bytes());
+        room.sub
+            .tx
+            .broadcast(bytes.into())
+            .await
+            .context("送信できません")
+    }
+
+    async fn hello(&mut self) -> Result<()> {
+        if let Some(r) = self.room.as_mut().filter(|r| r.transcript.retained()) {
+            // Announce our inventory to a new neighbor even if its Hello is rate-limited.
+            for offer in r.transcript.inventory(now())? {
+                self.broadcast(offer).await?;
+            }
+            self.broadcast(Packet::Hello.encode()?).await?;
+        }
+        self.last_hello = time::Instant::now();
+        Ok(())
+    }
+
+    async fn action(&mut self, action: Action) -> Result<bool> {
+        let t = now();
+        let packet = match action {
+            Action::Enter(topic) => {
+                let room = self
+                    .public
+                    .as_ref()
+                    .context("公開ロビーではありません")?
+                    .directory
+                    .room(topic)?
+                    .clone();
+                return self.enter(room).await;
+            }
+            Action::Create(room) => return self.enter(room).await,
+            Action::Leave => {
+                let p = self.public.as_mut().context("公開ロビーではありません")?;
+                if let Some(r) = self.room.take() {
+                    p.park(r.transcript);
+                    return Ok(true);
+                }
+                return Ok(false);
+            }
+            Action::Send(text) => self.writable()?.post(&text, t)?,
+            Action::Retract(id) => self.writable()?.retract(&id, t)?,
+        };
+        self.broadcast(packet.encode()?).await?;
+        let Packet::Item(record) = packet else {
+            unreachable!()
+        };
+        Ok(self
+            .room
+            .as_mut()
+            .expect("sent to room")
+            .transcript
+            .apply(record))
+    }
+
+    fn writable(&self) -> Result<&Transcript> {
+        let r = self.room.as_ref().context("入室していません")?;
+        ensure!(
+            self.public.is_some() || r.sub.rx.is_joined(),
+            "部屋に接続していません"
+        );
+        Ok(&r.transcript)
+    }
+
+    async fn lobby_event(&mut self, event: Event) -> Result<bool> {
+        let current = self.current();
+        let p = self.public.as_mut().expect("lobby event requires lobby");
+        match event {
+            Event::Received(msg) => {
+                let t = seconds();
+                let Some((peer, topic, room, stamp)) = open_notice(&msg.content, t) else {
+                    return Ok(false);
+                };
+                if peer == self.key.public() || topic == p.sub.topic {
+                    return Ok(false);
+                }
+                let changed = p.directory.observe(topic, room, peer, stamp, t);
+                if let Some(r) = &self.room
+                    && current == Some(topic)
+                    && !r.sub.rx.is_joined()
+                    && p.directory.peers(topic, t).any(|id| id == peer)
+                {
+                    r.sub.tx.join_peers(vec![peer]).await?;
+                }
+                Ok(changed)
+            }
+            Event::NeighborUp(_) => {
+                self.announce().await?;
+                Ok(true)
+            }
+            Event::NeighborDown(_) => Ok(true),
+            Event::Lagged => {
+                p.sub = Subscription::new(&self.gossip, p.sub.topic, [self.seed], 128).await?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    async fn room_event(&mut self, event: Event) -> Result<bool> {
+        let r = self.room.as_mut().expect("room event requires room");
+        match event {
+            Event::NeighborUp(_) => {
+                self.hello().await?;
+                Ok(true)
+            }
+            Event::NeighborDown(_) => Ok(true),
+            Event::Lagged => {
+                let topic = r.sub.topic;
+                let peers = self.peers(topic);
+                let sub = Subscription::new(&self.gossip, topic, peers, 256).await?;
+                self.room.as_mut().expect("current room").sub = sub;
+                Ok(true)
+            }
+            Event::Received(msg) => {
+                let wire = &msg.content;
+                if !(ROOM_TRAILER + 1..=FRAME + ROOM_TRAILER).contains(&wire.len()) {
+                    return Ok(false);
+                }
+                let Ok(packet) = serde_json::from_slice(&wire[..wire.len() - ROOM_TRAILER]) else {
+                    return Ok(false);
+                };
+                let (changed, replies) = r.transcript.receive(packet, now())?;
+                for bytes in replies {
+                    self.broadcast(bytes).await?;
+                }
+                Ok(changed)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    async fn refresh(&mut self) -> Result<bool> {
+        let current = self.current();
+        let mut changed = false;
+        if let Some(p) = &mut self.public {
+            changed |= p.directory.expire(seconds(), current);
+            for cached in &mut p.cache {
+                cached.expire(now());
+            }
+            if !p.sub.rx.is_joined() {
+                p.sub.tx.join_peers(vec![self.seed]).await?;
+            }
+            self.announce().await?;
+        }
+        if let Some(r) = &mut self.room {
+            changed |= r.transcript.expire(now());
+            if !r.sub.rx.is_joined() {
+                let topic = r.sub.topic;
+                let peers = self.peers(topic);
+                if !peers.is_empty() {
+                    self.room
+                        .as_ref()
+                        .expect("current room")
+                        .sub
+                        .tx
+                        .join_peers(peers)
+                        .await?;
+                }
+            } else if self.last_hello.elapsed() >= Duration::from_secs(60) {
+                self.hello().await?;
+            }
+        }
+        Ok(changed)
+    }
+
+    pub async fn serve(
+        &mut self,
+        mut commands: mpsc::Receiver<Command>,
+        callback: &Function,
+    ) -> Result<()> {
+        let mut tick = time::interval_at(time::Instant::now() + REFRESH, REFRESH);
+        tick.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+        loop {
+            // There is no forwarding task for a room: replacing its subscription drops
+            // the old receiver (and any buffered events) before the next poll.
+            let changed = tokio::select! {
+                cmd = commands.recv() => {
+                    let Some(Command(action, reply)) = cmd else { return Ok(()) };
+                    let result = self.action(action).await;
+                    let changed = matches!(result, Ok(true));
+                    let _ = reply.send(result.map(|_| ()));
+                    changed
+                }
+                event = Subscription::next(self.public.as_mut().map(|p| &mut p.sub)) => self.lobby_event(event?).await?,
+                event = Subscription::next(self.room.as_mut().map(|r| &mut r.sub)) => self.room_event(event?).await?,
+                _ = tick.tick() => self.refresh().await?,
+            };
+            if changed {
+                self.update(callback)?;
+            }
+        }
+    }
+}

@@ -9,11 +9,9 @@ use serde_json::{Value, json};
 
 use crate::network::{Cmd, Event};
 use crate::protocol::{
-    Body, DEFAULTS, FRAME, PAGE, POSTS, Packet, Record, Room, SKEW, WEEK, digest, is_hex,
+    Body, DEFAULTS, FRAME, PAGE, POSTS, PRESENCE, Packet, ROOMS, Record, Room, SKEW, WEEK, digest,
+    is_hex,
 };
-
-const PRESENCE: i64 = 90_000;
-const ROOMS: usize = 512;
 
 fn now() -> i64 {
     SystemTime::now()
@@ -189,7 +187,12 @@ impl Model {
                     "peer": peer, "relay": relay,
                 })
             });
-        json!({"rooms": rooms, "room": current, "messages": messages, "status": self.status, "invite": invite})
+        let lobby_invite = self
+            .invite_endpoint
+            .as_ref()
+            .map(|(peer, relay)| json!({"v": 1, "kind": "lobby", "peer": peer, "relay": relay}));
+        json!({"rooms": rooms, "room": current, "messages": messages, "status": self.status,
+            "invite": invite, "lobby_invite": lobby_invite})
     }
 
     fn db(&self, history: bool) -> &Connection {
@@ -277,10 +280,7 @@ impl Model {
         }
         self.leave_buffer(time)?;
         let room = &joined.room;
-        let cmds = vec![
-            Cmd::Join(room.id.clone()),
-            Cmd::Announce(serde_json::to_vec(room)?),
-        ];
+        let cmds = vec![Cmd::Join(room.clone())];
         let listing = self
             .listings
             .entry(room.id.clone())
@@ -475,23 +475,23 @@ impl Model {
                     j.subscribed = j.room.id == id;
                 }
             }
-            Event::Lobby(bytes) => {
-                if bytes.len() <= 512
-                    && let Ok(room) = serde_json::from_slice::<Room>(&bytes)
-                    && room.consistent()
-                {
-                    if let Some(l) = self.listings.get_mut(&room.id) {
-                        l.seen = Some(time);
-                    } else if self.listings.len() < ROOMS {
-                        self.listings.insert(
-                            room.id.clone(),
-                            Listing {
-                                room,
-                                pinned: false,
-                                seen: Some(time),
-                            },
-                        );
-                    }
+            Event::Lobby(room, stamp) => {
+                // Presence ages from the origin's signed time, not when a relay forwarded it.
+                let seen = ((stamp as i64) * 1000).min(time);
+                if seen <= time - PRESENCE {
+                    return Ok(vec![]);
+                }
+                if let Some(l) = self.listings.get_mut(&room.id) {
+                    l.seen = l.seen.max(Some(seen));
+                } else if self.listings.len() < ROOMS {
+                    self.listings.insert(
+                        room.id.clone(),
+                        Listing {
+                            room,
+                            pinned: false,
+                            seen: Some(seen),
+                        },
+                    );
                 }
             }
             Event::Ready(id) => {
@@ -590,7 +590,6 @@ impl Model {
         let Some(j) = self.joined.as_mut() else {
             return Ok(vec![]);
         };
-        let mut cmds = vec![Cmd::Announce(serde_json::to_vec(&j.room)?)];
         let version = self
             .durable
             .query_row("PRAGMA data_version", [], |r| r.get(0))?;
@@ -601,8 +600,7 @@ impl Model {
         j.visible.retain(|v| v.stamp > time - WEEK);
         // Reconcile again after dropped packets without continuously replaying chat bodies.
         let restart = j.last_offer.is_some_and(|s| s <= time - 60_000) && j.offer_after.is_none();
-        cmds.extend(self.offers(time, restart)?);
-        Ok(cmds)
+        self.offers(time, restart)
     }
 }
 
