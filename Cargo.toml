@@ -11,7 +11,7 @@ name = "engawa"
 path = "src/main.rs"
 
 [dependencies]
-anyhow = "1"
+anyhow = "1.0.105"
 axum = "0.8"
 blake3 = "1"
 clap = { version = "4", features = ["derive", "env"] }
