@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" role="img" aria-labelledby="title">
+  <title id="title">Engawa — two voices on a veranda</title>
+  <rect width="64" height="64" rx="14" fill="#24483c"/>
+  <path fill="#faf3dd" d="M11 22a9 9 0 0 1 9-9h4a9 9 0 0 1 9 9v12l-8-5h-5a9 9 0 0 1-9-7Z"/>
+  <path fill="#f2b582" d="M37 25a7 7 0 0 1 7-7h3a7 7 0 0 1 0 14h-3l-7 5Z"/>
+  <path fill="#faf3dd" d="M9 40h46v5h-5v8h-5v-8H19v8h-5v-8H9Z"/>
+</svg>

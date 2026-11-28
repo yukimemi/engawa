@@ -1,4 +1,4 @@
-# Engawa
+# <img src="https://raw.githubusercontent.com/yukimemi/engawa/main/assets/logo.svg" alt="Engawa" width="240" height="64">
 
 Drop into a public chat room from your editor or browser. Everyone shares a lobby, but nobody needs to host it. The `engawa` binary runs a peer while you're using it; the browser dashboard and Neovim plugin are two ways to talk to that peer.
 

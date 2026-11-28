@@ -61,7 +61,7 @@ async fn no_store(request: Request, next: Next) -> Response {
     let headers = res.headers_mut();
     headers.insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
     headers.insert(header::REFERRER_POLICY, "no-referrer".parse().unwrap());
-    headers.insert(header::CONTENT_SECURITY_POLICY, "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'".parse().unwrap());
+    headers.insert(header::CONTENT_SECURITY_POLICY, "default-src 'none'; img-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'".parse().unwrap());
     res
 }
 
@@ -150,6 +150,8 @@ async fn main() -> Result<()> {
         .route("/api/{op}", post(action))
         .route_layer(middleware::from_fn_with_state(api.clone(), auth))
         .route("/", get(|| async { Html(include_str!("web.html")) }))
+        .route("/assets/icon.svg", get(|| async { ([(header::CONTENT_TYPE, "image/svg+xml")], include_str!("../assets/icon.svg")) }))
+        .route("/assets/logo.svg", get(|| async { ([(header::CONTENT_TYPE, "image/svg+xml")], include_str!("../assets/logo.svg")) }))
         .layer(DefaultBodyLimit::max(32 * 1024))
         .layer(middleware::from_fn(no_store))
         .with_state(api);
