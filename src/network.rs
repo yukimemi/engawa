@@ -20,7 +20,9 @@ use iroh::{
     endpoint::{NetReportConfig, PortmapperConfig, presets},
     protocol::Router,
 };
-use iroh_gossip::{Event as GossipEvent, Gossip, GossipReceiver, GossipSender, JoinOptions, TopicId};
+use iroh_gossip::{
+    Event as GossipEvent, Gossip, GossipReceiver, GossipSender, JoinOptions, TopicId,
+};
 use serde::Deserialize;
 use tokio::{sync::mpsc, time};
 
@@ -81,7 +83,10 @@ impl Hints {
 
     fn expire(&mut self, now: Instant) {
         self.0.retain(|_, peers| {
-            while peers.front().is_some_and(|p| now.duration_since(p.1) >= HINT_TTL) {
+            while peers
+                .front()
+                .is_some_and(|p| now.duration_since(p.1) >= HINT_TTL)
+            {
                 peers.pop_front();
             }
             !peers.is_empty()
@@ -108,13 +113,17 @@ fn notice_topic(payload: &[u8]) -> Option<TopicId> {
 }
 
 fn unix_seconds() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
 }
 
 // Signature covers the protocol tag, timestamp, sequence and original metadata. Gossip's
 // delivered_from identifies the last hop, not the endpoint that can bootstrap the room.
 fn signed_notice(key: &SecretKey, seconds: u64, sequence: u64, notice: &[u8]) -> Vec<u8> {
-    let mut wire = Vec::with_capacity(NOTICE_TAG.len() + 16 + notice.len() + 32 + Signature::LENGTH);
+    let mut wire =
+        Vec::with_capacity(NOTICE_TAG.len() + 16 + notice.len() + 32 + Signature::LENGTH);
     wire.extend_from_slice(NOTICE_TAG);
     wire.extend_from_slice(&seconds.to_be_bytes());
     wire.extend_from_slice(&sequence.to_be_bytes());
@@ -139,10 +148,16 @@ fn open_notice(wire: &[u8], now: u64) -> Option<(EndpointId, TopicId, &[u8])> {
     Some((peer, topic, payload))
 }
 
-async fn announce(tx: &GossipSender, room: Option<&Room>, key: &SecretKey, seq: &mut u64) -> Result<()> {
+async fn announce(
+    tx: &GossipSender,
+    room: Option<&Room>,
+    key: &SecretKey,
+    seq: &mut u64,
+) -> Result<()> {
     if let Some(notice) = room.and_then(|r| r.notice.as_deref()) {
         *seq += 1;
-        tx.broadcast(signed_notice(key, unix_seconds(), *seq, notice).into()).await?;
+        tx.broadcast(signed_notice(key, unix_seconds(), *seq, notice).into())
+            .await?;
     }
     Ok(())
 }
@@ -151,15 +166,22 @@ fn explicit_peer(value: &str) -> Result<Option<EndpointAddr>> {
     if value.is_empty() {
         return Ok(None);
     }
-    let (id, addr) = value.split_once('@').context("expected ENGAWA_PEER=<id>@127.0.0.1:<port>")?;
+    let (id, addr) = value
+        .split_once('@')
+        .context("expected ENGAWA_PEER=<id>@127.0.0.1:<port>")?;
     let id = id.parse().context("invalid ENGAWA_PEER endpoint id")?;
     let addr: SocketAddrV4 = addr.parse().context("invalid ENGAWA_PEER socket address")?;
-    ensure!(addr.ip().is_loopback() && addr.port() != 0, "ENGAWA_PEER requires an IPv4 loopback address and a nonzero port");
+    ensure!(
+        addr.ip().is_loopback() && addr.port() != 0,
+        "ENGAWA_PEER requires an IPv4 loopback address and a nonzero port"
+    );
     Ok(Some(EndpointAddr::new(id).with_ip_addr(addr.into())))
 }
 
 async fn emit(tx: &mpsc::Sender<Event>, event: Event) -> Result<()> {
-    tx.send(event).await.map_err(|_| anyhow!("local event receiver closed"))
+    tx.send(event)
+        .await
+        .map_err(|_| anyhow!("local event receiver closed"))
 }
 
 pub async fn run(mut cmd: mpsc::Receiver<Cmd>, events: mpsc::Sender<Event>) -> Result<()> {
@@ -173,31 +195,53 @@ pub async fn run(mut cmd: mpsc::Receiver<Cmd>, events: mpsc::Sender<Event>) -> R
             .address_lookup(MemoryLookup::from_endpoint_info(peer))
             .portmapper_config(PortmapperConfig::Disabled)
             .net_report_config(NetReportConfig::minimal())
-            .bind().await?;
+            .bind()
+            .await?;
         (endpoint, seed)
     } else {
         (Endpoint::bind(presets::N0).await?, None)
     };
     let key = endpoint.secret_key();
     let me = endpoint.id();
-    let gossip = Gossip::builder().max_message_size(MAX_ROOM_FRAME + 128).spawn(endpoint.clone());
-    let router = Router::builder(endpoint.clone()).accept(iroh_gossip::ALPN, gossip.clone()).spawn();
+    let gossip = Gossip::builder()
+        .max_message_size(MAX_ROOM_FRAME + 128)
+        .spawn(endpoint.clone());
+    let router = Router::builder(endpoint.clone())
+        .accept(iroh_gossip::ALPN, gossip.clone())
+        .spawn();
     let tracker_topic = TrackerId::from(LOBBY);
     let lobby_id = TopicId::from_bytes(tracker_topic.hash());
-    let (lobby_tx, mut lobby_rx) = gossip.subscribe_with_opts(
-        lobby_id, JoinOptions::with_bootstrap(seed).with_subscription_capacity(128),
-    ).await?.split();
+    let (lobby_tx, mut lobby_rx) = gossip
+        .subscribe_with_opts(
+            lobby_id,
+            JoinOptions::with_bootstrap(seed).with_subscription_capacity(128),
+        )
+        .await?
+        .split();
 
     // Both subscriptions share the same gossip tree. The tracker drives discovery while
     // our receiver consumes notices without waiting for the first DHT record or neighbor.
     let tracker = if local.is_none() {
-        let publisher = RecordPublisher::builder(tracker_topic, SigningKey::from_bytes(&key.to_bytes()), LOBBY.as_bytes()).build();
-        Some(gossip.subscribe_and_join_with_auto_discovery_no_wait(publisher).await?)
+        let publisher = RecordPublisher::builder(
+            tracker_topic,
+            SigningKey::from_bytes(&key.to_bytes()),
+            LOBBY.as_bytes(),
+        )
+        .build();
+        Some(
+            gossip
+                .subscribe_and_join_with_auto_discovery_no_wait(publisher)
+                .await?,
+        )
     } else {
         None
     };
     let status = if local.is_some() {
-        let addr = endpoint.bound_sockets().into_iter().find(|a| a.ip().is_loopback()).context("missing loopback socket")?;
+        let addr = endpoint
+            .bound_sockets()
+            .into_iter()
+            .find(|a| a.ip().is_loopback())
+            .context("missing loopback socket")?;
         format!("local peer {me}@{addr}")
     } else {
         "公開ロビーのピアを探索中".into()
@@ -292,7 +336,10 @@ mod tests {
     #[test]
     fn notices_verify_origin_metadata_and_freshness() {
         let key = SecretKey::generate();
-        let notice = format!(r#"{{"id":"{}","name":"部屋","history":false}}"#, "cd".repeat(32));
+        let notice = format!(
+            r#"{{"id":"{}","name":"部屋","history":false}}"#,
+            "cd".repeat(32)
+        );
         let mut wire = signed_notice(&key, 1000, 7, notice.as_bytes());
         let (peer, topic, payload) = open_notice(&wire, 1001).unwrap();
         assert_eq!(peer, key.public());
@@ -309,6 +356,12 @@ mod tests {
         assert!(explicit_peer("").unwrap().is_none());
         assert!(explicit_peer(&format!("{id}@192.0.2.1:1")).is_err());
         assert!(explicit_peer(&format!("{id}@127.0.0.1:0")).is_err());
-        assert_eq!(explicit_peer(&format!("{id}@127.0.0.1:1")).unwrap().unwrap().id, id);
+        assert_eq!(
+            explicit_peer(&format!("{id}@127.0.0.1:1"))
+                .unwrap()
+                .unwrap()
+                .id,
+            id
+        );
     }
 }

@@ -1,7 +1,12 @@
 mod model;
 mod network;
 
-use std::{collections::VecDeque, io::{Read, Write}, path::PathBuf, time::Duration};
+use std::{
+    collections::VecDeque,
+    io::{Read, Write},
+    path::PathBuf,
+    time::Duration,
+};
 
 use anyhow::{Context, Result};
 use axum::{
@@ -17,7 +22,11 @@ use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 
 #[derive(Parser)]
-#[command(name = "engawa", version, about = "縁側 — peer-to-peer chat for your editor and browser")]
+#[command(
+    name = "engawa",
+    version,
+    about = "縁側 — peer-to-peer chat for your editor and browser"
+)]
 struct Cli {
     /// Local profile directory. Use separate directories for independent peers.
     #[arg(long, global = true, env = "ENGAWA_DATA_DIR")]
@@ -50,7 +59,12 @@ struct Api {
 }
 
 async fn auth(State(api): State<Api>, request: Request, next: Next) -> Response {
-    if request.headers().get(header::AUTHORIZATION).map(|h| h.as_bytes()) != Some(api.authorization.as_bytes()) {
+    if request
+        .headers()
+        .get(header::AUTHORIZATION)
+        .map(|h| h.as_bytes())
+        != Some(api.authorization.as_bytes())
+    {
         return (StatusCode::UNAUTHORIZED, "local session token required").into_response();
     }
     next.run(request).await
@@ -69,16 +83,31 @@ type ApiError = (StatusCode, String);
 
 async fn ask(api: Api, op: String, data: Value) -> Result<Value, ApiError> {
     let (reply, result) = oneshot::channel();
-    let stopped = || (StatusCode::SERVICE_UNAVAILABLE, "local chat worker unavailable".to_owned());
-    api.jobs.send(RequestJob { op, data, reply }).await.map_err(|_| stopped())?;
-    result.await.map_err(|_| stopped())?.map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))
+    let stopped = || {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "local chat worker unavailable".to_owned(),
+        )
+    };
+    api.jobs
+        .send(RequestJob { op, data, reply })
+        .await
+        .map_err(|_| stopped())?;
+    result
+        .await
+        .map_err(|_| stopped())?
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))
 }
 
 async fn state(State(api): State<Api>) -> Result<Json<Value>, ApiError> {
     ask(api, "state".into(), Value::Null).await.map(Json)
 }
 
-async fn action(State(api): State<Api>, Path(op): Path<String>, Json(data): Json<Value>) -> Result<StatusCode, ApiError> {
+async fn action(
+    State(api): State<Api>,
+    Path(op): Path<String>,
+    Json(data): Json<Value>,
+) -> Result<StatusCode, ApiError> {
     if !matches!(op.as_str(), "rooms" | "join" | "leave" | "send" | "retract") {
         return Err((StatusCode::NOT_FOUND, "unknown action".into()));
     }
@@ -86,7 +115,12 @@ async fn action(State(api): State<Api>, Path(op): Path<String>, Json(data): Json
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn worker(mut model: model::Model, mut jobs: mpsc::Receiver<RequestJob>, commands: mpsc::Sender<network::Cmd>, mut events: mpsc::Receiver<network::Event>) {
+async fn worker(
+    mut model: model::Model,
+    mut jobs: mpsc::Receiver<RequestJob>,
+    commands: mpsc::Sender<network::Cmd>,
+    mut events: mpsc::Receiver<network::Event>,
+) {
     // Drain replies and incoming events even when a history burst fills both network channels.
     let mut pending = VecDeque::new();
     let mut ticks = tokio::time::interval(Duration::from_secs(10));
@@ -106,9 +140,8 @@ async fn worker(mut model: model::Model, mut jobs: mpsc::Receiver<RequestJob>, c
                 },
                 None => { online = false; pending.clear(); failure = Some("P2P disconnected; restart engawa to reconnect"); }
             },
-            _ = ticks.tick() => if let Ok(batch) = model.tick() {
-                if online && pending.len() + batch.len() <= 2048 { pending.extend(batch); }
-            },
+            _ = ticks.tick() => if let Ok(batch) = model.tick()
+                && online && pending.len() + batch.len() <= 2048 { pending.extend(batch); },
             job = jobs.recv() => {
                 let Some(job) = job else { break };
                 let result = if job.op == "state" {
@@ -130,7 +163,9 @@ async fn worker(mut model: model::Model, mut jobs: mpsc::Receiver<RequestJob>, c
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     let stdio = matches!(cli.command, Some(Command::Serve { stdio: true }));
-    let dir = cli.data_dir.or_else(|| dirs::data_local_dir().map(|p| p.join("engawa")))
+    let dir = cli
+        .data_dir
+        .or_else(|| dirs::data_local_dir().map(|p| p.join("engawa")))
         .context("no profile directory; specify --data-dir")?;
     std::fs::create_dir_all(&dir)?;
     let model = model::Model::open(&dir)?;
@@ -141,17 +176,38 @@ async fn main() -> Result<()> {
     let (commands, cmd_rx) = mpsc::channel(64);
     let (events, event_rx) = mpsc::channel(64);
     let network_task = tokio::spawn(async move {
-        if let Err(e) = network::run(cmd_rx, events).await { eprintln!("engawa: network unavailable: {e:#}"); }
+        if let Err(e) = network::run(cmd_rx, events).await {
+            eprintln!("engawa: network unavailable: {e:#}");
+        }
     });
     let model_task = tokio::spawn(worker(model, requests, commands, event_rx));
-    let api = Api { jobs, authorization: format!("Bearer {token}").into() };
+    let api = Api {
+        jobs,
+        authorization: format!("Bearer {token}").into(),
+    };
     let app = Router::new()
         .route("/api/state", get(state))
         .route("/api/{op}", post(action))
         .route_layer(middleware::from_fn_with_state(api.clone(), auth))
         .route("/", get(|| async { Html(include_str!("web.html")) }))
-        .route("/assets/icon.svg", get(|| async { ([(header::CONTENT_TYPE, "image/svg+xml")], include_str!("../assets/icon.svg")) }))
-        .route("/assets/logo.svg", get(|| async { ([(header::CONTENT_TYPE, "image/svg+xml")], include_str!("../assets/logo.svg")) }))
+        .route(
+            "/assets/icon.svg",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "image/svg+xml")],
+                    include_str!("../assets/icon.svg"),
+                )
+            }),
+        )
+        .route(
+            "/assets/logo.svg",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "image/svg+xml")],
+                    include_str!("../assets/logo.svg"),
+                )
+            }),
+        )
         .layer(DefaultBodyLimit::max(32 * 1024))
         .layer(middleware::from_fn(no_store))
         .with_state(api);
@@ -161,7 +217,11 @@ async fn main() -> Result<()> {
         std::io::stdout().flush()?;
         std::thread::spawn(move || {
             let mut byte = [0u8; 128];
-            while let Ok(n) = std::io::stdin().read(&mut byte) { if n == 0 { break; } }
+            while let Ok(n) = std::io::stdin().read(&mut byte) {
+                if n == 0 {
+                    break;
+                }
+            }
             let _ = stop_tx.send(());
         });
     } else {
@@ -171,9 +231,11 @@ async fn main() -> Result<()> {
         }
         eprintln!("Engawa is listening at {url}. Ctrl-C to leave.");
     }
-    axum::serve(listener, app).with_graceful_shutdown(async move {
-        tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = &mut stop_rx, if stdio => {} }
-    }).await?;
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = &mut stop_rx, if stdio => {} }
+        })
+        .await?;
     model_task.await?;
     let _ = tokio::time::timeout(Duration::from_secs(2), network_task).await;
     Ok(())
