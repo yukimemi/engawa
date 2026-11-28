@@ -1,0 +1,178 @@
+mod model;
+mod network;
+
+use std::{collections::VecDeque, io::{Read, Write}, path::PathBuf, time::Duration};
+
+use anyhow::{Context, Result};
+use axum::{
+    Json, Router,
+    extract::{DefaultBodyLimit, Path, Request, State},
+    http::{StatusCode, header},
+    middleware::{self, Next},
+    response::{Html, IntoResponse, Response},
+    routing::{get, post},
+};
+use clap::{Parser, Subcommand};
+use serde_json::{Value, json};
+use tokio::sync::{mpsc, oneshot};
+
+#[derive(Parser)]
+#[command(name = "engawa", version, about = "縁側 — peer-to-peer chat for your editor and browser")]
+struct Cli {
+    /// Local profile directory. Use separate directories for independent peers.
+    #[arg(long, global = true, env = "ENGAWA_DATA_DIR")]
+    data_dir: Option<PathBuf>,
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Open the dashboard in the default browser (also the default command).
+    Web,
+    /// Editor integration: print {url,token} to stdout and stop on stdin EOF.
+    Serve {
+        #[arg(long, required = true)]
+        stdio: bool,
+    },
+}
+
+struct RequestJob {
+    op: String,
+    data: Value,
+    reply: oneshot::Sender<Result<Value>>,
+}
+
+#[derive(Clone)]
+struct Api {
+    jobs: mpsc::Sender<RequestJob>,
+    authorization: std::sync::Arc<str>,
+}
+
+async fn auth(State(api): State<Api>, request: Request, next: Next) -> Response {
+    if request.headers().get(header::AUTHORIZATION).map(|h| h.as_bytes()) != Some(api.authorization.as_bytes()) {
+        return (StatusCode::UNAUTHORIZED, "local session token required").into_response();
+    }
+    next.run(request).await
+}
+
+async fn no_store(request: Request, next: Next) -> Response {
+    let mut res = next.run(request).await;
+    let headers = res.headers_mut();
+    headers.insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
+    headers.insert(header::REFERRER_POLICY, "no-referrer".parse().unwrap());
+    headers.insert(header::CONTENT_SECURITY_POLICY, "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'".parse().unwrap());
+    res
+}
+
+type ApiError = (StatusCode, String);
+
+async fn ask(api: Api, op: String, data: Value) -> Result<Value, ApiError> {
+    let (reply, result) = oneshot::channel();
+    let stopped = || (StatusCode::SERVICE_UNAVAILABLE, "local chat worker unavailable".to_owned());
+    api.jobs.send(RequestJob { op, data, reply }).await.map_err(|_| stopped())?;
+    result.await.map_err(|_| stopped())?.map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))
+}
+
+async fn state(State(api): State<Api>) -> Result<Json<Value>, ApiError> {
+    ask(api, "state".into(), Value::Null).await.map(Json)
+}
+
+async fn action(State(api): State<Api>, Path(op): Path<String>, Json(data): Json<Value>) -> Result<StatusCode, ApiError> {
+    if !matches!(op.as_str(), "rooms" | "join" | "leave" | "send" | "retract") {
+        return Err((StatusCode::NOT_FOUND, "unknown action".into()));
+    }
+    ask(api, op, data).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn worker(mut model: model::Model, mut jobs: mpsc::Receiver<RequestJob>, commands: mpsc::Sender<network::Cmd>, mut events: mpsc::Receiver<network::Event>) {
+    // Drain replies and incoming events even when a history burst fills both network channels.
+    let mut pending = VecDeque::new();
+    let mut ticks = tokio::time::interval(Duration::from_secs(10));
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut online = true;
+    let mut failure = None;
+    loop {
+        tokio::select! {
+            permit = commands.reserve(), if online && !pending.is_empty() => match permit {
+                Ok(p) => p.send(pending.pop_front().unwrap()),
+                Err(_) => { online = false; pending.clear(); }
+            },
+            event = events.recv(), if failure.is_none() => match event {
+                Some(event) => if let Ok(batch) = model.event(event) {
+                    // Peer-triggered history replies are best effort under load.
+                    if online && pending.len() + batch.len() <= 2048 { pending.extend(batch); }
+                },
+                None => { online = false; pending.clear(); failure = Some("P2P disconnected; restart engawa to reconnect"); }
+            },
+            _ = ticks.tick() => if let Ok(batch) = model.tick() {
+                if online && pending.len() + batch.len() <= 2048 { pending.extend(batch); }
+            },
+            job = jobs.recv() => {
+                let Some(job) = job else { break };
+                let result = if job.op == "state" {
+                    let mut state = model.state();
+                    if let Some(error) = failure { state["status"] = json!(error); }
+                    Ok(state)
+                } else if !online || pending.len() > 2048 {
+                    Err(anyhow::anyhow!("network unavailable or busy"))
+                } else {
+                    model.action(&job.op, job.data).map(|batch| { pending.extend(batch); Value::Null })
+                };
+                let _ = job.reply.send(result);
+            }
+        }
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let stdio = matches!(cli.command, Some(Command::Serve { stdio: true }));
+    let dir = cli.data_dir.or_else(|| dirs::data_local_dir().map(|p| p.join("engawa")))
+        .context("no profile directory; specify --data-dir")?;
+    std::fs::create_dir_all(&dir)?;
+    let model = model::Model::open(&dir)?;
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+    let url = format!("http://{}", listener.local_addr()?);
+    let token = uuid::Uuid::new_v4().simple().to_string();
+    let (jobs, requests) = mpsc::channel(32);
+    let (commands, cmd_rx) = mpsc::channel(64);
+    let (events, event_rx) = mpsc::channel(64);
+    let network_task = tokio::spawn(async move {
+        if let Err(e) = network::run(cmd_rx, events).await { eprintln!("engawa: network unavailable: {e:#}"); }
+    });
+    let model_task = tokio::spawn(worker(model, requests, commands, event_rx));
+    let api = Api { jobs, authorization: format!("Bearer {token}").into() };
+    let app = Router::new()
+        .route("/api/state", get(state))
+        .route("/api/{op}", post(action))
+        .route_layer(middleware::from_fn_with_state(api.clone(), auth))
+        .route("/", get(|| async { Html(include_str!("web.html")) }))
+        .layer(DefaultBodyLimit::max(32 * 1024))
+        .layer(middleware::from_fn(no_store))
+        .with_state(api);
+    let (stop_tx, mut stop_rx) = oneshot::channel();
+    if stdio {
+        println!("{}", json!({"url": url, "token": token}));
+        std::io::stdout().flush()?;
+        std::thread::spawn(move || {
+            let mut byte = [0u8; 128];
+            while let Ok(n) = std::io::stdin().read(&mut byte) { if n == 0 { break; } }
+            let _ = stop_tx.send(());
+        });
+    } else {
+        let address = format!("{url}/#token={token}");
+        if let Err(err) = webbrowser::open(&address) {
+            eprintln!("Could not launch browser ({err}); open this private session URL: {address}");
+        }
+        eprintln!("Engawa is listening at {url}. Ctrl-C to leave.");
+    }
+    axum::serve(listener, app).with_graceful_shutdown(async move {
+        tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = &mut stop_rx, if stdio => {} }
+    }).await?;
+    model_task.await?;
+    let _ = tokio::time::timeout(Duration::from_secs(2), network_task).await;
+    Ok(())
+}

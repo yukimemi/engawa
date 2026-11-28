@@ -1,0 +1,193 @@
+use super::*;
+use tempfile::tempdir;
+
+fn enter(m: &mut Model, name: &str, history: bool) -> Result<String> {
+    m.action("rooms", json!({"name": name, "history": history}))?;
+    Ok(m.joined.as_ref().unwrap().room.id.clone())
+}
+
+fn sent(cmds: Vec<Cmd>) -> Vec<Vec<u8>> {
+    cmds.into_iter().filter_map(|c| match c { Cmd::Send(b) => Some(b), _ => None }).collect()
+}
+
+#[test]
+fn history_policy_is_part_of_immutable_advertised_identity() -> Result<()> {
+    let dir = tempdir()?;
+    let mut m = Model::open(dir.path())?;
+    assert_eq!(m.state()["rooms"].as_array().unwrap().len(), 3);
+    let r = Room::new("本棚", true)?;
+    let ephemeral = Room::new("本棚", false)?;
+    assert_ne!(r.id, ephemeral.id);
+    let mut forged = serde_json::to_value(&r)?;
+    forged["history"] = json!(false);
+    m.event(Event::Lobby(serde_json::to_vec(&forged)?))?;
+    assert!(!m.listings.contains_key(&r.id));
+    m.event(Event::Lobby(serde_json::to_vec(&r)?))?;
+    assert!(m.listings[&r.id].room.history);
+    assert_eq!(enter(&mut m, " #本棚 ", true)?, r.id);
+    assert_eq!(enter(&mut m, "本棚", false)?, ephemeral.id);
+    drop(m);
+    let mut offline = Model::open(dir.path())?;
+    offline.action("join", json!({"id": r.id}))?;
+    assert!(offline.action("join", json!({"id": ephemeral.id})).is_err());
+    Ok(())
+}
+
+#[test]
+fn proofs_bind_room_body_author_and_original_expiry() -> Result<()> {
+    let key = SigningKey::from_bytes(&[7;32]);
+    let other = SigningKey::from_bytes(&[9;32]);
+    let room = Room::new("a", true)?;
+    let mut r = Record::new(&key, &room.id, WEEK, "first")?;
+    let id = r.id(&room.id);
+    assert!(r.verified(&room.id, 0, WEEK));
+    assert!(!r.verified("different room", 0, WEEK));
+    assert!(!r.verified(&room.id, WEEK, 2*WEEK));
+    assert!(!r.verified(&room.id, 0, WEEK-SKEW-1));
+    let Body::Message { text, .. } = &mut r.body else { unreachable!() };
+    text.push('!');
+    assert!(!r.verified(&room.id, 0, WEEK));
+    assert!(r.erase(&other, &room.id).is_err());
+    r.erase(&key, &room.id)?;
+    assert_eq!(id, r.id(&room.id));
+    assert!(r.verified(&room.id, 0, 2*WEEK));
+    assert!(!r.verified(&room.id, WEEK, 2*WEEK));
+    let original_author = r.author.clone();
+    r.author = hex::encode(other.verifying_key().to_bytes());
+    assert!(!r.verified(&room.id, 0, WEEK));
+    assert_ne!(r.id(&room.id), id);
+    r.author = original_author;
+    r.stamp += 1;
+    assert!(!r.verified(&room.id, 0, WEEK));
+    Ok(())
+}
+
+#[test]
+fn withdrawal_precedes_post_and_survives_restart_and_replay() -> Result<()> {
+    let da = tempdir()?;
+    let db = tempdir()?;
+    let mut a = Model::open(da.path())?;
+    let mut b = Model::open(db.path())?;
+    let room = enter(&mut a, "proof", true)?;
+    enter(&mut b, "proof", true)?;
+    let original = sent(a.action("send", json!({"text": "should-not-survive"}))?).pop().unwrap();
+    let id = a.state()["messages"][0]["id"].clone();
+    let mark = sent(a.action("retract", json!({"id": id}))?).pop().unwrap();
+    b.event(Event::Room(room.clone(), mark))?;
+    b.event(Event::Room(room.clone(), original.clone()))?;
+    assert_eq!(b.state()["messages"], json!([]));
+    drop(b);
+    let mut b = Model::open(db.path())?;
+    b.action("join", json!({"id": room}))?;
+    b.event(Event::Room(room, original))?;
+    assert_eq!(b.state()["messages"], json!([]));
+    let disk = std::fs::read(da.path().join("history.sqlite3"))?;
+    assert!(!disk.windows(b"should-not-survive".len()).any(|s| s == b"should-not-survive"));
+    Ok(())
+}
+
+#[test]
+fn ephemeral_chat_never_writes_to_profile_or_sends_history() -> Result<()> {
+    let dir = tempdir()?;
+    let mut m = Model::open(dir.path())?;
+    m.session = [12;32];
+    let id = enter(&mut m, "ephemeral-only", false)?;
+    let cmds = m.action("send", json!({"text":"ram-only-marker"}))?;
+    let original = sent(cmds).pop().unwrap();
+    let author = m.state()["messages"][0]["author"].clone();
+    assert!(m.event(Event::Ready(id.clone()))?.is_empty());
+    assert!(m.event(Event::Room(id.clone(), Packet::Hello.encode()?))?.is_empty());
+    let known = m.state()["messages"][0]["id"].as_str().unwrap().to_owned();
+    let req = Packet::Need(vec![(known.clone(), false)]).encode()?;
+    assert!(m.event(Event::Room(id.clone(), req))?.is_empty());
+    m.action("retract", json!({"id":known}))?;
+    m.action("send", json!({"text":"not-withdrawn-either"}))?;
+    m.action("leave", json!({}))?;
+    enter(&mut m, "ephemeral-only", false)?;
+    m.event(Event::Room(id, original))?;
+    assert_eq!(m.state()["messages"], json!([]));
+    enter(&mut m, "other-ephemeral", false)?;
+    m.action("send", json!({"text":"same anonymous user"}))?;
+    assert_ne!(author, m.state()["messages"][0]["author"]);
+    drop(m);
+    for file in std::fs::read_dir(dir.path())? {
+        let bytes = std::fs::read(file?.path())?;
+        for needle in [&b"ram-only-marker"[..], b"ephemeral-only"] {
+            assert!(!bytes.windows(needle.len()).any(|s| s == needle));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn sync_requests_only_missing_records_and_gives_withdrawals_precedence() -> Result<()> {
+    let da = tempdir()?;
+    let db = tempdir()?;
+    let mut a = Model::open(da.path())?;
+    let mut b = Model::open(db.path())?;
+    let room = enter(&mut a, "sync", true)?;
+    enter(&mut b, "sync", true)?;
+    let known = sent(a.action("send", json!({"text":"known"}))?).pop().unwrap();
+    b.event(Event::Room(room.clone(), known))?;
+    let id = b.state()["messages"][0]["id"].clone();
+    assert!(b.action("retract", json!({"id":id})).is_err());
+    a.action("retract", json!({"id":id}))?;
+    let shared = sent(a.action("send", json!({"text":"shared"}))?).pop().unwrap();
+    b.event(Event::Room(room.clone(), shared))?;
+    a.action("send", json!({"text":"missing"}))?;
+    let mut item_count = 0;
+    for bytes in sent(a.event(Event::Ready(room.clone()))?) {
+        assert!(bytes.len() <= FRAME);
+        if !matches!(serde_json::from_slice::<Packet>(&bytes)?, Packet::Offer(_)) { continue; }
+        for need in sent(b.event(Event::Room(room.clone(), bytes.clone()))?) {
+            for item in sent(a.event(Event::Room(room.clone(), need))?) {
+                item_count += 1;
+                assert!(item.len() <= FRAME);
+                b.event(Event::Room(room.clone(), item))?;
+            }
+        }
+        assert!(sent(b.event(Event::Room(room.clone(), bytes))?).is_empty());
+    }
+    assert_eq!(item_count, 2);
+    let state = b.state();
+    let messages = state["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 2);
+    assert!(messages.iter().all(|m| m["mine"] == false && m["id"] != id));
+    assert_eq!(messages[0]["author"], messages[1]["author"]);
+    Ok(())
+}
+
+#[test]
+fn retained_posts_are_trimmed_by_time_then_id_without_evicting_withdrawals() -> Result<()> {
+    let dir = tempdir()?;
+    let mut m = Model::open(dir.path())?;
+    let room = enter(&mut m, "bounded", true)?;
+    // Only this disposable fixture omits fsync; it exercises a full retention window.
+    m.durable.execute_batch("PRAGMA synchronous=OFF")?;
+    let base = now()-10_000;
+    let key = SigningKey::from_bytes(&[10;32]);
+    let original = Record::new(&key, &room, base, "deleted")?;
+    let original = Packet::Item(original).encode()?;
+    let Packet::Item(mut mark) = serde_json::from_slice(&original)? else { unreachable!() };
+    mark.erase(&key, &room)?;
+    m.event(Event::Room(room.clone(), Packet::Item(mark).encode()?))?;
+    for i in 0..=POSTS {
+        let post = Record::new(&key, &room, base+i as i64+1, &i.to_string())?;
+        m.event(Event::Room(room.clone(), Packet::Item(post).encode()?))?;
+    }
+    m.event(Event::Room(room.clone(), original))?;
+    assert_eq!(m.joined.as_ref().unwrap().visible.len(), POSTS);
+    assert_eq!(m.state()["messages"][0]["text"], "1");
+    let counts: (i64, i64) = m.durable.query_row("SELECT count(*),sum(dead) FROM records", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    assert_eq!(counts, (POSTS as i64+1, 1));
+    assert!(m.action("send", json!({"text": "x".repeat(1025)})).is_err());
+    let worst = sent(m.action("send", json!({"text": "\"".repeat(1024)}))?);
+    assert!(worst[0].len() <= FRAME);
+    assert!(m.event(Event::Room(room, vec![0; FRAME+1]))?.is_empty());
+    // Age every stored row out to exercise the global (not only current room) cleanup path.
+    m.action("leave", json!({}))?;
+    m.durable.execute("UPDATE records SET stamp=?1", [base-WEEK])?;
+    m.tick()?;
+    assert_eq!(m.durable.query_row("SELECT count(*) FROM records", [], |r| r.get::<_,i64>(0))?, 0);
+    Ok(())
+}
