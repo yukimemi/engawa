@@ -1,0 +1,35 @@
+[package]
+name = "engawa-browser"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+anyhow = "1"
+blake3 = "1"
+ed25519-dalek = "3"
+futures-lite = "2"
+getrandom = { version = "0.3", features = ["std", "wasm_js"] }
+hex = "0.4"
+iroh = { version = "1.5", default-features = false, features = ["tls-ring"] }
+iroh-gossip = { version = "0.103", default-features = false, features = ["net"] }
+js-sys = "0.3"
+n0-future = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "sync"] }
+tokio-util = "0.7"
+url = "2"
+wasm-bindgen = "=0.2.130"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = ["AbortSignal", "EventTarget", "Location", "Navigator", "Window"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = "debuginfo"
