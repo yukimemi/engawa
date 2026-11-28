@@ -40,6 +40,12 @@ struct Cli {
 enum Command {
     /// Open the dashboard in the default browser (also the default command).
     Web,
+    /// Install the latest Engawa release without prompting.
+    SelfUpdate {
+        /// Check for a newer release without installing it.
+        #[arg(long)]
+        check: bool,
+    },
     /// Editor integration: print {url,token} to stdout and stop on stdin EOF.
     Serve {
         #[arg(long, required = true)]
@@ -187,6 +193,24 @@ async fn worker(
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    // iroh uses ring; kaishin's HTTP stack can also enable aws-lc in the same build.
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let update =
+        kaishin::KaishinOptions::new("yukimemi", "engawa", "engawa", env!("CARGO_PKG_VERSION"))
+            .crate_name(env!("CARGO_PKG_NAME"));
+    if let Some(Command::SelfUpdate { check }) = cli.command {
+        return kaishin::run_self_update(
+            &update,
+            kaishin::UpdateOptions::new()
+                .yes(true)
+                .non_interactive(true)
+                .check_only(check),
+        )
+        .await;
+    }
+    if std::env::var_os("ENGAWA_NO_AUTOUPDATE").is_none() {
+        kaishin::Checker::new("engawa", update).spawn_auto_update();
+    }
     let invite_base = match std::env::var("ENGAWA_INVITE_BASE") {
         Ok(value) => invite_base(&value)?,
         Err(std::env::VarError::NotPresent) => "https://yukimemi.github.io/engawa/".into(),

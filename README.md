@@ -13,6 +13,8 @@ engawa web
 
 Select a room in the dashboard, or create one and choose whether it keeps history. Stop the process with Ctrl-C. The browser UI runs on your own machine, not on a hosted website. For Neovim, see [engawa.nvim](https://github.com/yukimemi/engawa.nvim).
 
+Engawa uses [kaishin](https://github.com/yukimemi/kaishin) to check for a binary update in the background when you open the dashboard or start an editor session. Checks are throttled to once per day. Updates do not interrupt chat; the new executable takes effect on the next launch. Run `engawa self-update` to update immediately without a prompt, or `engawa self-update --check` to check only. Set `ENGAWA_NO_AUTOUPDATE=1` to disable background updates. Mobile guests load the deployed web client instead; they do not install a CLI.
+
 ### Invite someone on a phone
 
 From a room in `engawa web`, copy its **invite link**, not the address bar. Keep Engawa running and stay in the room until your friend joins. They open the link in a modern mobile browser, check the room name and history policy, and tap **Join**. No CLI, VPN, or shared Wi-Fi is required on the phone.
