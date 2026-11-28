@@ -1,19 +1,17 @@
+mod directory;
 mod invite;
+#[path = "../../src/lobby_wire.rs"]
+mod lobby_wire;
 #[path = "../../src/protocol.rs"]
 mod protocol;
+mod session;
 mod transcript;
 
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow, ensure};
-use futures_lite::StreamExt;
-use iroh::{
-    Endpoint, EndpointId, RelayMode,
-    address_lookup::{AddrFilter, memory::MemoryLookup},
-    endpoint::presets,
-    protocol::Router,
-};
-use iroh_gossip::{Event, Gossip, GossipReceiver, GossipSender, JoinOptions, TopicId};
+use anyhow::{Result, anyhow};
+use iroh::protocol::Router;
+use iroh_gossip::TopicId;
 use js_sys::Function;
 use n0_future::time;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -22,9 +20,10 @@ use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 use web_sys::AbortSignal;
 
-use invite::Invite;
-use protocol::{FRAME, MAX_ROOM_FRAME, Packet, ROOM_TRAILER, is_hex};
-use transcript::Transcript;
+use invite::{Bootstrap, Invite};
+use lobby_wire::room_topic;
+use protocol::{Room, is_hex};
+use session::Session;
 
 fn now() -> i64 {
     js_sys::Date::now() as i64
@@ -37,6 +36,11 @@ fn js(err: impl std::fmt::Display) -> JsError {
 #[wasm_bindgen]
 pub fn validate_invite(json: &str) -> Result<(), JsError> {
     Invite::parse(json).map(drop).map_err(js)
+}
+
+#[wasm_bindgen]
+pub fn validate_lobby_invite(json: &str) -> Result<(), JsError> {
+    Bootstrap::lobby(json).map(drop).map_err(js)
 }
 
 // The listener lives exactly as long as the pending join or active gossip session.
@@ -67,6 +71,9 @@ impl Drop for AbortListener {
 enum Action {
     Send(String),
     Retract(String),
+    Enter(TopicId),
+    Create(Room),
+    Leave,
 }
 
 struct Command(Action, oneshot::Sender<Result<()>>);
@@ -136,12 +143,66 @@ impl Drop for Guest {
 }
 
 #[wasm_bindgen]
+pub struct Lobby {
+    guest: Guest,
+}
+
+#[wasm_bindgen]
+impl Lobby {
+    pub async fn enter(&self, id: String) -> Result<(), JsError> {
+        let topic = room_topic(&id).ok_or_else(|| js("部屋IDが不正です"))?;
+        self.guest.command(Action::Enter(topic)).await
+    }
+
+    pub async fn create(&self, name: String, history: bool) -> Result<(), JsError> {
+        let room = Room::new(&name, history).map_err(js)?;
+        self.guest.command(Action::Create(room)).await
+    }
+
+    pub async fn leave_room(&self) -> Result<(), JsError> {
+        self.guest.command(Action::Leave).await
+    }
+
+    pub async fn send(&self, text: String) -> Result<(), JsError> {
+        self.guest.send(text).await
+    }
+
+    pub async fn retract(&self, id: String) -> Result<(), JsError> {
+        self.guest.retract(id).await
+    }
+
+    pub async fn close(&self) -> Result<(), JsError> {
+        self.guest.close().await
+    }
+}
+
+#[wasm_bindgen]
+pub async fn join_lobby(
+    json: String,
+    on_update: Function,
+    signal: Option<AbortSignal>,
+) -> Result<Lobby, JsError> {
+    let bootstrap = Bootstrap::lobby(&json).map_err(js)?;
+    let guest = start(bootstrap, None, on_update, signal).await?;
+    Ok(Lobby { guest })
+}
+
+#[wasm_bindgen]
 pub async fn join(
     json: String,
     on_update: Function,
     signal: Option<AbortSignal>,
 ) -> Result<Guest, JsError> {
     let invite = Invite::parse(&json).map_err(js)?;
+    start(invite.bootstrap, Some(invite.room), on_update, signal).await
+}
+
+async fn start(
+    bootstrap: Bootstrap,
+    room: Option<Room>,
+    on_update: Function,
+    signal: Option<AbortSignal>,
+) -> Result<Guest, JsError> {
     let window = web_sys::window().ok_or_else(|| js("ブラウザーで開いてください"))?;
     if !window.is_secure_context() {
         return Err(js("HTTPSで開いてください"));
@@ -151,12 +212,18 @@ pub async fn join(
     }
     let stop = CancellationToken::new();
     let listener = signal.map(|s| AbortListener::new(s, &stop)).transpose()?;
-    let mut router = None;
+    let mut router: Option<Router> = None;
+    let public = room.is_none();
+    let connecting = Session::connect(bootstrap, room, &mut router, &on_update);
     let connected = tokio::select! {
         biased;
         _ = stop.cancelled() => Err(anyhow!("参加を中止しました")),
-        result = time::timeout(Duration::from_secs(30), Session::connect(invite, &mut router, &on_update)) => {
-            result.unwrap_or_else(|_| Err(anyhow!("部屋に接続できません。招待元が同じ部屋にいるか確認してください")))
+        result = time::timeout(Duration::from_secs(30), connecting) => {
+            result.unwrap_or_else(|_| Err(anyhow!(if public {
+                "ロビーに接続できません。招待元がオンラインか確認してください"
+            } else {
+                "部屋に接続できません。招待元が同じ部屋にいるか確認してください"
+            })))
         }
     };
     let mut session = match connected {
@@ -194,7 +261,11 @@ pub async fn join(
             |err| format!("接続が終了しました: {err}"),
             |_| "退出しました".into(),
         );
-        let snapshot = serde_json::json!({"status": status, "connected": false, "messages": []});
+        let snapshot = if public {
+            serde_json::json!({"status": status, "connected": false, "room": null, "rooms": [], "messages": []})
+        } else {
+            serde_json::json!({"status": status, "connected": false, "messages": []})
+        };
         let _ = notify(&on_update, &snapshot.to_string());
         complete.send_replace(Some(result.map_err(|err| err.to_string())));
     });
@@ -206,168 +277,6 @@ fn notify(callback: &Function, json: &str) -> Result<()> {
         .call1(&JsValue::UNDEFINED, &JsValue::from_str(json))
         .map_err(|_| anyhow!("画面を更新できません"))?;
     Ok(())
-}
-
-struct Session {
-    transcript: Transcript,
-    gossip: Gossip,
-    tx: GossipSender,
-    rx: GossipReceiver,
-    topic: TopicId,
-    seed: EndpointId,
-    endpoint: EndpointId,
-    sequence: u64,
-}
-
-impl Session {
-    fn options(seed: EndpointId) -> JoinOptions {
-        JoinOptions::with_bootstrap([seed]).with_subscription_capacity(256)
-    }
-
-    async fn connect(
-        invite: Invite,
-        owner: &mut Option<Router>,
-        callback: &Function,
-    ) -> Result<Self> {
-        let seed = invite.host.id;
-        let topic = invite.room.id.parse().context("部屋IDが不正です")?;
-        let transcript = Transcript::new(invite.room, now())?;
-        // Browser builds of Minimal have neither IP transports nor DNS discovery. The only
-        // bootstrap address is the authenticated iroh endpoint at the invited WSS relay.
-        let builder = Endpoint::builder(presets::Minimal)
-            .relay_mode(RelayMode::custom([invite.relay]))
-            .addr_filter(AddrFilter::relay_only())
-            .address_lookup(MemoryLookup::from_endpoint_info([invite.host]));
-        #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
-        let builder = builder.clear_ip_transports();
-        let ep = builder.bind().await.context("ピアを起動できません")?;
-        let endpoint = ep.id();
-        let gossip = Gossip::builder()
-            .max_message_size(MAX_ROOM_FRAME + 128)
-            .spawn(ep.clone());
-        *owner = Some(
-            Router::builder(ep.clone())
-                .accept(iroh_gossip::ALPN, gossip.clone())
-                .spawn(),
-        );
-        ep.online().await;
-        let mut joined = gossip
-            .subscribe_with_opts(topic, Self::options(seed))
-            .await?;
-        joined
-            .joined()
-            .await
-            .context("部屋のピアに接続できません")?;
-        let (tx, rx) = joined.split();
-        let mut session = Self {
-            transcript,
-            gossip,
-            tx,
-            rx,
-            topic,
-            seed,
-            endpoint,
-            sequence: 0,
-        };
-        session.hello().await?;
-        session.update(callback)?;
-        Ok(session)
-    }
-
-    fn update(&self, callback: &Function) -> Result<()> {
-        let connected = self.rx.is_joined();
-        let status = if connected {
-            "部屋に接続しました"
-        } else {
-            "ピアとの接続が切れました"
-        };
-        notify(callback, &self.transcript.snapshot(status, connected)?)
-    }
-
-    async fn broadcast(&mut self, mut bytes: Vec<u8>) -> Result<()> {
-        self.sequence += 1;
-        bytes.reserve(ROOM_TRAILER);
-        bytes.extend_from_slice(&self.endpoint.as_bytes()[..8]);
-        bytes.extend_from_slice(&self.sequence.to_be_bytes());
-        self.tx
-            .broadcast(bytes.into())
-            .await
-            .context("送信できません")
-    }
-
-    async fn hello(&mut self) -> Result<()> {
-        if self.transcript.retained() {
-            self.broadcast(Packet::Hello.encode()?).await?;
-        }
-        Ok(())
-    }
-
-    async fn publish(&mut self, action: Action) -> Result<bool> {
-        ensure!(self.rx.is_joined(), "部屋に接続していません");
-        let now = now();
-        let packet = match action {
-            Action::Send(text) => self.transcript.post(&text, now)?,
-            Action::Retract(id) => self.transcript.retract(&id, now)?,
-        };
-        self.broadcast(packet.encode()?).await?;
-        let Packet::Item(record) = packet else {
-            unreachable!()
-        };
-        Ok(self.transcript.apply(record))
-    }
-
-    async fn serve(
-        &mut self,
-        mut commands: mpsc::Receiver<Command>,
-        callback: &Function,
-    ) -> Result<()> {
-        let period = Duration::from_secs(20);
-        let mut tick = time::interval_at(time::Instant::now() + period, period);
-        tick.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
-        let mut last_hello = time::Instant::now();
-        loop {
-            let changed = tokio::select! {
-                cmd = commands.recv() => {
-                    let Some(Command(action, reply)) = cmd else { return Ok(()) };
-                    let result = self.publish(action).await;
-                    let changed = matches!(result, Ok(true));
-                    let _ = reply.send(result.map(|_| ()));
-                    changed
-                }
-                event = self.rx.next() => match event.context("部屋の購読が終了しました")?? {
-                    Event::NeighborUp(_) => { self.hello().await?; true }
-                    Event::NeighborDown(_) => true,
-                    Event::Lagged => {
-                        // Lag can hide neighbor changes as well as messages. A fresh subscription
-                        // first emits its current neighbors, then we reconcile from that snapshot.
-                        (self.tx, self.rx) = self.gossip.subscribe_with_opts(self.topic, Self::options(self.seed)).await?.split();
-                        true
-                    }
-                    Event::Received(msg) => {
-                        let wire = &msg.content;
-                        if !(ROOM_TRAILER + 1..=FRAME + ROOM_TRAILER).contains(&wire.len()) { continue; }
-                        let Ok(packet) = serde_json::from_slice(&wire[..wire.len() - ROOM_TRAILER]) else { continue };
-                        let (changed, replies) = self.transcript.receive(packet, now())?;
-                        for bytes in replies { self.broadcast(bytes).await?; }
-                        changed
-                    }
-                    _ => false,
-                },
-                _ = tick.tick() => {
-                    if !self.rx.is_joined() {
-                        self.tx.join_peers(vec![self.seed]).await?;
-                    } else if last_hello.elapsed() >= Duration::from_secs(60) {
-                        self.hello().await?;
-                        last_hello = time::Instant::now();
-                    }
-                    self.transcript.expire(now())
-                }
-            };
-            if changed {
-                self.update(callback)?;
-            }
-        }
-    }
 }
 
 #[cfg(test)]

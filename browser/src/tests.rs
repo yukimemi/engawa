@@ -1,7 +1,14 @@
 use serde_json::{Value, json};
 
 use super::*;
-use protocol::{Room, SKEW, WEEK};
+use protocol::{Packet, Room, SKEW, WEEK};
+use transcript::Transcript;
+
+fn new_transcript(room: Room, now: i64) -> Transcript {
+    let mut secret = [0; 32];
+    getrandom::fill(&mut secret).unwrap();
+    Transcript::new(room, now, ed25519_dalek::SigningKey::from_bytes(&secret))
+}
 
 fn incoming(ledger: &mut Transcript, packet: Packet, time: i64) -> Vec<Packet> {
     ledger
@@ -14,16 +21,16 @@ fn incoming(ledger: &mut Transcript, packet: Packet, time: i64) -> Vec<Packet> {
 }
 
 fn messages(ledger: &Transcript) -> Vec<Value> {
-    let state: Value = serde_json::from_str(&ledger.snapshot("", true).unwrap()).unwrap();
-    state["messages"].as_array().unwrap().clone()
+    let state = serde_json::to_value(transcript::Messages(Some(ledger))).unwrap();
+    state.as_array().unwrap().clone()
 }
 
 #[test]
 fn retained_room_reconciles_posts_and_receipts_across_ephemeral_signers() {
     let room = Room::new("テスト", true).unwrap();
     let now = 2 * WEEK;
-    let mut incumbent = Transcript::new(room.clone(), now - 1000).unwrap();
-    let mut newcomer = Transcript::new(room.clone(), now).unwrap();
+    let mut incumbent = new_transcript(room.clone(), now - 1000);
+    let mut newcomer = new_transcript(room.clone(), now);
     let original = incumbent.post("履歴", now - 500).unwrap();
     let replay = original.encode().unwrap();
     incoming(&mut incumbent, original, now);
@@ -58,7 +65,7 @@ fn retained_room_reconciles_posts_and_receipts_across_ephemeral_signers() {
 fn live_room_ignores_reconciliation_and_old_or_tampered_posts() {
     let room = Room::new("ライブ", false).unwrap();
     let now = 2 * WEEK;
-    let mut guest = Transcript::new(room.clone(), now).unwrap();
+    let mut guest = new_transcript(room.clone(), now);
     let old = guest.post("以前", now - SKEW - 1).unwrap();
     incoming(&mut guest, old, now);
     let Packet::Item(mut bad) = guest.post("改変前", now).unwrap() else {
@@ -115,7 +122,7 @@ fn evicting_a_withdrawal_does_not_make_its_message_replayable() {
     let room = Room::new("上限", true).unwrap();
     let key = SigningKey::from_bytes(&[42; 32]);
     let now = 2 * WEEK;
-    let mut guest = Transcript::new(room.clone(), now).unwrap();
+    let mut guest = new_transcript(room.clone(), now);
     let mut posts = Vec::new();
     for i in 0..=POSTS {
         let record = Record::new(&key, &room.id, now + i as i64, "本文").unwrap();
@@ -130,4 +137,51 @@ fn evicting_a_withdrawal_does_not_make_its_message_replayable() {
     }
     incoming(&mut guest, Packet::Item(oldest), now + POSTS as i64);
     assert!(messages(&guest).is_empty());
+}
+
+#[test]
+fn lobby_bootstrap_cannot_smuggle_a_room_or_alternate_address() {
+    let id = iroh::SecretKey::generate().public().to_string();
+    let fields = json!({"v": 1, "kind":"lobby", "peer":id, "relay":"https://relay.example.org/"});
+    assert!(Bootstrap::lobby(&fields.to_string()).is_ok());
+    assert!(Invite::parse(&fields.to_string()).is_err());
+    for (key, value) in [
+        ("v", json!(2)),
+        ("kind", json!("room")),
+        ("room", json!("arbitrary")),
+        ("peer", json!("localhost:42")),
+        ("relay", json!("http://relay.example.org")),
+        ("relay", json!("https://localhost./")),
+        ("relay", json!("https://[::1]/")),
+        ("relay", json!("https://relay.example.org/api")),
+        ("address", json!("wss://untrusted.example.org")),
+    ] {
+        let mut altered = fields.clone();
+        altered[key] = value;
+        assert!(Bootstrap::lobby(&altered.to_string()).is_err(), "{altered}");
+    }
+}
+
+#[test]
+fn switching_discards_live_bodies_but_retains_history_and_ownership() {
+    let time = 2 * WEEK;
+    for history in [false, true] {
+        let mut ledger = new_transcript(Room::new("同じ名前", history).unwrap(), time);
+        let packet = ledger.post("切り替え前", time).unwrap();
+        incoming(&mut ledger, packet, time);
+        let id = messages(&ledger)[0]["id"].as_str().unwrap().to_owned();
+        ledger.leave();
+        ledger.resume(time + 1);
+        if history {
+            assert!(messages(&ledger)[0]["mine"].as_bool().unwrap());
+            assert!(ledger.retract(&id, time + 1).is_ok());
+        } else {
+            assert!(messages(&ledger).is_empty());
+            assert!(ledger.retract(&id, time + 1).is_err());
+        }
+    }
+    assert_eq!(
+        serde_json::to_value(transcript::Messages(None)).unwrap(),
+        json!([])
+    );
 }

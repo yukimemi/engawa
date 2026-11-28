@@ -36,11 +36,8 @@ pub struct Transcript {
 }
 
 impl Transcript {
-    pub fn new(room: Room, since: i64) -> Result<Self> {
-        let mut secret = [0; 32];
-        getrandom::fill(&mut secret)?;
-        let key = SigningKey::from_bytes(&secret);
-        Ok(Self {
+    pub fn new(room: Room, since: i64, key: SigningKey) -> Self {
+        Self {
             room,
             author: hex::encode(key.verifying_key().to_bytes()),
             key,
@@ -50,7 +47,25 @@ impl Transcript {
             receipts: BTreeSet::new(),
             floor: None,
             last_offer: None,
-        })
+        }
+    }
+
+    pub fn room(&self) -> &Room {
+        &self.room
+    }
+
+    pub fn leave(&mut self) {
+        if !self.retained() {
+            for (_, id) in std::mem::take(&mut self.posts) {
+                self.entries.remove(&id);
+            }
+        }
+    }
+
+    pub fn resume(&mut self, now: i64) {
+        self.since = now;
+        self.last_offer = None;
+        self.expire(now);
     }
 
     pub fn retained(&self) -> bool {
@@ -148,6 +163,23 @@ impl Transcript {
         before != self.posts.len()
     }
 
+    pub fn inventory(&mut self, now: i64) -> Result<Vec<Vec<u8>>> {
+        self.expire(now);
+        self.last_offer = Some(now);
+        let mut replies = Vec::new();
+        let mut page = Vec::with_capacity(PAGE);
+        for (id, entry) in &self.entries {
+            page.push((id.clone(), entry.record().dead()));
+            if page.len() == PAGE {
+                replies.push(Packet::Offer(std::mem::take(&mut page)).encode()?);
+            }
+        }
+        if !page.is_empty() {
+            replies.push(Packet::Offer(page).encode()?);
+        }
+        Ok(replies)
+    }
+
     pub fn receive(&mut self, packet: Packet, now: i64) -> Result<(bool, Vec<Vec<u8>>)> {
         let mut replies = Vec::new();
         let mut changed = self.expire(now);
@@ -164,17 +196,7 @@ impl Transcript {
             }
             Packet::Hello if self.retained() => {
                 if self.last_offer.is_none_or(|last| now - last >= 2000) {
-                    self.last_offer = Some(now);
-                    let mut page = Vec::with_capacity(PAGE);
-                    for (id, entry) in &self.entries {
-                        page.push((id.clone(), entry.record().dead()));
-                        if page.len() == PAGE {
-                            replies.push(Packet::Offer(std::mem::take(&mut page)).encode()?);
-                        }
-                    }
-                    if !page.is_empty() {
-                        replies.push(Packet::Offer(page).encode()?);
-                    }
+                    replies = self.inventory(now)?;
                 }
             }
             Packet::Offer(mut keys) if self.retained() && valid_page(&keys) => {
@@ -202,8 +224,12 @@ impl Transcript {
         }
         Ok((changed, replies))
     }
+}
 
-    pub fn snapshot(&self, status: &str, connected: bool) -> Result<String> {
+pub struct Messages<'a>(pub Option<&'a Transcript>);
+
+impl Serialize for Messages<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         #[derive(Serialize)]
         struct Message<'a> {
             id: &'a str,
@@ -211,35 +237,22 @@ impl Transcript {
             mine: bool,
             author: &'a str,
         }
-        struct Messages<'a>(&'a Transcript);
-        impl Serialize for Messages<'_> {
-            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-                serializer.collect_seq(self.0.posts.iter().map(|(_, id)| {
-                    let entry = &self.0.entries[id];
-                    let record = entry.record();
-                    let Body::Message { text, .. } = &record.body else {
-                        unreachable!()
-                    };
-                    Message {
-                        id,
-                        text,
-                        mine: record.author == self.0.author,
-                        author: &entry.label,
-                    }
-                }))
+        let Some(t) = self.0 else {
+            return serializer.collect_seq(std::iter::empty::<Message>());
+        };
+        serializer.collect_seq(t.posts.iter().map(|(_, id)| {
+            let entry = &t.entries[id];
+            let record = entry.record();
+            let Body::Message { text, .. } = &record.body else {
+                unreachable!()
+            };
+            Message {
+                id,
+                text,
+                mine: record.author == t.author,
+                author: &entry.label,
             }
-        }
-        #[derive(Serialize)]
-        struct Snapshot<'a> {
-            status: &'a str,
-            connected: bool,
-            messages: Messages<'a>,
-        }
-        Ok(serde_json::to_string(&Snapshot {
-            status,
-            connected,
-            messages: Messages(self),
-        })?)
+        }))
     }
 }
 

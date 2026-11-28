@@ -7,7 +7,7 @@ use std::{
     env,
     future::pending,
     net::{Ipv4Addr, SocketAddrV4},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, anyhow, ensure};
@@ -15,7 +15,7 @@ use distributed_topic_tracker::{AutoDiscoveryGossip, RecordPublisher, TopicId as
 use ed25519_dalek::SigningKey;
 use futures_lite::StreamExt;
 use iroh::{
-    Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, SecretKey, Signature, Watcher,
+    Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, SecretKey, Watcher,
     address_lookup::memory::MemoryLookup,
     endpoint::{NetReportConfig, PortmapperConfig, presets},
     protocol::Router,
@@ -23,30 +23,26 @@ use iroh::{
 use iroh_gossip::{
     Event as GossipEvent, Gossip, GossipReceiver, GossipSender, JoinOptions, TopicId,
 };
-use serde::Deserialize;
 use tokio::{sync::mpsc, task::JoinSet, time};
 
-use crate::protocol::{MAX_ROOM_FRAME, ROOM_TRAILER, public_relay};
+use crate::lobby_wire::{
+    HINT_TTL, InviteRelay, MAX_HINT_ROOMS, MAX_ROOM_PEERS, REFRESH, lobby_topic, open_notice,
+    room_topic, signed_notice,
+};
+use crate::protocol::{MAX_ROOM_FRAME, ROOM_TRAILER, Room, public_relay};
 
 const LOBBY: &str = "engawa/public-lobby/v1";
-const NOTICE_TAG: &[u8] = b"engawa/notice/v1\0";
-const MAX_NOTICE: usize = 1024;
-const REFRESH: Duration = Duration::from_secs(20);
-const HINT_TTL: Duration = Duration::from_secs(120);
-const MAX_HINT_ROOMS: usize = 256;
-const MAX_ROOM_PEERS: usize = 8;
 
 #[derive(Debug)]
 pub enum Cmd {
-    Join(String),
+    Join(Room),
     Leave,
     Send(Vec<u8>),
-    Announce(Vec<u8>),
 }
 
 #[derive(Debug)]
 pub enum Event {
-    Lobby(Vec<u8>),
+    Lobby(Room, u64),
     Room(String, Vec<u8>),
     Subscribed(String),
     InviteEndpoint(Option<(String, String)>),
@@ -54,64 +50,49 @@ pub enum Event {
     Status(String),
 }
 
-struct Room {
-    id: String,
+struct Subscription {
+    room: Room,
     topic: TopicId,
     tx: GossipSender,
     rx: GossipReceiver,
-    notice: Option<Vec<u8>>,
 }
 
 #[derive(Default)]
-struct Hints(HashMap<TopicId, VecDeque<(EndpointId, Instant)>>);
+struct Hints(HashMap<TopicId, VecDeque<(EndpointId, u64)>>);
 
 impl Hints {
-    fn remember(&mut self, topic: TopicId, peer: EndpointId, now: Instant) {
+    fn remember(&mut self, topic: TopicId, peer: EndpointId, stamp: u64) {
         if self.0.len() >= MAX_HINT_ROOMS && !self.0.contains_key(&topic) {
             // Do not let unknown rooms displace live rooms on every packet.
             return;
         }
         let peers = self.0.entry(topic).or_default();
-        peers.retain(|(id, _)| *id != peer);
+        if let Some(entry) = peers.iter_mut().find(|p| p.0 == peer) {
+            entry.1 = entry.1.max(stamp);
+            return;
+        }
         if peers.len() == MAX_ROOM_PEERS {
             peers.pop_front();
         }
-        peers.push_back((peer, now));
+        peers.push_back((peer, stamp));
     }
 
-    fn peers(&self, topic: TopicId) -> impl Iterator<Item = EndpointId> + '_ {
-        self.0.get(&topic).into_iter().flatten().map(|p| p.0)
+    fn peers(&self, topic: TopicId, now: u64) -> impl Iterator<Item = EndpointId> + '_ {
+        self.0
+            .get(&topic)
+            .into_iter()
+            .flatten()
+            .filter_map(move |&(peer, stamp)| {
+                (now.saturating_sub(stamp) <= HINT_TTL.as_secs()).then_some(peer)
+            })
     }
 
-    fn expire(&mut self, now: Instant) {
+    fn expire(&mut self, now: u64) {
         self.0.retain(|_, peers| {
-            while peers
-                .front()
-                .is_some_and(|p| now.duration_since(p.1) >= HINT_TTL)
-            {
-                peers.pop_front();
-            }
+            peers.retain(|&(_, stamp)| now.saturating_sub(stamp) <= HINT_TTL.as_secs());
             !peers.is_empty()
         });
     }
-}
-
-fn room_topic(id: &str) -> Option<TopicId> {
-    if id.len() != 64 || id.bytes().any(|b| b.is_ascii_uppercase()) {
-        return None;
-    }
-    id.parse().ok()
-}
-
-fn notice_topic(payload: &[u8]) -> Option<TopicId> {
-    #[derive(Deserialize)]
-    struct Notice<'a> {
-        id: &'a str,
-    }
-    if payload.len() > MAX_NOTICE {
-        return None;
-    }
-    room_topic(serde_json::from_slice::<Notice<'_>>(payload).ok()?.id)
 }
 
 fn unix_seconds() -> u64 {
@@ -121,44 +102,15 @@ fn unix_seconds() -> u64 {
         .as_secs()
 }
 
-// Signature covers the protocol tag, timestamp, sequence and original metadata. Gossip's
-// delivered_from identifies the last hop, not the endpoint that can bootstrap the room.
-fn signed_notice(key: &SecretKey, seconds: u64, sequence: u64, notice: &[u8]) -> Vec<u8> {
-    let mut wire =
-        Vec::with_capacity(NOTICE_TAG.len() + 16 + notice.len() + 32 + Signature::LENGTH);
-    wire.extend_from_slice(NOTICE_TAG);
-    wire.extend_from_slice(&seconds.to_be_bytes());
-    wire.extend_from_slice(&sequence.to_be_bytes());
-    wire.extend_from_slice(notice);
-    let sig = key.sign(&wire);
-    wire.extend_from_slice(key.public().as_bytes());
-    wire.extend_from_slice(&sig.to_bytes());
-    wire
-}
-
-fn open_notice(wire: &[u8], now: u64) -> Option<(EndpointId, TopicId, &[u8])> {
-    let (wire, sig) = wire.split_last_chunk::<{ Signature::LENGTH }>()?;
-    let (signed, key) = wire.split_last_chunk::<32>()?;
-    let (stamp, rest) = signed.strip_prefix(NOTICE_TAG)?.split_first_chunk::<8>()?;
-    let (_, payload) = rest.split_first_chunk::<8>()?;
-    if now.abs_diff(u64::from_be_bytes(*stamp)) > HINT_TTL.as_secs() {
-        return None;
-    }
-    let topic = notice_topic(payload)?;
-    let peer = EndpointId::from_bytes(key).ok()?;
-    peer.verify(signed, &Signature::from_bytes(sig)).ok()?;
-    Some((peer, topic, payload))
-}
-
 async fn announce(
     tx: &GossipSender,
-    room: Option<&Room>,
+    room: Option<&Subscription>,
     key: &SecretKey,
     seq: &mut u64,
 ) -> Result<()> {
-    if let Some(notice) = room.and_then(|r| r.notice.as_deref()) {
+    if let Some(r) = room {
         *seq += 1;
-        tx.broadcast(signed_notice(key, unix_seconds(), *seq, notice).into())
+        tx.broadcast(signed_notice(key, unix_seconds(), *seq, &r.room).into())
             .await?;
     }
     Ok(())
@@ -222,6 +174,7 @@ pub async fn run(mut cmd: mpsc::Receiver<Cmd>, events: mpsc::Sender<Event>) -> R
                 .context("ENGAWA_INVITE_RELAY must be UTF-8")?,
         )?;
         let endpoint = Endpoint::builder(presets::Minimal)
+            .address_lookup(InviteRelay(relay.clone()))
             .relay_mode(RelayMode::custom([relay]))
             .clear_ip_transports()
             .portmapper_config(PortmapperConfig::Disabled)
@@ -240,7 +193,7 @@ pub async fn run(mut cmd: mpsc::Receiver<Cmd>, events: mpsc::Sender<Event>) -> R
         .accept(iroh_gossip::ALPN, gossip.clone())
         .spawn();
     let tracker_topic = TrackerId::from(LOBBY);
-    let lobby_id = TopicId::from_bytes(tracker_topic.hash());
+    let lobby_id = lobby_topic();
     let (lobby_tx, mut lobby_rx) = gossip
         .subscribe_with_opts(
             lobby_id,
@@ -280,7 +233,7 @@ pub async fn run(mut cmd: mpsc::Receiver<Cmd>, events: mpsc::Sender<Event>) -> R
         "公開ロビーのピアを探索中".into()
     };
     emit(&events, Event::Status(status)).await?;
-    let mut room: Option<Room> = None;
+    let mut room: Option<Subscription> = None;
     let mut hints = Hints::default();
     let mut seq = 0u64;
     let mut refresh = time::interval_at(time::Instant::now() + REFRESH, REFRESH);
@@ -314,20 +267,14 @@ pub async fn run(mut cmd: mpsc::Receiver<Cmd>, events: mpsc::Sender<Event>) -> R
             command = cmd.recv() => match command {
                 None => break,
                 Some(Cmd::Leave) => room = None,
-                Some(Cmd::Join(id)) => {
-                    let topic = room_topic(&id).context("invalid room id")?;
-                    ensure!(topic != lobby_id, "room id collides with the lobby");
+                Some(Cmd::Join(meta)) => {
+                    let topic = room_topic(&meta.id).context("invalid room id")?;
                     if room.as_ref().is_some_and(|r| r.topic == topic) { continue; }
-                    let opts = JoinOptions::with_bootstrap(hints.peers(topic)).with_subscription_capacity(256);
+                    let opts = JoinOptions::with_bootstrap(hints.peers(topic, unix_seconds())).with_subscription_capacity(256);
                     let (tx, rx) = gossip.subscribe_with_opts(topic, opts).await?.split();
-                    emit(&events, Event::Subscribed(id.clone())).await?;
-                    room = Some(Room { topic, id, tx, rx, notice: None });
-                }
-                Some(Cmd::Announce(notice)) => {
-                    if let Some(r) = &mut room && notice_topic(&notice) == Some(r.topic) {
-                        r.notice = Some(notice);
-                        announce(&lobby_tx, Some(r), key, &mut seq).await?;
-                    }
+                    emit(&events, Event::Subscribed(meta.id.clone())).await?;
+                    room = Some(Subscription { topic, room: meta, tx, rx });
+                    announce(&lobby_tx, room.as_ref(), key, &mut seq).await?;
                 }
                 Some(Cmd::Send(mut payload)) => {
                     if let Some(r) = &room && !payload.is_empty() && payload.len() <= MAX_ROOM_FRAME {
@@ -342,13 +289,14 @@ pub async fn run(mut cmd: mpsc::Receiver<Cmd>, events: mpsc::Sender<Event>) -> R
             },
             event = lobby_rx.next() => match event.context("lobby subscription closed")?? {
                 GossipEvent::Received(msg) => {
-                    if let Some((peer, topic, notice)) = open_notice(&msg.content, unix_seconds())
-                        && peer != me && topic != lobby_id {
-                        hints.remember(topic, peer, Instant::now());
+                    let now = unix_seconds();
+                    if let Some((peer, topic, meta, stamp)) = open_notice(&msg.content, now)
+                        && peer != me {
+                        hints.remember(topic, peer, stamp.min(now));
                         if let Some(r) = &room && r.topic == topic && !r.rx.is_joined() {
                             r.tx.join_peers(vec![peer]).await?;
                         }
-                        emit(&events, Event::Lobby(notice.to_vec())).await?;
+                        emit(&events, Event::Lobby(meta, stamp)).await?;
                     }
                 }
                 GossipEvent::NeighborUp(_) => {
@@ -364,16 +312,16 @@ pub async fn run(mut cmd: mpsc::Receiver<Cmd>, events: mpsc::Sender<Event>) -> R
                 let r = room.as_ref().expect("room event requires subscription");
                 match event.context("room subscription closed")?? {
                     GossipEvent::Received(msg) if msg.content.len() > ROOM_TRAILER && msg.content.len() <= MAX_ROOM_FRAME + ROOM_TRAILER => {
-                        emit(&events, Event::Room(r.id.clone(), msg.content[..msg.content.len()-ROOM_TRAILER].to_vec())).await?;
+                        emit(&events, Event::Room(r.room.id.clone(), msg.content[..msg.content.len()-ROOM_TRAILER].to_vec())).await?;
                     }
                     GossipEvent::NeighborUp(_) | GossipEvent::Lagged => {
-                        emit(&events, Event::Ready(r.id.clone())).await?;
+                        emit(&events, Event::Ready(r.room.id.clone())).await?;
                     }
                     _ => {}
                 }
             },
             _ = refresh.tick() => {
-                hints.expire(Instant::now());
+                hints.expire(unix_seconds());
                 if !lobby_rx.is_joined() && let Some(seed) = seed {
                     lobby_tx.join_peers(vec![seed]).await?;
                 }
@@ -392,20 +340,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn notices_verify_origin_metadata_and_freshness() {
-        let key = SecretKey::generate();
-        let notice = format!(
-            r#"{{"id":"{}","name":"部屋","history":false}}"#,
-            "cd".repeat(32)
+    fn lobby_topic_matches_the_native_discovery_tracker() {
+        assert_eq!(
+            lobby_topic(),
+            TopicId::from_bytes(TrackerId::from(LOBBY).hash())
         );
-        let mut wire = signed_notice(&key, 1000, 7, notice.as_bytes());
-        let (peer, topic, payload) = open_notice(&wire, 1001).unwrap();
-        assert_eq!(peer, key.public());
-        assert_eq!(Some(topic), notice_topic(notice.as_bytes()));
-        assert_eq!(payload, notice.as_bytes());
-        assert!(open_notice(&wire, 2000).is_none());
-        wire[NOTICE_TAG.len() + 15] ^= 1;
-        assert!(open_notice(&wire, 1000).is_none());
+    }
+
+    #[test]
+    fn forwarded_or_replayed_notices_do_not_extend_origin_hint_ttl() {
+        let mut hints = Hints::default();
+        let room = Room::new("本棚", false).unwrap();
+        let key = SecretKey::generate();
+        let wire = signed_notice(&key, 1000, 7, &room);
+        let (peer, topic, _, stamp) = open_notice(&wire, 1119).unwrap();
+        hints.remember(topic, peer, stamp);
+        assert_eq!(hints.peers(topic, 1120).next(), Some(key.public()));
+        assert!(hints.peers(topic, 1121).next().is_none());
+        hints.expire(1121);
+        assert!(hints.0.is_empty());
     }
 
     #[test]

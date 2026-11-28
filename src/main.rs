@@ -1,3 +1,4 @@
+mod lobby_wire;
 mod model;
 mod network;
 mod protocol;
@@ -176,7 +177,10 @@ async fn worker(
                 let result = if job.op == "state" {
                     let mut state = model.state();
                     state["invite_base"] = json!(invite_base);
-                    if !online { state["invite"] = Value::Null; }
+                    if !online || commands.is_closed() {
+                        state["invite"] = Value::Null;
+                        state["lobby_invite"] = Value::Null;
+                    }
                     if let Some(error) = failure { state["status"] = json!(error); }
                     Ok(state)
                 } else if !online || pending.len() > 2048 {

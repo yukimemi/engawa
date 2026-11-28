@@ -1,7 +1,7 @@
 const $ = id => document.getElementById(id);
 const utf8 = new TextEncoder();
 const invalid = '招待リンクが正しくありません。招待した人から新しいリンクを受け取ってください。';
-let runtime, invite, session, revision = 0;
+let runtime, invite, session, retryMode, revision = 0;
 let closing = Promise.resolve();
 
 function label(node, value) {
@@ -13,19 +13,19 @@ function error(message = '') {
   $('error').hidden = !message;
 }
 
-function parseFragment(hash) {
-  if (!hash) throw new Error('PC の engawa で部屋に入り、「この部屋に招待する」から作ったリンクを開いてください。');
-  if (hash.length > 2048) throw new Error(invalid);
-  const keys = ['v', 'room', 'name', 'history', 'peer', 'relay'];
-  const params = new URLSearchParams(hash.slice(1));
-  if ([...params].length !== keys.length || keys.some(key => !params.has(key)) ||
-      params.get('v') !== '1' || !['0', '1'].includes(params.get('history'))) throw new Error(invalid);
-  return JSON.stringify({v: 1, room: params.get('room'), name: params.get('name'),
-    history: params.get('history') === '1', peer: params.get('peer'), relay: params.get('relay')});
+function parseInviteUrl(url) {
+  const hash = url.hash;
+  if (!hash) throw new Error('engawa の「ロビーに招待する」または「この部屋に招待する」から作ったリンクを開いてください。');
+  if (hash.length > 2048 || url.search || url.username || url.password) throw new Error(invalid);
+  const params = new URLSearchParams(hash.slice(1)), lobby = params.get('kind') === 'lobby';
+  const keys = lobby ? ['v', 'kind', 'peer', 'relay'] : ['v', 'room', 'name', 'history', 'peer', 'relay'];
+  if ([...params].length !== keys.length || keys.some(key => !params.has(key)) || params.get('v') !== '1') throw new Error(invalid);
+  const peer = params.get('peer'), relay = params.get('relay');
+  if (lobby) return {v: 1, kind: 'lobby', peer, relay};
+  if (!['0', '1'].includes(params.get('history'))) throw new Error(invalid);
+  return {v: 1, room: params.get('room'), name: params.get('name'), history: params.get('history') === '1', peer, relay};
 }
 
-// Loading the local module validates the same room hash and relay rules as the native host.
-// Only join() starts a network peer, and it is called solely by the two participation buttons.
 async function loadRuntime() {
   if (!runtime) {
     runtime = import('./pkg/engawa_browser.js').then(async module => {
@@ -39,18 +39,42 @@ async function loadRuntime() {
   return runtime;
 }
 
+function policy(history) {
+  return history ? '履歴あり · 履歴を持つ参加者から直近7日・最大200件を同期します。' : '履歴なし · 入室中に届いた発言だけを表示します。';
+}
+
 function controls() {
-  const ready = !!session?.guest && session.connected;
-  $('join').hidden = !!session;
+  const s = session, ready = !!s?.guest && s.connected;
+  const lobby = s ? s.mode === 'lobby' : invite?.data.kind === 'lobby';
+  const inRoom = !!s?.guest && (!lobby || !!s.room);
+  const info = lobby ? s?.rooms.find(r => r.id === s.room) : invite?.data;
+  label($('room-name'), info ? '#' + info.name : lobby ? '公開ロビー' : 'engawa への招待');
+  label($('policy'), info ? policy(info.history) : '');
+  $('help').hidden = !invite || !!s;
+  $('host-note').hidden = !invite || !!s;
+  label($('host-note'), lobby ? '招待した人の engawa が起動していれば接続できます。参加前には接続しません。'
+    : '部屋に直接参加するには、招待した人がこの部屋を開いている必要があります。「ロビーへ」なら、その人の engawa を経由して別の公開の部屋も選べます。');
+  $('join').hidden = !!s || (!!retryMode && !(retryMode === 'lobby' && invite?.direct));
   $('join').disabled = !invite;
-  $('retry').hidden = !session?.guest || session.connected;
-  $('leave').hidden = !session;
-  label($('leave'), session?.guest ? '退室' : '接続をやめる');
-  $('chat').hidden = !session?.guest;
+  label($('join'), lobby ? 'ロビーに参加する' : '参加する');
+  $('open-lobby').hidden = !invite?.direct || lobby || retryMode === 'lobby';
+  $('open-lobby').disabled = !!s?.busy;
+  label($('open-lobby'), s?.guest ? 'この部屋を退室してロビーへ' : 'ロビーへ');
+  $('retry').hidden = s ? !s.guest || s.connected : !retryMode;
+  label($('retry'), (s?.mode || retryMode) === 'lobby' ? 'ロビーに接続し直す' : '部屋に接続し直す');
+  $('leave').hidden = !s;
+  label($('leave'), !s?.guest ? '接続をやめる' : lobby ? 'ロビーから切断' : '退室');
+  $('back-to-lobby').hidden = !(inRoom && lobby);
+  $('back-to-lobby').disabled = !!s?.busy;
+  $('directory').hidden = !(s?.guest && lobby && !s.room);
+  const browsing = ready && lobby && !s.room && !s.busy;
+  for (const b of $('rooms').querySelectorAll('button')) b.disabled = !browsing;
+  $('create').querySelector('button').disabled = !browsing || !$('name').value.trim();
+  $('chat').hidden = !inRoom;
   const text = $('draft').value, length = utf8.encode(text).length;
   label($('size'), `${length} / 1024 バイト`);
-  $('send').disabled = !ready || session.busy || !text.trim() || length > 1024;
-  for (const b of $('messages').querySelectorAll('.retract:not([hidden])')) b.disabled = !ready || session.busy;
+  $('send').disabled = !inRoom || !ready || s.busy || !text.trim() || length > 1024;
+  for (const b of $('messages').querySelectorAll('.retract:not([hidden])')) b.disabled = !inRoom || !ready || s.busy;
 }
 
 function stop() {
@@ -64,6 +88,9 @@ function stop() {
     });
   }
   $('draft').value = '';
+  $('rooms').replaceChildren();
+  $('create').reset();
+  $('create').closest('details').open = false;
   $('messages').replaceChildren();
   $('empty').hidden = false;
   controls();
@@ -72,21 +99,23 @@ function stop() {
 async function prepare() {
   const current = ++revision;
   invite = null;
+  retryMode = null;
   stop();
   error();
-  label($('room-name'), '部屋への招待');
-  label($('policy'), '');
+  label($('room-name'), 'engawa への招待');
   label($('status'), '招待リンクを確認しています…');
   try {
-    const json = parseFragment(location.hash);
+    const data = parseInviteUrl(new URL(location.href));
     if (!window.isSecureContext) throw new Error('安全な接続（HTTPS）の招待ページを開いてください。');
     const module = await loadRuntime();
     if (revision !== current) return;
-    try { module.validate_invite(json); } catch { throw new Error(invalid); }
-    const room = JSON.parse(json);
-    invite = {module, json};
-    label($('room-name'), '#' + room.name);
-    label($('policy'), room.history ? '履歴あり · 履歴を持つ参加者から直近7日・最大200件を同期します。' : '履歴なし · 入室中に届いた発言だけを表示します。');
+    const direct = data.kind !== 'lobby' ? JSON.stringify(data) : null;
+    const lobby = JSON.stringify({v: 1, kind: 'lobby', peer: data.peer, relay: data.relay});
+    try {
+      if (direct) module.validate_invite(direct);
+      module.validate_lobby_invite(lobby);
+    } catch { throw new Error(invalid); }
+    invite = {module, data, direct, lobby};
     label($('status'), '未接続 · 内容を確認して参加してください。');
     controls();
   } catch (e) {
@@ -124,22 +153,55 @@ function renderMessages(records) {
   if (atEnd) list.scrollTop = list.scrollHeight;
 }
 
-async function connect() {
+function renderRooms(records) {
+  const list = $('rooms'), nodes = new Map(Array.from(list.children, n => [n.dataset.id, n]));
+  let next = list.firstElementChild;
+  for (const r of records) {
+    let row = nodes.get(r.id);
+    if (!row) {
+      row = document.createElement('li'); row.dataset.id = r.id;
+      const b = document.createElement('button'); b.type = 'button'; b.dataset.roomId = r.id;
+      const title = document.createElement('strong'); title.dir = 'auto';
+      b.append(title, document.createElement('small')); row.append(b);
+      b.onclick = () => mutate(s => s.guest.enter(r.id));
+    }
+    nodes.delete(r.id);
+    const b = row.firstElementChild;
+    label(b.children[0], '#' + r.name);
+    label(b.children[1], (r.history ? '履歴あり · 直近7日・最大200件' : 'その場だけ · 履歴なし') + (r.active ? ' · 最近活動あり' : ' · 最近の活動なし'));
+    if (row !== next) list.insertBefore(row, next);
+    next = row.nextElementSibling;
+  }
+  for (const row of nodes.values()) row.remove();
+  $('no-rooms').hidden = !!records.length;
+  label($('no-rooms'), 'まだ部屋が見つかっていません。新しく作ることもできます。');
+}
+
+async function connect(mode) {
   if (!invite) return;
+  retryMode = null;
   stop();
   error();
-  const {module, json} = invite;
-  const s = {controller: new AbortController(), connected: false, busy: false, guest: null, start: null};
+  const {module, direct, lobby} = invite;
+  const isLobby = mode === 'lobby';
+  const s = {mode, room: null, rooms: [], controller: new AbortController(), connected: false, busy: false, guest: null, start: null};
   session = s;
-  label($('status'), '接続中 · 招待した人が部屋を開いているか確認してください。');
+  label($('status'), isLobby ? 'ロビーに接続中 · 招待した人の engawa が起動している必要があります。' : '接続中 · 招待した人が部屋を開いているか確認してください。');
   controls();
   try {
     await closing;
     if (session !== s) return;
-    s.start = module.join(json, data => {
+    const join = isLobby ? module.join_lobby : module.join;
+    s.start = join(isLobby ? lobby : direct, data => {
       if (session !== s) return;
       const snapshot = JSON.parse(data);
       s.connected = snapshot.connected;
+      if (isLobby) {
+        if (s.room !== snapshot.room) $('draft').value = '';
+        s.room = snapshot.room;
+        s.rooms = snapshot.rooms;
+        renderRooms(s.rooms);
+      }
       label($('status'), snapshot.status);
       renderMessages(snapshot.messages);
       controls();
@@ -150,15 +212,16 @@ async function connect() {
     controls();
   } catch (e) {
     if (session !== s) return;
+    retryMode = mode;
     stop();
-    label($('status'), '接続できませんでした。招待した人が部屋にいるか確認し、もう一度参加してください。');
+    label($('status'), isLobby ? 'ロビーに接続できませんでした。招待した人がオンラインか確認して、接続し直してください。' : '接続できませんでした。招待した人が部屋にいるか確認し、接続し直してください。');
     error(String(e));
   }
 }
 
-async function mutate(action, accepted) {
+async function mutate(action, accepted, needsConnection = true) {
   const s = session;
-  if (!s?.guest || !s.connected || s.busy) return;
+  if (!s?.guest || (needsConnection && !s.connected) || s.busy) return;
   s.busy = true; error(); controls();
   try {
     await action(s);
@@ -170,9 +233,22 @@ async function mutate(action, accepted) {
   }
 }
 
-$('join').onclick = connect;
-$('retry').onclick = connect;
-$('leave').onclick = () => { stop(); error(); label($('status'), '退室しました。この端末の発言一覧を消去しました。'); };
+$('join').onclick = () => connect(invite?.direct ? 'direct' : 'lobby');
+$('retry').onclick = () => connect(session?.mode || retryMode);
+$('open-lobby').onclick = () => connect('lobby');
+$('back-to-lobby').onclick = () => mutate(s => s.guest.leave_room(), undefined, false);
+$('leave').onclick = () => {
+  const lobby = session?.mode === 'lobby';
+  retryMode = null; stop(); error();
+  label($('status'), lobby ? 'ロビーから切断しました。この端末の発言一覧を消去しました。' : '退室しました。この端末の発言一覧を消去しました。');
+};
+$('name').oninput = controls;
+$('create').onsubmit = e => {
+  e.preventDefault();
+  const name = $('name').value.trim(), history = $('history').value === 'on';
+  if (!name) return;
+  mutate(s => s.guest.create(name, history), () => { $('create').reset(); $('create').closest('details').open = false; });
+};
 $('draft').oninput = controls;
 $('draft').onkeydown = e => {
   if (!e.isComposing && e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); $('compose').requestSubmit(); }

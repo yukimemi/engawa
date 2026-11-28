@@ -1,0 +1,236 @@
+use std::collections::BTreeMap;
+
+use anyhow::{Context, Result};
+use iroh::EndpointId;
+use iroh_gossip::TopicId;
+use serde::{Serialize, Serializer};
+
+use crate::{
+    lobby_wire::{HINT_TTL, MAX_HINT_ROOMS, MAX_ROOM_PEERS, room_topic},
+    protocol::{DEFAULTS, PRESENCE, ROOMS, Room},
+};
+
+struct Listing {
+    room: Room,
+    pinned: bool,
+    seen: Option<u64>,
+}
+
+pub struct Directory {
+    rooms: BTreeMap<TopicId, Listing>,
+    hints: BTreeMap<TopicId, Vec<(EndpointId, u64)>>,
+}
+
+fn recent(stamp: u64, now: u64) -> bool {
+    now.saturating_sub(stamp) < (PRESENCE / 1000) as u64
+}
+
+impl Directory {
+    pub fn new() -> Self {
+        let mut rooms = BTreeMap::new();
+        for (name, _, history) in DEFAULTS {
+            let room = Room::new(name, history).expect("valid built-in room");
+            rooms.insert(
+                room_topic(&room.id).expect("valid built-in topic"),
+                Listing {
+                    room,
+                    pinned: true,
+                    seen: None,
+                },
+            );
+        }
+        Self {
+            rooms,
+            hints: BTreeMap::new(),
+        }
+    }
+
+    pub fn room(&self, topic: TopicId) -> Result<&Room> {
+        Ok(&self.rooms.get(&topic).context("部屋が見つかりません")?.room)
+    }
+
+    pub fn select(&mut self, topic: TopicId, room: &Room, now: u64) -> Result<()> {
+        if !self.rooms.contains_key(&topic) && self.rooms.len() == ROOMS {
+            let oldest = self
+                .rooms
+                .iter()
+                .filter(|(_, l)| !l.pinned)
+                .min_by_key(|(_, l)| l.seen)
+                .map(|(id, _)| *id)
+                .context("部屋の登録上限に達しました")?;
+            self.rooms.remove(&oldest);
+            self.hints.remove(&oldest);
+        }
+        let l = self.rooms.entry(topic).or_insert_with(|| Listing {
+            room: room.clone(),
+            pinned: false,
+            seen: None,
+        });
+        l.pinned |= room.history;
+        l.seen = Some(now);
+        // Reserve hint space for the selected room even when unsolicited notices have
+        // filled the directory. Its first advertiser must be able to reach a waiting peer.
+        if !self.hints.contains_key(&topic) {
+            if self.hints.len() == MAX_HINT_ROOMS {
+                let oldest = self
+                    .hints
+                    .iter()
+                    .min_by_key(|(_, peers)| peers.iter().map(|p| p.1).max())
+                    .map(|(id, _)| *id)
+                    .expect("nonempty hints");
+                self.hints.remove(&oldest);
+            }
+            self.hints.insert(topic, Vec::new());
+        }
+        Ok(())
+    }
+
+    // `room`, `topic` and `stamp` come from one verified notice, never its forwarding hop.
+    pub fn observe(
+        &mut self,
+        topic: TopicId,
+        room: Room,
+        peer: EndpointId,
+        stamp: u64,
+        now: u64,
+    ) -> bool {
+        let stamp = stamp.min(now);
+        if now - stamp >= HINT_TTL.as_secs() {
+            return false;
+        }
+        if self.hints.len() < MAX_HINT_ROOMS || self.hints.contains_key(&topic) {
+            let peers = self.hints.entry(topic).or_default();
+            if let Some((_, old)) = peers.iter_mut().find(|(id, _)| *id == peer) {
+                *old = (*old).max(stamp);
+            } else if peers.len() < MAX_ROOM_PEERS {
+                peers.push((peer, stamp));
+            } else if let Some(oldest) = peers.iter_mut().min_by_key(|(_, seen)| *seen)
+                && oldest.1 <= stamp
+            {
+                *oldest = (peer, stamp);
+            }
+        }
+        if !recent(stamp, now) {
+            return false;
+        }
+        if let Some(l) = self.rooms.get_mut(&topic) {
+            let changed = l.seen.is_none_or(|old| !recent(old, now));
+            l.seen = Some(l.seen.map_or(stamp, |old| old.max(stamp)));
+            changed
+        } else if self.rooms.len() < ROOMS {
+            self.rooms.insert(
+                topic,
+                Listing {
+                    room,
+                    pinned: false,
+                    seen: Some(stamp),
+                },
+            );
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn peers(&self, topic: TopicId, now: u64) -> impl Iterator<Item = EndpointId> + '_ {
+        self.hints
+            .get(&topic)
+            .into_iter()
+            .flatten()
+            .filter_map(move |&(peer, stamp)| {
+                (now.saturating_sub(stamp) < HINT_TTL.as_secs()).then_some(peer)
+            })
+    }
+
+    pub fn expire(&mut self, now: u64, current: Option<TopicId>) -> bool {
+        self.hints.retain(|id, peers| {
+            peers.retain(|(_, stamp)| now.saturating_sub(*stamp) < HINT_TTL.as_secs());
+            current == Some(*id) || !peers.is_empty()
+        });
+        let mut changed = false;
+        self.rooms.retain(|id, l| {
+            if l.seen.is_some_and(|t| !recent(t, now)) {
+                l.seen = None;
+                changed = true;
+            }
+            let keep = l.pinned || current == Some(*id) || l.seen.is_some();
+            changed |= !keep;
+            keep
+        });
+        changed
+    }
+}
+
+pub struct Rooms<'a>(pub &'a Directory, pub Option<TopicId>);
+
+impl Serialize for Rooms<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct View<'a> {
+            #[serde(flatten)]
+            room: &'a Room,
+            active: bool,
+        }
+        serializer.collect_seq(self.0.rooms.iter().map(|(id, l)| View {
+            room: &l.room,
+            active: self.1 == Some(*id) || l.seen.is_some(),
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iroh::SecretKey;
+
+    #[test]
+    fn presence_and_hints_age_from_the_signature_not_the_forwarder() {
+        let mut dir = Directory::new();
+        let room = Room::new("遠くの部屋", true).unwrap();
+        let topic = room_topic(&room.id).unwrap();
+        let peer = SecretKey::generate().public();
+        assert!(dir.observe(topic, room.clone(), peer, 10, 75));
+        assert!(!dir.observe(topic, room.clone(), peer, 10, 99));
+        assert_eq!(dir.room(topic).unwrap().name, room.name);
+        assert_eq!(dir.peers(topic, 99).collect::<Vec<_>>(), [peer]);
+        assert!(dir.expire(100, None));
+        assert!(dir.room(topic).is_err());
+        assert_eq!(dir.peers(topic, 129).count(), 1);
+        assert!(!dir.observe(topic, room, peer, 10, 130));
+        assert_eq!(dir.peers(topic, 130).count(), 0);
+        assert_eq!(dir.rooms.len(), DEFAULTS.len());
+    }
+
+    #[test]
+    fn a_first_occupant_can_still_learn_peers_when_unsolicited_hints_are_full() {
+        let mut dir = Directory::new();
+        let origin = SecretKey::generate().public();
+        for i in 0..ROOMS {
+            let room = Room::new(&i.to_string(), false).unwrap();
+            dir.observe(room_topic(&room.id).unwrap(), room, origin, 1, 1);
+        }
+        assert_eq!(dir.rooms.len(), ROOMS);
+        assert_eq!(dir.hints.len(), MAX_HINT_ROOMS);
+
+        let room = Room::new("新しい部屋", false).unwrap();
+        let topic = room_topic(&room.id).unwrap();
+        dir.select(topic, &room, 2).unwrap();
+        assert!(dir.room(topic).is_ok());
+        assert_eq!(dir.peers(topic, 2).count(), 0);
+        let mut last = origin;
+        for i in 0..=MAX_ROOM_PEERS {
+            last = SecretKey::generate().public();
+            let stamp = 2 + i as u64;
+            dir.observe(topic, room.clone(), last, stamp, stamp);
+        }
+        let peers: Vec<_> = dir.peers(topic, 12).collect();
+        assert_eq!(peers.len(), MAX_ROOM_PEERS);
+        assert!(peers.contains(&last));
+        assert!(dir.expire(500, Some(topic)));
+        assert_eq!(dir.hints.len(), 1);
+        assert_eq!(dir.peers(topic, 500).count(), 0);
+        assert!(dir.room(topic).is_ok());
+        assert!(dir.expire(500, None));
+        assert!(dir.room(topic).is_err());
+    }
+}
