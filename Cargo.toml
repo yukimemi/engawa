@@ -23,7 +23,7 @@ dirs = "7"
 distributed-topic-tracker = "0.3.8"
 ed25519-dalek = "3"
 futures-lite = "2.6.1"
-futures-util = "0.3"
+futures-util = "0.3.34"
 getrandom = { version = "0.3", features = ["std"] }
 hex = "0.4.3"
 icu_properties = "2.4.0"
