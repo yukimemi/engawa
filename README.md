@@ -113,8 +113,16 @@ Run `python tests/browser_picker.py` for the phone-only path: two isolated WebKi
 
 Built-in rooms always appear in the lobby. Other rooms are announced by their participants. An activity indicator means a peer was seen recently, not that an exact number of people are online.
 
-- **Live only:** The client keeps messages in memory while you're in the room and discards them when you leave.
-- **With history:** Each peer keeps up to 200 posts per room from the last seven days (SQLite on desktop, IndexedDB on mobile). Leaving does not erase copies that other participants already received. If Alice wrote a post alone, Bob cannot fetch it while Alice is offline; when both are back in the same room, their clients exchange missing signed posts and withdrawals without duplicating messages. Expired data is pruned when the store is used again.
+- **Live only:** Switching rooms on the same veranda keeps already received messages in this session's memory (up to 16 recent live rooms, 200 posts per room). You don't receive posts while away from the room. Leaving the veranda, closing the session or reloading the page discards these copies. No live-only history is written to disk or replayed to other peers.
+- **With history:** Peers exchange at most the most recent 200 posts within seven days, and signed withdrawals. A fresh peer cannot fetch anything if nobody with that history is online. By default the local window is also seven days and 200 posts. To keep more **on this device only**, set the following in `config.toml` (or use the standalone browser's device history settings):
+
+  ```toml
+  [history]
+  days = 30
+  posts = 1000
+  ```
+
+  Limits are per retained room (7–365 days, 200–5000 posts). A larger local archive is never a source of extra history for network requests. Old local copies may therefore outlive what a new peer sees, and a withdrawal cannot be broadcast after the synchronization window expires.
 
 The history policy is part of the room ID. Two rooms can share a display name without sharing messages. Withdrawing your own post sends a signed removal notice; it can't erase screenshots, backups, or copies kept by other clients.
 

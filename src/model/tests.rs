@@ -2,7 +2,7 @@ use super::*;
 use tempfile::tempdir;
 
 fn public_model(dir: &Path) -> Result<Model> {
-    Model::open(dir, vec![], Scope::Public, None, None)
+    Model::open(dir, vec![], Scope::Public, None, None, History::default())
 }
 
 fn named(trip: bool) -> Identity {
@@ -92,6 +92,7 @@ async fn transport_failure_invalidates_even_an_already_issued_invite() -> Result
         Scope::from_key_hex(&key)?,
         Some("本の縁側".into()),
         None,
+        History::default(),
     )?;
     let id = enter(&mut model, "本棚", true)?;
     model.event(Event::Subscribed(id))?;
@@ -268,17 +269,26 @@ fn ephemeral_chat_never_writes_to_profile_or_sends_history() -> Result<()> {
     let known = m.state()["messages"][0]["id"].as_str().unwrap().to_owned();
     let req = Packet::Need(vec![(known.clone(), false)]).encode()?;
     assert!(m.event(Event::Room(id.clone(), req))?.is_empty());
+    let offer = Packet::Offer(vec![("42".repeat(32), false)]).encode()?;
+    assert!(m.event(Event::Room(id.clone(), offer))?.is_empty());
     m.action("retract", json!({"id":known}))?;
     m.action("send", json!({"text":"not-withdrawn-either"}))?;
     m.action("leave", json!({}))?;
     enter(&mut m, "ephemeral-only", false)?;
     m.event(Event::Room(id, original))?;
-    assert_eq!(m.state()["messages"], json!([]));
+    let state = m.state();
+    let messages = state["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0]["text"], "not-withdrawn-either");
+    assert_eq!(messages[0]["retractable"], true);
     enter(&mut m, "other-ephemeral", false)?;
     m.action("send", json!({"text":"same anonymous user"}))?;
     assert_ne!(author, m.joined.as_ref().unwrap().author);
     assert_eq!(m.state()["messages"][0]["author"], "名無しさん");
     drop(m);
+    let mut reopened = public_model(dir.path())?;
+    enter(&mut reopened, "ephemeral-only", false)?;
+    assert_eq!(reopened.state()["messages"], json!([]));
     for file in std::fs::read_dir(dir.path())? {
         let bytes = std::fs::read(file?.path())?;
         for needle in [&b"ram-only-marker"[..], b"ephemeral-only"] {
@@ -390,6 +400,7 @@ fn private_invites_expose_the_key_only_while_the_endpoint_is_live() -> Result<()
         scope,
         Some(name.into()),
         Some(named(true)),
+        History::default(),
     )?;
     assert_eq!(model.state()["veranda"], name);
     assert!(!model.state().to_string().contains(&key));
@@ -427,6 +438,7 @@ fn private_favorites_defaults_and_adverts_use_scoped_room_ids() -> Result<()> {
         scope.clone(),
         Some("縁側".into()),
         None,
+        History::default(),
     )?;
     assert_eq!(model.favorites, [favorite.id.as_str()]);
     assert_eq!(model.state()["rooms"][0]["id"], favorite.id);
@@ -473,6 +485,7 @@ fn shared_data_dir_keeps_each_verandas_history_and_sync_separate() -> Result<()>
             scope.clone(),
             name.map(String::from),
             Some(named(true)),
+            History::default(),
         )?;
         let room = enter(&mut model, "本棚", true)?;
         assert_eq!(model.state()["messages"], json!([]));
@@ -494,6 +507,7 @@ fn shared_data_dir_keeps_each_verandas_history_and_sync_separate() -> Result<()>
             scope.clone(),
             name.map(|_| "別の呼び名".into()),
             Some(named(true)),
+            History::default(),
         )?;
         let (room, own_id, author) = &records[index];
         model.action("join", json!({"id": room}))?;
@@ -546,7 +560,14 @@ fn identity_posts_display_for_peers_and_only_trip_creates_a_key() -> Result<()> 
         } else {
             "名無しさん"
         };
-        let mut model = Model::open(a.path(), vec![], Scope::Public, None, identity)?;
+        let mut model = Model::open(
+            a.path(),
+            vec![],
+            Scope::Public,
+            None,
+            identity,
+            History::default(),
+        )?;
         let room = enter(&mut peer, "ライブ", false)?;
         enter(&mut model, "ライブ", false)?;
         let packet = sent(model.action("send", json!({"text": "テスト"}))?)
@@ -567,7 +588,12 @@ fn identity_posts_display_for_peers_and_only_trip_creates_a_key() -> Result<()> 
         assert_eq!(post["mine"], true);
         peer.event(Event::Room(room, packet))?;
         let state = peer.state();
-        let copy = &state["messages"][0];
+        let copy = state["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["id"] == post["id"])
+            .unwrap();
         assert_eq!(copy["author"], post["author"]);
         assert_eq!(copy["mine"], false);
         assert!(peer.action("retract", json!({"id": post["id"]})).is_err());
@@ -575,5 +601,233 @@ fn identity_posts_display_for_peers_and_only_trip_creates_a_key() -> Result<()> 
         stored |= trip;
         assert_eq!(model.durable.table_exists(None, "trip_key")?, stored);
     }
+    Ok(())
+}
+
+#[test]
+fn archive_is_readable_but_never_widens_offers_or_direct_need() -> Result<()> {
+    let dir = tempdir()?;
+    let history = History {
+        days: 30,
+        posts: 1000,
+    };
+    let open = || Model::open(dir.path(), vec![], Scope::Public, None, None, history);
+    let mut m = open()?;
+    let room = enter(&mut m, "archive", true)?;
+    m.durable.execute_batch("PRAGMA synchronous=OFF")?;
+    let time = now();
+    let key = m.joined.as_ref().unwrap().key.clone();
+    // Populate the local store as if these signed posts arrived at their original times.
+    // Two eligible-by-age posts have since fallen past the transfer count.
+    let mut ids = Vec::new();
+    let mut replay = Vec::new();
+    for i in 0..POSTS + 3 {
+        let stamp = if i == 0 {
+            time - WEEK - 1000
+        } else {
+            time - 10_000 + i as i64
+        };
+        let record = Record::new(&key, &room, stamp, &i.to_string())?;
+        ids.push(record.id(&room));
+        let packet = Packet::Item(record);
+        let bytes = packet.encode()?;
+        let Packet::Item(record) = packet else {
+            unreachable!()
+        };
+        m.apply(record, &bytes)?;
+        if i == 1 {
+            replay = bytes;
+        }
+    }
+    drop(m);
+    let mut m = open()?;
+    m.action("join", json!({"id": room}))?;
+    m.tick()?;
+    let state = m.state();
+    assert_eq!(state["history"], json!({"days":30,"posts":1000}));
+    assert_eq!(state["messages"].as_array().unwrap().len(), ids.len());
+    assert_eq!(state["messages"][0]["text"], "0");
+    assert_eq!(state["messages"][0]["mine"], true);
+    assert_eq!(state["messages"][0]["retractable"], false);
+    assert!(m.action("retract", json!({"id": ids[0]})).is_err());
+    assert_eq!(state["messages"][2]["text"], "2");
+    assert_eq!(state["messages"][2]["retractable"], true);
+
+    let mut offers = Vec::new();
+    let mut cmds = m.event(Event::Ready(room.clone()))?;
+    loop {
+        for bytes in sent(cmds) {
+            if let Packet::Offer(entries) = serde_json::from_slice(&bytes)? {
+                offers.extend(entries);
+            }
+        }
+        if m.joined.as_ref().unwrap().offer_after.is_none() {
+            break;
+        }
+        cmds = m.offers(now(), false)?;
+    }
+    offers.sort_unstable();
+    let mut expected: Vec<_> = ids[3..].iter().map(|id| (id.clone(), false)).collect();
+    expected.sort_unstable();
+    assert_eq!(offers, expected);
+    let need = Packet::Need(ids[..4].iter().map(|id| (id.clone(), false)).collect());
+    let replies = sent(m.event(Event::Room(room.clone(), need.encode()?))?);
+    assert_eq!(replies.len(), 1);
+    let Packet::Item(shared) = serde_json::from_slice(&replies[0])? else {
+        panic!()
+    };
+    assert_eq!(shared.id(&room), ids[3]);
+
+    // A receipt still reaches the archived body even if nobody is offering that body.
+    let offer = Packet::Offer(vec![(ids[1].clone(), true)]).encode()?;
+    let needs = sent(m.event(Event::Room(room.clone(), offer))?);
+    assert!(
+        matches!(serde_json::from_slice::<Packet>(&needs[0])?, Packet::Need(keys) if keys == [(ids[1].clone(), true)])
+    );
+    let Packet::Item(mut mark) = serde_json::from_slice(&replay)? else {
+        panic!()
+    };
+    mark.erase(&key, &room)?;
+    let receipt = Packet::Item(mark).encode()?;
+    m.event(Event::Room(room.clone(), receipt.clone()))?;
+    m.event(Event::Room(room.clone(), replay.clone()))?;
+    assert!(
+        m.state()["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|v| v["id"] != ids[1])
+    );
+    let need = Packet::Need(vec![(ids[1].clone(), false)]).encode()?;
+    assert_eq!(sent(m.event(Event::Room(room.clone(), need))?), [receipt]);
+    drop(m);
+
+    // Reopen with both settings reduced. Prune disk even before re-entering the room.
+    let mut m = public_model(dir.path())?;
+    let counts: (i64, i64) =
+        m.durable
+            .query_row("SELECT count(*),sum(dead) FROM records", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?;
+    assert_eq!(counts, (POSTS as i64 + 1, 1));
+    m.action("join", json!({"id": room}))?;
+    m.event(Event::Room(room, replay))?;
+    let state = m.state();
+    assert_eq!(state["messages"].as_array().unwrap().len(), POSTS);
+    assert_eq!(state["messages"][0]["id"], ids[3]);
+    Ok(())
+}
+
+#[test]
+fn live_room_cache_is_recent_bounded_and_does_not_receive_while_away() -> Result<()> {
+    let dir = tempdir()?;
+    let mut m = public_model(dir.path())?;
+    let id = enter(&mut m, "live-0", false)?;
+    let original = sent(m.action("send", json!({"text":"withdrawn"}))?)
+        .pop()
+        .unwrap();
+    let dead = m.state()["messages"][0]["id"].clone();
+    m.action("retract", json!({"id": dead}))?;
+    let kept = sent(m.action("send", json!({"text":"kept"}))?)
+        .pop()
+        .unwrap();
+    let key = SigningKey::from_bytes(&[31; 32]);
+    enter(&mut m, "live-1", false)?;
+    let away = Record::new(&key, &id, now(), "not received")?;
+    m.event(Event::Room(id.clone(), Packet::Item(away).encode()?))?;
+    m.action("join", json!({"id": id}))?;
+    assert_eq!(m.state()["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(m.state()["messages"][0]["text"], "kept");
+    for i in 2..=LIVE_ROOMS {
+        enter(&mut m, &format!("live-{i}"), false)?;
+    }
+    // Room 1 was least recently visited, not room 0; revisit it to evict room 0.
+    assert_eq!(m.live_rooms.len(), LIVE_ROOMS);
+    assert_eq!(m.live_rooms[0].id, id);
+    enter(&mut m, "live-1", false)?;
+    let count: i64 =
+        m.volatile
+            .query_row("SELECT count(*) FROM records WHERE room=?1", [&id], |r| {
+                r.get(0)
+            })?;
+    assert_eq!(count, 0);
+    enter(&mut m, "live-0", false)?;
+    m.event(Event::Room(id.clone(), original))?;
+    assert_eq!(m.state()["messages"], json!([]));
+    // Even if the old post's ID is known, no body is returned from a live room.
+    let Packet::Item(record) = serde_json::from_slice(&kept)? else {
+        panic!()
+    };
+    let req = Packet::Need(vec![(record.id(&id), false)]).encode()?;
+    assert!(m.event(Event::Room(id, req))?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn quiet_rooms_keep_local_age_separate_from_the_wire_and_receipt_expiry() -> Result<()> {
+    let dir = tempdir()?;
+    let history = History {
+        days: 30,
+        posts: POSTS,
+    };
+    let mut model = Model::open(dir.path(), vec![], Scope::Public, None, None, history)?;
+    let room = enter(&mut model, "quiet", true)?;
+    let key = SigningKey::from_bytes(&[42; 32]);
+    let stamp = now() - WEEK - 1000;
+    let archived = Record::new(&key, &room, stamp, "still local")?;
+    let id = archived.id(&room);
+    let mut withdrawn = Record::new(&key, &room, stamp, "withdrawn")?;
+    withdrawn.erase(&key, &room)?;
+    for record in [archived, withdrawn] {
+        let packet = Packet::Item(record);
+        let bytes = packet.encode()?;
+        let Packet::Item(record) = packet else {
+            unreachable!()
+        };
+        model.apply(record, &bytes)?;
+    }
+    model.tick()?;
+    assert_eq!(model.state()["messages"][0]["text"], "still local");
+    assert!(model.offers(now(), true)?.is_empty());
+    let need = Packet::Need(vec![(id, false)]).encode()?;
+    assert!(model.event(Event::Room(room.clone(), need))?.is_empty());
+    let receipts: i64 =
+        model
+            .durable
+            .query_row("SELECT count(*) FROM records WHERE dead=1", [], |r| {
+                r.get(0)
+            })?;
+    assert_eq!(receipts, 0);
+    drop(model);
+    let mut smaller = public_model(dir.path())?;
+    smaller.action("join", json!({"id":room}))?;
+    assert_eq!(smaller.state()["messages"], json!([]));
+    Ok(())
+}
+
+#[test]
+fn live_withdrawal_after_rejoining_can_remove_an_older_cached_body() -> Result<()> {
+    let dir = tempdir()?;
+    let mut model = public_model(dir.path())?;
+    let id = enter(&mut model, "live", false)?;
+    let key = SigningKey::from_bytes(&[27; 32]);
+    let stamp = now() - SKEW * 3;
+    let record = Record::new(&key, &id, stamp, "received during first visit")?;
+    let packet = Packet::Item(record);
+    let bytes = packet.encode()?;
+    let Packet::Item(record) = packet else {
+        unreachable!()
+    };
+    model.apply(record, &bytes)?;
+    model.action("leave", Value::Null)?;
+    model.action("join", json!({"id":id}))?;
+    assert_eq!(model.state()["messages"].as_array().unwrap().len(), 1);
+    let Packet::Item(mut mark) = serde_json::from_slice(&bytes)? else {
+        unreachable!()
+    };
+    mark.erase(&key, &id)?;
+    model.event(Event::Room(id.clone(), Packet::Item(mark).encode()?))?;
+    model.event(Event::Room(id, bytes))?;
+    assert_eq!(model.state()["messages"], json!([]));
     Ok(())
 }

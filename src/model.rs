@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -8,6 +8,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
 use crate::config::Identity;
+use crate::history::{History, LIVE_ROOMS};
 use crate::network::{Cmd, Event};
 use crate::protocol::{
     Body, DEFAULTS, FRAME, PAGE, POSTS, PRESENCE, Packet, ROOMS, Record, Room, SKEW, WEEK, digest,
@@ -44,6 +45,42 @@ fn setup(db: &Connection) -> Result<()> {
         CREATE INDEX IF NOT EXISTS expiry ON records(stamp);",
     )?;
     Ok(())
+}
+
+fn expire(db: &Connection, time: i64, history: History) -> Result<()> {
+    db.execute(
+        "DELETE FROM records WHERE stamp<=?1",
+        [time - history.age_ms()],
+    )?;
+    if history.days > 7 {
+        db.execute(
+            "DELETE FROM records WHERE dead=1 AND stamp<=?1",
+            [time - WEEK],
+        )?;
+    }
+    Ok(())
+}
+
+fn trim_posts(db: &Connection, room: &str, count: usize) -> Result<()> {
+    db.prepare_cached("DELETE FROM records WHERE room=?1 AND dead=0 AND (stamp,id)<=
+        (SELECT stamp,id FROM records WHERE room=?1 AND dead=0 ORDER BY stamp DESC,id DESC LIMIT 1 OFFSET ?2)")?
+        .execute(params![room, count as i64])?;
+    Ok(())
+}
+
+// Take the cutoff and read the replies in the same SQLite snapshot, including when another
+// session is writing this profile. Receipts don't consume any of the 200 post slots.
+fn transfer_floor(db: &Connection, room: &str, time: i64) -> Result<(i64, String)> {
+    Ok(db
+        .prepare_cached(
+            "SELECT stamp,id FROM records WHERE room=?1 AND dead=0 AND stamp>?2
+        ORDER BY stamp DESC,id DESC LIMIT 1 OFFSET ?3",
+        )?
+        .query_row(params![room, time - WEEK, POSTS as i64 - 1], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .optional()?
+        .unwrap_or_else(|| (time - WEEK, String::new())))
 }
 
 fn load_trip_key(db: &mut Connection) -> Result<SigningKey> {
@@ -93,6 +130,12 @@ impl View {
     }
 }
 
+struct LiveRoom {
+    id: String,
+    // At capacity retain a replay cutoff instead of unbounded withdrawal receipts.
+    floor: Option<(i64, String)>,
+}
+
 struct Joined {
     room: Room,
     subscribed: bool,
@@ -100,8 +143,6 @@ struct Joined {
     author: String,
     since: i64,
     visible: Vec<View>,
-    // More than a window of ephemeral withdrawals advances a local replay cutoff.
-    ephemeral_floor: Option<(i64, String)>,
     offer_after: Option<String>,
     last_offer: Option<i64>,
 }
@@ -112,6 +153,9 @@ pub struct Model {
     durable: Connection,
     // A separate memory-only database never opens the profile file, journal or temporary files.
     volatile: Connection,
+    history: History,
+    live_rooms: VecDeque<LiveRoom>,
+    forgotten_floor: Option<(i64, String)>,
     session: [u8; 32],
     identity: Option<(String, Option<SigningKey>)>,
     listings: BTreeMap<String, Listing>,
@@ -129,6 +173,7 @@ impl Model {
         scope: Scope,
         veranda_name: Option<String>,
         identity: Option<Identity>,
+        history: History,
     ) -> Result<Self> {
         // Leave the existing public profile in place. A private profile is keyed by the
         // opaque scope ID, never by the bearer secret or the changeable display name.
@@ -158,13 +203,22 @@ impl Model {
         db.execute_batch("PRAGMA max_page_count=65536;
             CREATE TABLE IF NOT EXISTS rooms(id TEXT PRIMARY KEY, name TEXT NOT NULL, touched INTEGER NOT NULL);")?;
         let time = now();
-        db.execute("DELETE FROM records WHERE stamp<=?1", [time - WEEK])?;
+        expire(&db, time, history)?;
+        {
+            // A smaller configured cap applies to every room, even if it is never reopened.
+            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            {
+                let mut rooms = tx.prepare("SELECT id FROM rooms")?;
+                let mut rows = rooms.query([])?;
+                while let Some(row) = rows.next()? {
+                    trim_posts(&tx, row.get_ref(0)?.as_str()?, history.posts)?;
+                }
+            }
+            tx.commit()?;
+        }
         db.execute("DELETE FROM rooms WHERE touched<=?1 AND NOT EXISTS (SELECT 1 FROM records WHERE records.room=rooms.id)", [time - WEEK])?;
         let volatile = Connection::open_in_memory()?;
         setup(&volatile)?;
-        volatile.execute_batch(
-            "CREATE TABLE floors(room TEXT PRIMARY KEY, stamp INTEGER NOT NULL, id TEXT NOT NULL)",
-        )?;
         let mut session = [0; 32];
         getrandom::fill(&mut session)?;
         let mut listings = BTreeMap::new();
@@ -238,6 +292,9 @@ impl Model {
             veranda_name,
             durable: db,
             volatile,
+            history,
+            live_rooms: VecDeque::new(),
+            forgotten_floor: None,
             session,
             identity,
             listings,
@@ -257,18 +314,25 @@ impl Model {
             "id": r.room.id, "name": r.room.name, "history": r.room.history,
             "active": Some(&r.room.id) == current || r.seen.is_some_and(|s| s > time - PRESENCE)
         })).collect();
+        let age = self
+            .joined
+            .as_ref()
+            .filter(|j| j.room.history)
+            .map_or(WEEK, |_| self.history.age_ms());
         let messages: Vec<_> = self
             .joined
             .iter()
             .flat_map(|j| &j.visible)
-            .filter(|m| m.stamp > time - WEEK)
+            .filter(|m| m.stamp > time - age)
             .map(|m| {
                 json!({"id": m.id, "text": m.text, "mine": m.mine,
+                "retractable": m.mine && m.stamp > time - WEEK,
                 "author": m.author.as_deref().unwrap_or("名無しさん")})
             })
             .collect();
         let (invite, lobby_invite) = self.invites();
         json!({"rooms": rooms, "room": current, "messages": messages, "status": self.status,
+            "history": self.history,
             "veranda": self.veranda_name, "invite": invite, "lobby_invite": lobby_invite})
     }
 
@@ -303,9 +367,13 @@ impl Model {
         }
     }
 
-    fn refresh(db: &Connection, joined: &mut Joined, time: i64) -> Result<()> {
-        let mut stmt = db.prepare_cached("SELECT id,packet,local_withdrawal IS NOT NULL FROM records WHERE room=?1 AND dead=0 AND stamp>?2 ORDER BY stamp,id")?;
-        let mut rows = stmt.query(params![joined.room.id, time - WEEK])?;
+    fn refresh(db: &Connection, joined: &mut Joined, time: i64, history: History) -> Result<()> {
+        let mut stmt = db.prepare_cached("SELECT id,packet,local_withdrawal IS NOT NULL FROM records WHERE room=?1 AND dead=0 AND stamp>?2 ORDER BY stamp DESC,id DESC LIMIT ?3")?;
+        let mut rows = stmt.query(params![
+            joined.room.id,
+            time - history.age_ms(),
+            history.posts as i64
+        ])?;
         let mut visible = Vec::new();
         while let Some(r) = rows.next()? {
             let data = r.get_ref(1)?.as_blob()?;
@@ -316,18 +384,36 @@ impl Model {
                 visible.push(view);
             }
         }
+        visible.reverse();
         joined.visible = visible;
         Ok(())
     }
 
-    fn leave_buffer(&self, time: i64) -> Result<()> {
-        // Erase bodies immediately. Keep only receipts still replayable on a quick rejoin.
-        self.volatile.execute(
-            "DELETE FROM records WHERE dead=0 OR stamp<=?1",
-            [time - SKEW],
-        )?;
-        self.volatile
-            .execute("DELETE FROM floors WHERE stamp<=?1", [time - SKEW])?;
+    fn visit_live(&mut self, id: &str) -> Result<()> {
+        if let Some(at) = self.live_rooms.iter().position(|r| r.id == id) {
+            let room = self.live_rooms.remove(at).unwrap();
+            self.live_rooms.push_back(room);
+            return Ok(());
+        }
+        if self.live_rooms.len() == LIVE_ROOMS {
+            let oldest = &self.live_rooms[0].id;
+            let last_dead = self.volatile.query_row(
+                "SELECT stamp,id FROM records WHERE room=?1 AND dead=1 ORDER BY stamp DESC,id DESC LIMIT 1",
+                [oldest], |r| Ok((r.get(0)?, r.get(1)?)),
+            ).optional()?;
+            self.volatile
+                .execute("DELETE FROM records WHERE room=?1", [oldest])?;
+            let evicted = self.live_rooms.pop_front().unwrap();
+            self.forgotten_floor = self
+                .forgotten_floor
+                .take()
+                .max(last_dead)
+                .max(evicted.floor);
+        }
+        self.live_rooms.push_back(LiveRoom {
+            id: id.to_owned(),
+            floor: self.forgotten_floor.clone(),
+        });
         Ok(())
     }
 
@@ -359,25 +445,17 @@ impl Model {
             subscribed: false,
             since: time,
             visible: vec![],
-            ephemeral_floor: None,
             offer_after: None,
             last_offer: None,
         };
         let room = &joined.room;
         if room.history {
             self.durable.execute("INSERT INTO rooms(id,name,touched) VALUES(?1,?2,?3) ON CONFLICT(id) DO UPDATE SET touched=excluded.touched", params![room.id, room.name, time])?;
-            Self::refresh(&self.durable, &mut joined, time)?;
+            Self::refresh(&self.durable, &mut joined, time, self.history)?;
         } else {
-            joined.ephemeral_floor = self
-                .volatile
-                .query_row(
-                    "SELECT stamp,id FROM floors WHERE room=?1 AND stamp>?2",
-                    params![room.id, time - SKEW],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?;
+            self.visit_live(&room.id)?;
+            Self::refresh(&self.volatile, &mut joined, time, History::default())?;
         }
-        self.leave_buffer(time)?;
         let room = &joined.room;
         let cmds = vec![Cmd::Join(room.clone())];
         let listing = self
@@ -416,7 +494,6 @@ impl Model {
                 time,
             ),
             "leave" => {
-                self.leave_buffer(time)?;
                 self.joined = None;
                 Ok(vec![Cmd::Leave])
             }
@@ -436,7 +513,7 @@ impl Model {
                     let (bytes, receipt): (Vec<u8>, Option<String>) = self.db(j.room.history).query_row(
                         "SELECT packet,local_withdrawal FROM records WHERE room=?1 AND id=?2 AND dead=0 AND stamp>?3",
                         params![j.room.id,id,time-WEEK], |r| Ok((r.get(0)?, r.get(1)?)))
-                        .optional()?.context("発言が見つかりません")?;
+                        .optional()?.context("直近7日以内の発言だけ取り消せます")?;
                     let Packet::Item(mut item) = serde_json::from_slice(&bytes)? else {
                         bail!("履歴形式が不正です");
                     };
@@ -465,12 +542,11 @@ impl Model {
         };
         let room = &j.room.id;
         let id = rec.id(room);
-        if j.ephemeral_floor
-            .as_ref()
-            .is_some_and(|(s, i)| (rec.stamp, &id) <= (*s, i))
-        {
-            return Ok(());
-        }
+        let limit = if j.room.history {
+            self.history.posts
+        } else {
+            POSTS
+        };
         let db = if j.room.history {
             &mut self.durable
         } else {
@@ -490,25 +566,20 @@ impl Model {
         }
         let mut floor: Option<(i64, String)> = None;
         if !rec.dead() {
-            tx.execute("DELETE FROM records WHERE room=?1 AND id IN
-                (SELECT id FROM records WHERE room=?1 AND dead=0 ORDER BY stamp DESC,id DESC LIMIT -1 OFFSET ?2)", params![room, POSTS as i64])?;
+            trim_posts(&tx, room, limit)?;
         } else if !j.room.history {
             floor = tx.query_row("SELECT stamp,id FROM records WHERE room=?1 AND dead=1 ORDER BY stamp DESC,id DESC LIMIT 1 OFFSET ?2", params![room, POSTS as i64], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
             if let Some((stamp, ref id)) = floor {
                 tx.execute(
-                    "DELETE FROM records WHERE room=?1 AND (stamp,id)<=(?2,?3)",
-                    params![room, stamp, id],
-                )?;
-                tx.execute(
-                    "INSERT OR REPLACE INTO floors(room,stamp,id) VALUES(?1,?2,?3)",
+                    "DELETE FROM records WHERE room=?1 AND dead=1 AND (stamp,id)<=(?2,?3)",
                     params![room, stamp, id],
                 )?;
             }
         }
         tx.commit()?;
-        if let Some((stamp, id)) = floor {
-            j.visible.retain(|v| (v.stamp, &v.id) > (stamp, &id));
-            j.ephemeral_floor = Some((stamp, id));
+        if floor.is_some() {
+            let live = self.live_rooms.back_mut().expect("current live room");
+            live.floor = live.floor.take().max(floor);
         }
         if rec.dead() {
             j.visible.retain(|v| v.id != id);
@@ -520,7 +591,7 @@ impl Model {
                 Ok(_) => {}
                 Err(at) => j.visible.insert(at, v),
             }
-            if j.visible.len() > POSTS {
+            if j.visible.len() > limit {
                 j.visible.remove(0);
             }
         }
@@ -543,12 +614,22 @@ impl Model {
             return Ok(vec![]);
         };
         const CHUNK: usize = PAGE * 10;
-        let mut stmt = self.durable.prepare_cached(
-            "SELECT id,dead FROM records WHERE room=?1 AND id>?2 AND stamp>?3 ORDER BY id LIMIT ?4",
+        let tx = self.durable.unchecked_transaction()?;
+        let (stamp, id) = transfer_floor(&tx, &j.room.id, time)?;
+        let mut stmt = tx.prepare_cached(
+            "SELECT id,dead FROM records WHERE room=?1 AND id>?2 AND stamp>?3
+             AND (dead=1 OR (stamp,id)>=(?5,?6)) ORDER BY id LIMIT ?4",
         )?;
         let mut batch = Vec::with_capacity(PAGE);
         let mut cmds = Vec::new();
-        let mut rows = stmt.query(params![j.room.id, after, time - WEEK, CHUNK as i64])?;
+        let mut rows = stmt.query(params![
+            j.room.id,
+            after,
+            time - WEEK,
+            CHUNK as i64,
+            stamp,
+            id
+        ])?;
         let mut next = None;
         let mut n = 0;
         while let Some(r) = rows.next()? {
@@ -624,11 +705,19 @@ impl Model {
                 };
                 match packet {
                     Packet::Item(r) => {
-                        let oldest = if j.room.history {
+                        let oldest = if j.room.history || r.dead() {
                             time - WEEK
                         } else {
                             (j.since - SKEW).max(time - WEEK)
                         };
+                        if !j.room.history
+                            && !r.dead()
+                            && let Some((stamp, key)) =
+                                self.live_rooms.back().and_then(|l| l.floor.as_ref())
+                            && (r.stamp < *stamp || (r.stamp == *stamp && r.id(&id) <= *key))
+                        {
+                            return Ok(vec![]);
+                        }
                         if r.verified(&id, oldest, time) {
                             self.apply(r, &bytes)?;
                         }
@@ -654,7 +743,12 @@ impl Model {
                         }
                     }
                     Packet::Need(mut keys) if j.room.history && keys.len() <= PAGE => {
-                        let mut stmt = self.durable.prepare_cached("SELECT packet FROM records WHERE room=?1 AND id=?2 AND stamp>?3 AND dead>=?4")?;
+                        let tx = self.durable.unchecked_transaction()?;
+                        let (stamp, floor_id) = transfer_floor(&tx, &id, time)?;
+                        let mut stmt = tx.prepare_cached(
+                            "SELECT packet FROM records WHERE room=?1 AND id=?2 AND stamp>?3
+                            AND dead>=?4 AND (dead=1 OR (stamp,id)>=(?5,?6))",
+                        )?;
                         keys.sort_unstable();
                         keys.dedup();
                         let mut cmds = Vec::new();
@@ -663,7 +757,10 @@ impl Model {
                                 return Ok(vec![]);
                             }
                             if let Some(bytes) = stmt
-                                .query_row(params![id, key, time - WEEK, dead], |r| r.get(0))
+                                .query_row(
+                                    params![id, key, time - WEEK, dead, stamp, floor_id],
+                                    |r| r.get(0),
+                                )
                                 .optional()?
                             {
                                 cmds.push(Cmd::Send(bytes));
@@ -680,19 +777,15 @@ impl Model {
 
     pub fn tick(&mut self) -> Result<Vec<Cmd>> {
         let time = now();
-        self.durable
-            .execute("DELETE FROM records WHERE stamp<=?1", [time - WEEK])?;
+        expire(&self.durable, time, self.history)?;
         let current = self.joined.as_ref().map(|j| &j.room.id);
-        self.volatile.execute(
-            "DELETE FROM records WHERE stamp<=?1 OR (room IS NOT ?2 AND stamp<=?3)",
-            params![time - WEEK, current, time - SKEW],
-        )?;
-        self.volatile.execute(
-            "DELETE FROM floors WHERE room IS NOT ?1 AND stamp<=?2",
-            params![current, time - SKEW],
-        )?;
+        self.volatile
+            .execute("DELETE FROM records WHERE stamp<=?1", [time - WEEK])?;
         self.listings.retain(|id, l| {
-            l.pinned || current == Some(id) || l.seen.is_some_and(|s| s > time - PRESENCE)
+            l.pinned
+                || current == Some(id)
+                || l.seen.is_some_and(|s| s > time - PRESENCE)
+                || self.live_rooms.iter().any(|r| r.id == *id)
         });
         let Some(j) = self.joined.as_mut() else {
             return Ok(vec![]);
@@ -701,10 +794,15 @@ impl Model {
             .durable
             .query_row("PRAGMA data_version", [], |r| r.get(0))?;
         if j.room.history && self.version != version {
-            Self::refresh(&self.durable, j, time)?;
+            Self::refresh(&self.durable, j, time, self.history)?;
         }
         self.version = version;
-        j.visible.retain(|v| v.stamp > time - WEEK);
+        let age = if j.room.history {
+            self.history.age_ms()
+        } else {
+            WEEK
+        };
+        j.visible.retain(|v| v.stamp > time - age);
         // Reconcile again after dropped packets without continuously replaying chat bodies.
         let restart = j.last_offer.is_some_and(|s| s <= time - 60_000) && j.offer_after.is_none();
         self.offers(time, restart)

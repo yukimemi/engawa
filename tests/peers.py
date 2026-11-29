@@ -13,8 +13,11 @@ from urllib.request import ProxyHandler, Request, build_opener
 
 @contextmanager
 def peer(binary, directory, seed=""):
+    directory.mkdir(exist_ok=True)
+    config = directory / "config.toml"
+    config.write_text("auto_update = false\n", encoding="utf-8")
     proc = subprocess.Popen(
-        [binary, "--data-dir", directory, "serve", "--stdio"],
+        [binary, "--config", config, "--data-dir", directory, "serve", "--stdio"],
         env={**os.environ, "ENGAWA_PEER": seed}, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
     )
     try:
@@ -90,7 +93,11 @@ def run(binary, root):
             restored("send", {"text": "only here now"})
             restored("leave", {})
             restored("rooms", {"name": "窓辺", "history": False})
-            assert restored()["messages"] == []
+            message, = restored()["messages"]
+            assert message["text"] == "only here now" and message["retractable"]
+        with peer(binary, root / "bob") as restarted:
+            restarted("rooms", {"name": "窓辺", "history": False})
+            assert restarted()["messages"] == []
 
 
 if __name__ == "__main__":
