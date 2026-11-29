@@ -18,6 +18,13 @@ class Quiet(SimpleHTTPRequestHandler):
         pass
 
 
+def host_warning(page, click, *, accept=False):
+    with page.expect_event('dialog') as warning:
+        page.once('dialog', lambda d: d.accept() if accept else d.dismiss())
+        click()
+    assert warning.value.type == 'confirm' and 'ホスト' in warning.value.message
+
+
 def run(base):
     with ExitStack() as stack:
         if not base:
@@ -35,67 +42,172 @@ def run(base):
             page = browser.new_page(viewport={'width': 390, 'height': 844}, is_mobile=True, has_touch=True)
             page.set_default_timeout(60000)
             return page
+
+        def row(page, name):
+            return page.locator('#verandas li').filter(has_text=name)
+
         def select(page, name):
-            page.locator('#verandas li').filter(has_text=name).locator('[data-action=open]').click()
+            row(page, name).locator('[data-action=open]').click()
             expect(page.locator('#directory')).to_be_visible(timeout=60000)
-        def make(name):
-            home.locator('#new-veranda-name').fill(name)
-            home.locator('#new-veranda button[type=submit]').click()
-            expect(home.locator('#directory')).to_be_visible(timeout=60000)
-            expect(home.locator('#veranda-name')).to_contain_text(name)
-        def lounge(page):
-            page.locator('#rooms button').filter(has_text='雑談').click()
-            expect(page.locator('#room-name')).to_contain_text('雑談')
+
+        def enter(page, name):
+            page.locator('#rooms button').filter(has_text=name).click()
+            expect(page.locator('#room-name')).to_contain_text(name)
+            expect(page.locator('#chat')).to_be_visible()
+
+        def post(page, text):
+            page.locator('#draft').fill(text)
+            page.locator('#send').click()
+
+        def open_picker(page):
+            page.locator('#show-picker').click()
+            expect(page.locator('#picker-dialog')).to_be_visible()
+
         home, friend = phone(), phone()
         home.goto(base)
         expect(home.locator('#picker')).to_be_visible()
-        make('庭の縁側')
+        home.locator('#new-veranda-name').fill('海の縁側')
+        create = home.locator('#new-veranda button[type=submit]')
+        create.click()
+        expect(home.locator('#veranda-name')).to_contain_text('海の縁側', timeout=60000)
+        expect(home.locator('#directory')).to_be_visible(timeout=60000)
+        open_picker(home)
+        home.locator('#new-veranda-name').fill('庭の縁側')
+        host_warning(home, create.click, accept=True)
+        expect(home.locator('#veranda-name')).to_contain_text('庭の縁側', timeout=60000)
+        expect(home.locator('#directory')).to_be_visible(timeout=60000)
         assert not urlsplit(home.url).fragment
         home.locator('#share-veranda').click()
         invite = home.locator('#share-link').input_value()
         fields = parse_qs(urlsplit(invite).fragment)
         assert set(fields) == {'v', 'kind', 'peer', 'relay', 'veranda', 'key'} and fields['v'] == ['2']
-        lounge(home)
+
+        enter(home, 'もくもく')
+        draft, incoming = 'まだ送らない下書き', 'スマホから庭へ'
+        home.locator('#draft').fill(draft)
+        open_picker(home)
+        current = home.locator('#verandas li[aria-current=true]')
+        expect(current).to_contain_text('庭の縁側')
+        expect(current).to_contain_text('この端末がホスト')
         friend.goto(invite)
+        expect(friend.locator('#connection')).to_be_visible()
+        expect(friend.locator('#invite-target')).to_contain_text('庭の縁側')
+        expect(friend.locator('#visibility')).to_contain_text('招待制')
+        expect(friend.locator('#directory')).to_be_hidden()
+        expect(friend.locator('#chat')).to_be_hidden()
         friend.locator('#join').click()
         expect(friend.locator('#directory')).to_be_visible(timeout=60000)
+        open_picker(friend)
+        unsaved = friend.locator('#verandas li[aria-current=true]')
+        expect(unsaved).to_contain_text('庭の縁側')
+        expect(unsaved).to_contain_text('未保存')
+        friend.go_back()
+        expect(friend.locator('#picker-dialog')).to_be_hidden()
+        expect(friend.locator('#directory')).to_be_visible()
+        assert friend.url == invite
         friend.locator('#save-veranda').click()
-        lounge(friend)
-        friend.locator('#draft').fill('スマホから庭へ')
-        friend.locator('#send').click()
-        expect(home.locator('#messages')).to_contain_text('スマホから庭へ', timeout=30000)
-        friend.goto('about:blank')
+        expect(friend.locator('#save-veranda')).to_be_disabled()
+        enter(friend, 'もくもく')
+        # A live-only post made before the room peers meet is not replayed.
+        expect(friend.locator('#status')).to_contain_text('部屋に接続しました', timeout=60000)
+        post(friend, incoming)
         home.bring_to_front()
-        home.locator('#show-picker').click()
-        make('海の縁側')
-        lounge(home)
-        expect(home.locator('#messages li')).to_have_count(0)
-        home.locator('#show-picker').click()
-        row = home.locator('#verandas li').filter(has_text='庭の縁側')
+        expect(home.locator('#messages')).to_contain_text(incoming, timeout=30000)
+        expect(home.locator('#picker-dialog')).to_be_visible()
+
+        def still_hosting():
+            expect(home.locator('#picker-dialog')).to_be_hidden()
+            expect(home.locator('#chat')).to_be_visible()
+            expect(home.locator('#room-name')).to_contain_text('もくもく')
+            expect(home.locator('#messages').get_by_text(incoming, exact=True)).to_be_visible()
+            expect(home.locator('#draft')).to_have_value(draft)
+            assert home.locator('#share-link').input_value() == invite
+
+        home.keyboard.press('Escape')
+        still_hosting()
+        open_picker(home)
+        current.locator('[data-action=open]').click()
+        still_hosting()
+        open_picker(home)
+        home.locator('#new-veranda-name').fill('庭' * 33)  # 99 UTF-8 bytes
+        create.click()
+        expect(home.locator('#picker-error')).to_be_visible()
+        home.locator('#close-picker').click()
+        still_hosting()
+        open_picker(home)
+        host_warning(home, row(home, '海の縁側').locator('[data-action=open]').click)
+        if home.locator('#picker-dialog').is_visible():
+            home.locator('#close-picker').click()
+        still_hosting()
+        expect(home.locator('#leave')).to_be_hidden()
+        home.locator('#session-menu > summary').click()
+        host_warning(home, home.locator('#leave').click)
+        still_hosting()
+        open_picker(home)
         home.once('dialog', lambda d: d.accept('うちの庭'))
-        row.locator('[data-action=rename]').click()
-        expect(home.locator('#verandas').get_by_text('うちの庭', exact=True)).to_be_visible()
+        current.locator('[data-action=rename]').click()
+        expect(current).to_contain_text('うちの庭')
+        home.locator('#close-picker').click()
+        expect(home.locator('#veranda-name')).to_contain_text('うちの庭')
+        still_hosting()
+
+        back = home.locator('#back-to-lobby')
+        expect(back).to_have_text('退室して部屋一覧へ')
+        expect(home.locator('#live-exit-note')).to_be_visible()
+        expect(home.locator('#live-exit-note')).to_contain_text('読み返せません')
+        back.click()
+        expect(home.locator('#directory')).to_be_visible()
+        enter(home, 'もくもく')
+        expect(home.locator('#empty')).to_be_visible()
+        expect(home.locator('#messages li')).to_have_count(0)
+        back.click()
+        enter(home, '雑談')
+        retained = 'この庭だけに残る話'
+        post(home, retained)
+        expect(home.locator('#messages')).to_contain_text(retained)
+        expect(back).to_have_text('← 部屋一覧')
+        expect(home.locator('#live-exit-note')).to_be_hidden()
+        back.click()
+        expect(home.locator('#directory')).to_be_visible()
+        enter(home, '雑談')
+        expect(home.locator('#messages')).to_contain_text(retained)
+
+        friend.goto('about:blank')
+        open_picker(home)
+        host_warning(home, row(home, '海の縁側').locator('[data-action=open]').click, accept=True)
+        expect(home.locator('#directory')).to_be_visible(timeout=60000)
+        enter(home, '雑談')
+        expect(home.locator('#messages li')).to_have_count(0)
         home.goto('about:blank'); home.goto(base)
         select(home, 'うちの庭')
         home.locator('#share-veranda').click()
         assert parse_qs(urlsplit(home.locator('#share-link').input_value()).fragment) == fields
-        lounge(home)
+        enter(home, '雑談')
         friend.goto(base)
         select(friend, '庭の縁側')
-        lounge(friend)
-        home.locator('#draft').fill('同じ招待先で再開')
-        home.locator('#send').click()
+        enter(friend, '雑談')
+        post(home, '同じ招待先で再開')
         expect(friend.locator('#messages')).to_contain_text('同じ招待先で再開', timeout=30000)
-        friend.locator('#show-picker').click()
+        open_picker(friend)
         friend.once('dialog', lambda d: d.accept())
-        friend.locator('#verandas li').filter(has_text='庭の縁側').locator('[data-action=forget]').click()
+        row(friend, '庭の縁側').locator('[data-action=forget]').click()
+        expect(unsaved).to_contain_text('未保存')
+        friend.locator('#close-picker').click()
+        post(friend, '忘れても退室しない')
+        expect(home.locator('#messages')).to_contain_text('忘れても退室しない', timeout=30000)
+        friend.locator('#session-menu > summary').click()
+        friend.locator('#leave').click()
         expect(friend.locator('#no-verandas')).to_be_visible()
         friend.goto('about:blank'); friend.goto(base)
         expect(friend.locator('#no-verandas')).to_be_visible()
         friend.goto(invite)
         friend.locator('#join').click()
         expect(friend.locator('#directory')).to_be_visible(timeout=60000)
-    print('PASS: two phones, create/invite/chat, switch, isolation, rename, stable rehost, saved guest, forget and rejoin')
+        home.locator('#session-menu > summary').click()
+        host_warning(home, home.locator('#leave').click, accept=True)
+        expect(home.locator('#picker')).to_be_visible()
+        expect(home.locator('#chat')).to_be_hidden()
+    print('PASS: two phones, live picker, room policies, host warnings, isolation, rename, stable rehost, forget and rejoin')
 
 
 if __name__ == '__main__':
