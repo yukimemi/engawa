@@ -44,10 +44,11 @@
     #rooms button[aria-current="true"] { border-color: var(--accent); box-shadow: inset .25rem 0 var(--accent); background: color-mix(in srgb, var(--accent) 16%, var(--panel)); }
     body.split { max-width: 100rem; }
     .split #room-layout { display: grid; grid-template-columns: clamp(16rem, 26vw, 22rem) minmax(0, 1fr); gap: 1rem; align-items: stretch; }
-    .split #directory, .split #chat, .split #room-prompt { min-width: 0; height: max(32rem, calc(100dvh - 11rem)); margin-bottom: 0; }
+    .split #directory, .split #chat, .split #room-prompt { min-width: 0; height: max(32rem, calc(100dvh - 14rem)); margin-bottom: 0; }
     .split #directory { overflow: auto; }
-    .split #chat { display: flex; flex-direction: column; gap: .25rem; overflow: auto; }
-    .split #chat > * { flex-shrink: 0; }
+    .split #chat { display: flex; flex-direction: column; gap: .25rem; }
+    .split #chat-view { display: flex; flex: 1; min-height: 0; flex-direction: column; gap: .25rem; overflow: auto; }
+    .split #chat-view > *, .split #compose { flex-shrink: 0; }
     .split #messages { flex: 1 1 auto; min-height: 5rem; max-height: none; }
     .split #back-to-lobby { align-self: start; }
     .split #draft { max-height: 25dvh; }
@@ -125,6 +126,7 @@
       </details>
     </section>
     <section id="chat" hidden aria-labelledby="room-name">
+      <div id="chat-view">
       <button id="back-to-lobby" type="button" data-ja="← 部屋一覧">← Rooms</button>
       <h1 id="room-name" dir="auto" tabindex="-1"></h1>
       <p id="room-policy" class="muted"></p>
@@ -154,6 +156,7 @@
           <p id="identity-status" role="status"></p>
         </form>
       </details>
+      </div>
       <form id="compose" autocomplete="off">
         <label for="draft" data-ja="発言を書く">Write a post</label>
         <textarea id="draft" rows="3" maxlength="1024" spellcheck="false" required></textarea>
