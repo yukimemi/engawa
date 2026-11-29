@@ -1,5 +1,6 @@
 mod cli_peer;
 mod config;
+mod history;
 mod lobby_wire;
 mod model;
 mod network;
@@ -344,6 +345,7 @@ async fn main() -> Result<()> {
         scope.clone(),
         veranda_name,
         config.identity,
+        config.history,
     )?;
     if session.is_none() && config.auto_update && std::env::var_os("ENGAWA_NO_AUTOUPDATE").is_none()
     {

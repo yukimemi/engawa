@@ -61,6 +61,7 @@ pub(crate) struct Config {
     pub invite_base: String,
     pub veranda: Option<Veranda>,
     pub identity: Option<Identity>,
+    pub history: crate::history::History,
     #[serde(deserialize_with = "favorites")]
     pub favorites: Vec<Room>,
 }
@@ -73,6 +74,7 @@ impl Default for Config {
             invite_base: "https://yukimemi.github.io/engawa/".into(),
             veranda: None,
             identity: None,
+            history: Default::default(),
             favorites: Vec::new(),
         }
     }
@@ -142,6 +144,10 @@ impl Config {
                 base.display()
             )
         })?;
+        ensure!(
+            cfg.history.valid(),
+            "history.days must be 7–365 and history.posts must be 200–5000"
+        );
         if let Some(identity) = &cfg.identity {
             ensure!(
                 valid_handle(&identity.name),
@@ -185,6 +191,35 @@ mod tests {
         let base = Config::load(Some(&dir.join("config.toml")))?;
         assert_eq!(base.data_dir.unwrap(), dir.join("old"));
         assert!(base.auto_update);
+        Ok(())
+    }
+
+    #[test]
+    fn history_limits_are_local_and_bounded() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("config.toml");
+        for (settings, days, posts) in [
+            ("", 7, 200),
+            ("days=30", 30, 200),
+            ("posts=1000", 7, 1000),
+            ("days=365\nposts=5000", 365, 5000),
+        ] {
+            std::fs::write(&path, format!("[history]\n{settings}"))?;
+            let history = Config::load(Some(&path))?.history;
+            assert_eq!((history.days, history.posts), (days, posts));
+        }
+        for invalid in [
+            "days=6",
+            "days=366",
+            "posts=199",
+            "posts=5001",
+            "days=7.5",
+            "posts=-1",
+            "day=8",
+        ] {
+            std::fs::write(&path, format!("[history]\n{invalid}"))?;
+            assert!(Config::load(Some(&path)).is_err());
+        }
         Ok(())
     }
 

@@ -31,7 +31,7 @@
       <details><summary>部屋を作る</summary>
         <form id="create" autocomplete="off"><label for="name">部屋の名前</label><input id="name" required spellcheck="false">
           <label for="policy">履歴（作成後は変更できません）</label>
-          <select id="policy"><option value="off">その場だけ · 履歴なし</option><option value="on">あとから読める · 直近7日・最大200件</option></select>
+          <select id="policy"><option value="off">その場だけ · 履歴同期なし</option><option value="on">履歴あり · 直近7日・最大200件を同期</option></select>
           <button class="primary" type="submit">作成して入室</button>
         </form>
       </details>
@@ -82,7 +82,7 @@
     } catch { /* The fragment still works when browser storage is disabled. */ }
     history.replaceState(null, '', location.pathname + location.search);
     const $ = id => document.getElementById(id);
-    const policy = saved => saved ? 'あとから読める · 直近7日・最大200件' : 'その場だけ · 履歴なし';
+    const policy = saved => saved ? '履歴あり · 直近7日・最大200件を同期' : 'その場だけ · 履歴同期なし';
     const label = (node, value) => { if (node.textContent !== value) node.textContent = value; };
     let room = null, reading = false, writing = false, version = 0, synced = false;
     function error(message) { label($('error'), message); $('error').hidden = !message; }
@@ -198,10 +198,12 @@
       setInvite(roomInviteUrl(state, current));
       setLobbyInvite(state.lobby_invite?.kind === 'lobby' ? inviteUrl(state, state.lobby_invite, {kind: 'lobby'}) : '');
       label($('title'), current ? '#' + current.name : '現在の部屋');
-      label($('description'), current ? policy(current.history) + (current.history ? '。履歴を持つ参加者と接続すると同期します。' : '。入室中の発言のみ表示します。') : '');
+      label($('description'), current ? policy(current.history) + (current.history
+        ? `。この端末は受信した発言を部屋ごとに直近${state.history.days}日・最大${state.history.posts}件保存します。7日を過ぎた発言は取り消せません。`
+        : '。入室中に受け取った発言だけを、終了までメモリに保持します（最近の16部屋、各部屋は直近7日・最大200件）。退室中の発言は補完されません。') : '');
       const list = $('messages'), atEnd = list.scrollHeight - list.scrollTop - list.clientHeight < 6;
       reconcile(list, state.messages, messageRow, (li, m) => {
-        label(li.children[0], m.author); li.children[1].hidden = !m.mine; label(li.children[2], m.text);
+        label(li.children[0], m.author); li.children[1].hidden = !m.retractable; label(li.children[2], m.text);
       });
       $('no-messages').hidden = !!state.messages.length;
       if (changed || atEnd) list.scrollTop = list.scrollHeight;
