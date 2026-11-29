@@ -166,6 +166,63 @@ fn lobby_bootstrap_cannot_smuggle_a_room_or_alternate_address() {
     }
 }
 
+fn create_owned_veranda() -> Value {
+    serde_json::from_str(&invite::new_veranda("同じ表示名").unwrap()).unwrap()
+}
+
+#[test]
+fn browser_owned_verandas_keep_host_authority_separate_from_membership() {
+    assert!(invite::new_veranda(" 空白").is_err());
+    let a = create_owned_veranda();
+    let b = create_owned_veranda();
+    let invitation = a["invite"].to_string();
+    let seed = a["hostSeed"].as_str().unwrap();
+    let key = a["invite"]["key"].as_str().unwrap();
+    let (host, endpoint) = Bootstrap::owned(&invitation, seed).unwrap();
+    assert_eq!(host.host.id, endpoint.public());
+    assert_eq!(host.relay.as_str(), "https://aps1-1.relay.n0.iroh.link/");
+    assert_eq!(veranda_id(&invitation).unwrap(), a["id"]);
+    assert!(a["id"] != key);
+    assert!(seed != key);
+    assert!(!invitation.contains(seed));
+    assert!(!invitation.contains("hostSeed"));
+
+    let guest = Bootstrap::lobby(&invitation).unwrap();
+    assert_eq!(guest.scope.lobby_topic(), host.scope.lobby_topic());
+    let (reopened, same_endpoint) = Bootstrap::owned(&invitation, seed).unwrap();
+    assert_eq!(reopened.host, host.host);
+    assert_eq!(same_endpoint.public(), endpoint.public());
+    let other = Bootstrap::lobby(&b["invite"].to_string()).unwrap();
+    assert_ne!(other.host.id, host.host.id);
+    assert_ne!(other.scope.lobby_topic(), host.scope.lobby_topic());
+    assert_ne!(a["id"], b["id"]);
+    let mut forwarded = a["invite"].clone();
+    forwarded["veranda"] = json!("別名");
+    forwarded["peer"] = b["invite"]["peer"].clone();
+    assert_eq!(veranda_id(&forwarded.to_string()).unwrap(), a["id"]);
+}
+
+#[test]
+fn browser_host_rejects_foreign_or_shared_seeds_and_public_invitations() {
+    let a = create_owned_veranda();
+    let b = create_owned_veranda();
+    let invitation = a["invite"].to_string();
+    let key = a["invite"]["key"].as_str().unwrap();
+    let seed = a["hostSeed"].as_str().unwrap();
+    for bad in [key, b["hostSeed"].as_str().unwrap(), "invalid", ""] {
+        assert!(Bootstrap::owned(&invitation, bad).is_err());
+    }
+    let mut leaked = a["invite"].clone();
+    leaked["key"] = json!(seed);
+    assert!(Bootstrap::owned(&leaked.to_string(), seed).is_err());
+
+    let public = json!({
+        "v": 1, "kind": "lobby", "peer": a["invite"]["peer"], "relay": a["invite"]["relay"],
+    });
+    assert_eq!(veranda_id(&public.to_string()).unwrap(), "public");
+    assert!(Bootstrap::owned(&public.to_string(), seed).is_err());
+}
+
 #[test]
 fn private_room_invite_binds_the_key_and_policy_but_not_the_display_label() {
     let key = "ab".repeat(32);

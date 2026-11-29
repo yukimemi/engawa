@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use iroh::{EndpointAddr, EndpointId, RelayUrl};
-use serde::{Deserialize, Deserializer};
+use iroh::{EndpointAddr, EndpointId, RelayUrl, SecretKey};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::{
     protocol::{Room, is_hex, public_relay},
@@ -16,6 +16,48 @@ pub struct Bootstrap {
 pub struct Invite {
     pub room: Room,
     pub bootstrap: Bootstrap,
+}
+
+pub fn new_veranda(name: &str) -> Result<String> {
+    #[derive(Serialize)]
+    struct LobbyInvite<'a> {
+        v: u8,
+        kind: &'static str,
+        veranda: &'a str,
+        key: String,
+        peer: EndpointId,
+        relay: &'static str,
+    }
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Owned<'a> {
+        id: String,
+        invite: LobbyInvite<'a>,
+        host_seed: String,
+    }
+
+    ensure!(valid_veranda_name(name), "縁側の名前が正しくありません");
+    let mut membership = [0; 32];
+    let mut host_seed = [0; 32];
+    getrandom::fill(&mut membership)?;
+    getrandom::fill(&mut host_seed)?;
+    ensure!(membership != host_seed, "独立した縁側の鍵を生成できません");
+    let key = hex::encode(membership);
+    let id = Scope::from_key_hex(&key)?
+        .scope_id()
+        .expect("private scope has an ID");
+    Ok(serde_json::to_string(&Owned {
+        id,
+        invite: LobbyInvite {
+            v: 2,
+            kind: "lobby",
+            veranda: name,
+            key,
+            peer: SecretKey::from_bytes(&host_seed).public(),
+            relay: "https://aps1-1.relay.n0.iroh.link/",
+        },
+        host_seed: hex::encode(host_seed),
+    })?)
 }
 
 // Missing optional fields are distinct from explicitly supplied null values.
@@ -68,11 +110,9 @@ impl<'a> Fields<'a> {
             scope,
         })
     }
-}
 
-impl Bootstrap {
-    pub fn lobby(json: &str) -> Result<Self> {
-        let fields = Fields::parse(json)?;
+    fn lobby(json: &'a str) -> Result<Self> {
+        let fields = Self::parse(json)?;
         ensure!(
             fields.kind == Some("lobby")
                 && fields.room.is_none()
@@ -80,7 +120,31 @@ impl Bootstrap {
                 && fields.history.is_none(),
             "ロビーの招待ではありません"
         );
-        fields.bootstrap()
+        Ok(fields)
+    }
+}
+
+impl Bootstrap {
+    pub fn lobby(json: &str) -> Result<Self> {
+        Fields::lobby(json)?.bootstrap()
+    }
+
+    pub fn owned(json: &str, seed: &str) -> Result<(Self, SecretKey)> {
+        let fields = Fields::lobby(json)?;
+        let bootstrap = fields.bootstrap()?;
+        ensure!(fields.v == 2, "非公開の縁側だけを主催できます");
+        ensure!(
+            is_hex(seed, 64) && fields.key != Some(seed),
+            "主催端末の鍵が正しくありません"
+        );
+        let mut bytes = [0; 32];
+        hex::decode_to_slice(seed, &mut bytes)?;
+        let host = SecretKey::from_bytes(&bytes);
+        ensure!(
+            host.public() == bootstrap.host.id,
+            "主催端末の鍵が招待情報と一致しません"
+        );
+        Ok((bootstrap, host))
     }
 }
 

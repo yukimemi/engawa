@@ -25,8 +25,8 @@ use web_sys::AbortSignal;
 
 use invite::{Bootstrap, Invite};
 use lobby_wire::room_topic;
-use protocol::{Room, is_hex};
-use session::Session;
+use protocol::is_hex;
+use session::{Entry, Session};
 
 fn now() -> i64 {
     js_sys::Date::now() as i64
@@ -44,6 +44,20 @@ pub fn validate_invite(json: &str) -> Result<(), JsError> {
 #[wasm_bindgen]
 pub fn validate_lobby_invite(json: &str) -> Result<(), JsError> {
     Bootstrap::lobby(json).map(drop).map_err(js)
+}
+
+#[wasm_bindgen]
+pub fn new_veranda(name: &str) -> Result<String, JsError> {
+    invite::new_veranda(name).map_err(js)
+}
+
+#[wasm_bindgen]
+pub fn veranda_id(json: &str) -> Result<String, JsError> {
+    let bootstrap = Bootstrap::lobby(json).map_err(js)?;
+    Ok(bootstrap
+        .scope
+        .scope_id()
+        .unwrap_or_else(|| "public".into()))
 }
 
 // The listener lives exactly as long as the pending join or active gossip session.
@@ -185,7 +199,19 @@ pub async fn join_lobby(
     signal: Option<AbortSignal>,
 ) -> Result<Lobby, JsError> {
     let bootstrap = Bootstrap::lobby(&json).map_err(js)?;
-    let guest = start(bootstrap, None, on_update, signal).await?;
+    let guest = start(bootstrap, Entry::JoinLobby, on_update, signal).await?;
+    Ok(Lobby { guest })
+}
+
+#[wasm_bindgen]
+pub async fn host_lobby(
+    json: String,
+    host_seed_hex: String,
+    on_update: Function,
+    signal: Option<AbortSignal>,
+) -> Result<Lobby, JsError> {
+    let (bootstrap, key) = Bootstrap::owned(&json, &host_seed_hex).map_err(js)?;
+    let guest = start(bootstrap, Entry::HostLobby(key), on_update, signal).await?;
     Ok(Lobby { guest })
 }
 
@@ -196,12 +222,18 @@ pub async fn join(
     signal: Option<AbortSignal>,
 ) -> Result<Guest, JsError> {
     let invite = Invite::parse(&json).map_err(js)?;
-    start(invite.bootstrap, Some(invite.room), on_update, signal).await
+    start(
+        invite.bootstrap,
+        Entry::Room(invite.room),
+        on_update,
+        signal,
+    )
+    .await
 }
 
 async fn start(
     bootstrap: Bootstrap,
-    room: Option<Room>,
+    entry: Entry,
     on_update: Function,
     signal: Option<AbortSignal>,
 ) -> Result<Guest, JsError> {
@@ -215,13 +247,16 @@ async fn start(
     let stop = CancellationToken::new();
     let listener = signal.map(|s| AbortListener::new(s, &stop)).transpose()?;
     let mut router: Option<Router> = None;
-    let lobby = room.is_none();
-    let connecting = Session::connect(bootstrap, room, &mut router, &on_update);
+    let lobby = !matches!(entry, Entry::Room(_));
+    let hosting = matches!(entry, Entry::HostLobby(_));
+    let connecting = Session::connect(bootstrap, entry, &mut router, &on_update);
     let connected = tokio::select! {
         biased;
         _ = stop.cancelled() => Err(anyhow!("参加を中止しました")),
         result = time::timeout(Duration::from_secs(30), connecting) => {
-            result.unwrap_or_else(|_| Err(anyhow!(if lobby {
+            result.unwrap_or_else(|_| Err(anyhow!(if hosting {
+                "招待用リレーに接続できません。ネットワークを確認してください"
+            } else if lobby {
                 "ロビーに接続できません。招待元がオンラインか確認してください"
             } else {
                 "部屋に接続できません。招待元が同じ部屋にいるか確認してください"
@@ -246,7 +281,9 @@ async fn start(
         finished,
     };
     spawn_local(async move {
-        let serving = session.serve(input, &on_update, &stop).await;
+        let serving = session
+            .serve(input, &on_update, &stop, router.endpoint())
+            .await;
         stop.cancel();
         drop(session);
         drop(listener);
