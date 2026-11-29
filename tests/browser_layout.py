@@ -1,5 +1,6 @@
 """Responsive lobby regression in real WebKit; build with python browser/build.py first."""
 from contextlib import ExitStack
+from datetime import datetime, timedelta, timezone
 from functools import partial
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -71,19 +72,84 @@ def run():
             expect(draft).to_be_focused()
             if width >= 768:
                 expect(loc('#send')).to_be_in_viewport()
-        # Overflow the panel without hitting the five-post flood limit.
-        for i in range(4):
-            text = f'{i}: ' + '\n'.join(['long history line'] * 20)
+        # Keep the burst below the posting limit of five messages per ten seconds.
+        stamp = datetime.now(timezone.utc) - timedelta(minutes=2)
+
+        def advance_post_clock():
+            nonlocal stamp
+            stamp += timedelta(seconds=3)
+            page.clock.set_system_time(stamp)
+
+        for i in range(15):
+            advance_post_clock()
+            text = f'{i}: ' + '\n'.join(['long history line'] * 5)
             draft.fill(text)
+            expect(loc('#send')).to_be_enabled()
             draft.press('Control+Enter')
-            expect(loc('#messages p').last).to_have_text(text)
+            expect(loc('#messages').get_by_text(text, exact=True)).to_have_count(1)
+            expect(draft).to_have_value('')
         messages = loc('#messages')
         assert messages.evaluate('(el) => el.scrollHeight > el.clientHeight')
         messages.evaluate('(el) => el.scrollTop = 0')
+        advance_post_clock()
         draft.fill('while reading older posts')
         loc('#send').click()
         expect(messages).to_contain_text('while reading older posts')
         assert messages.evaluate('(el) => el.scrollTop') < 8
+        expect(draft).to_have_value('')
+        loc('#open-settings').click()
+        loc('#close-settings').click()
+        assert messages.evaluate('(el) => el.scrollTop') < 8
+        for i in range(8):
+            advance_post_clock()
+            text = f'Short post {i}'
+            draft.fill(text)
+            expect(loc('#send')).to_be_enabled()
+            draft.press('Control+Enter')
+            expect(loc('#messages').get_by_text(text, exact=True)).to_have_count(1)
+            expect(draft).to_have_value('')
+        page.clock.set_system_time(datetime.now(timezone.utc))
+        messages.evaluate('(el) => el.scrollTop = el.scrollHeight')
+        for width, height in ((320, 568), (360, 640), (360, 780), (390, 844), (640, 360), (390, 400)):
+            page.set_viewport_size({'width': width, 'height': height})
+            expect(loc('#send')).to_be_in_viewport(ratio=1)
+            expect(loc('#open-settings')).to_be_in_viewport(ratio=1)
+            assert loc('#room-header').bounding_box()['height'] <= 64
+            assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+            assert messages.bounding_box()['height'] > 100
+            if height >= 568:
+                visible = messages.locator('li').evaluate_all('''rows => rows.filter(row => {
+                    const bounds = row.getBoundingClientRect();
+                    const list = row.parentElement.getBoundingClientRect();
+                    return bounds.top >= list.top && bounds.bottom <= list.bottom;
+                }).length''')
+                assert visible >= 3
+            one_line = draft.bounding_box()['height']
+            draft.fill('日' * 350)
+            expect(loc('#send')).to_be_disabled()
+            expect(loc('#size')).to_have_text('1050 / 1024 バイト')
+            draft.fill('one\n two\n three')
+            assert one_line < draft.bounding_box()['height'] <= height * .3 + 1
+            expect(loc('#send')).to_be_in_viewport(ratio=1)
+            expect(draft).to_be_focused()
+            draft.fill('')
+            loc('#open-settings').click()
+            expect(loc('#settings-dialog')).to_be_visible()
+            expect(loc('#room-policy')).to_be_visible()
+            loc('#language').select_option('en')
+            expect(loc('#settings-title')).to_have_text('Room settings')
+            loc('#language').select_option('ja')
+            page.keyboard.press('Escape')
+            expect(loc('#settings-dialog')).to_be_hidden()
+            expect(loc('#open-settings')).to_be_focused()
+        page.set_viewport_size({'width': 1280, 'height': 800})
+        loc('#posting-identity').click()
+        expect(loc('#handle')).to_be_focused()
+        loc('#handle').fill('Layout handle')
+        loc('#save-identity').click()
+        loc('#close-settings').click()
+        expect(loc('#posting-identity')).to_contain_text('Layout handle')
+        expect(loc('#posting-identity')).to_be_focused()
         enter('もくもく')
         expect(loc('#back-to-lobby')).to_have_text('退室して選択を解除')
         draft.fill('do not discard')
@@ -101,10 +167,13 @@ def run():
         loc('#create button').click()
         expect(loc('#room-name')).to_have_text('#New layout room')
         expect(room('New layout room')).to_have_attribute('aria-current', 'true')
+        loc('#open-settings').click()
         loc('#share-room').click()
+        invitation = loc('#room-link').input_value()
         invited = browser.new_page(viewport={'width': 1280, 'height': 800})
         try:
-            invited.goto(loc('#room-link').input_value())
+            invited.goto(invitation)
+            loc('#close-settings').click()
             invited.locator('#join').click()
             expect(invited.locator('#room-name')).to_have_text('#New layout room', timeout=60000)
             expect(invited.locator('#directory')).to_be_hidden()
@@ -123,6 +192,56 @@ def run():
         expect(prompt).to_be_hidden()
         page.set_viewport_size({'width': 1280, 'height': 800})
         side_by_side(prompt)
+        enter('New layout room')
+        phone = browser.new_page(viewport={'width': 360, 'height': 780}, is_mobile=True, has_touch=True)
+        try:
+            phone.goto(invitation)
+            phone.locator('#join').click()
+            expect(phone.locator('#room-name')).to_have_text('#New layout room', timeout=60000)
+            expect(phone.locator('#connection-indicator')).to_have_text('Connected')
+            for i in range(3):
+                text = f'Mobile post {i}'
+                phone.locator('#draft').fill(text)
+                phone.locator('#send').tap()
+                expect(phone.locator('#messages').get_by_text(text, exact=True)).to_have_count(1)
+                expect(phone.locator('#draft')).to_have_value('')
+                expect(phone.locator('#draft')).to_be_focused()
+            phone.locator('#open-settings').tap()
+            phone.locator('#room-moderation > summary').tap()
+            phone.locator('#filter-word').fill('Mobile post 1')
+            phone.locator('#add-word').tap()
+            expect(phone.locator('#messages li')).to_have_count(2)
+            phone.locator('#moderation-rules [data-action=remove_word]').tap()
+            expect(phone.locator('#messages li')).to_have_count(3)
+            phone.locator('#close-settings').tap()
+            phone.locator('#messages li').filter(has_text='Mobile post 1').locator('.retract').tap()
+            expect(phone.locator('#messages li')).to_have_count(2)
+            loc('#open-settings').click()
+            loc('#session-menu > summary').click()
+            page.once('dialog', lambda d: d.accept())
+            loc('#leave').click()
+            expect(phone.locator('#connection-indicator')).to_have_text('No peers', timeout=60000)
+            expect(phone.locator('#status')).to_be_visible()
+            expect(phone.locator('#retry')).to_be_in_viewport(ratio=1)
+            expect(phone.locator('#send')).to_be_disabled()
+            expect(phone.locator('#messages li')).to_have_count(2)
+            expect(phone.locator('#draft')).to_be_in_viewport(ratio=1)
+            phone.locator('#open-settings').click()
+            expect(phone.locator('#status')).to_be_visible()
+            phone.locator('#close-settings').click()
+            expect(phone.locator('#retry')).to_be_in_viewport(ratio=1)
+            phone.set_viewport_size({'width': 360, 'height': 400})
+            expect(phone.locator('#retry')).to_be_in_viewport(ratio=1)
+            expect(phone.locator('#draft')).to_be_in_viewport(ratio=1)
+            phone.locator('#retry').tap()
+            expect(phone.locator('#status')).to_contain_text('Connecting')
+            loc('#verandas li').filter(has_text='Layout test').locator('[data-action=open]').click()
+            expect(directory).to_be_visible(timeout=60000)
+            enter('New layout room')
+            expect(phone.locator('#room-name')).to_have_text('#New layout room', timeout=60000)
+            expect(phone.locator('#connection-indicator')).to_have_text('Connected')
+        finally:
+            phone.close()
     print('PASS: responsive lobby, room switching, drafts, scrolling and compose')
 
 

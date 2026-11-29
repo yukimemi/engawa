@@ -469,6 +469,8 @@ impl Session {
         #[derive(Serialize)]
         struct Snapshot<'a> {
             status: &'a str,
+            #[serde(rename = "statusDetail")]
+            status_detail: bool,
             connected: bool,
             ready: bool,
             #[serde(rename = "currentRoom")]
@@ -533,6 +535,11 @@ impl Session {
             } else {
                 self.notice.map_or(status, Notice::text)
             },
+            status_detail: !connected
+                || !room_connected
+                || (public && (relay.is_none() || self.discovery_available == Some(false)))
+                || self.notice.is_some()
+                || room.is_some_and(|r| r.snapshot_stale),
             current_room: room.map(|r| self.prefs.view(r.sub.topic, r.transcript.room(), true)),
             can_manage: self
                 .current()
