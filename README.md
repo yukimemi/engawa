@@ -57,13 +57,21 @@ Share the dashboard's invitation via a private channel. The **whole link is a be
 
 The invitation's `#` fragment is consumed by the browser, not sent to the static site's HTTP server. It is still visible to anyone with the URL, browser history, clipboard, or access to the hosting page's scripts. Private gossip payloads are authenticated and encrypted with keys derived from the veranda secret. This does not hide the existence or IP addresses of peers from the underlying network, nor encrypt history at rest.
 
+### Create or switch verandas on a phone
+
+Open [Engawa in your browser](https://yukimemi.github.io/engawa/) without an invitation. Give your new veranda a name and create it: the phone starts a private lobby, even if nobody else is there. Use its invitation control to send a link privately. No PC or native CLI is involved.
+
+The picker lists verandas saved in this browser. Creating one saves it; following someone else's invite does not save the membership unless you choose to. Open another entry to switch, rename an entry for yourself, or forget it locally. Same-name verandas with different keys remain separate. Forgetting a veranda does not revoke anyone's invitation or erase their history.
+
+On the creating phone, keep the tab open while someone joins. A locked phone, a suspended tab, or switching to another veranda may make that invitation temporarily unreachable. Reopen the original entry in the same browser to host again with the same invitation. Hosting is limited to one tab per veranda. The membership key and a separate private hosting identity are kept in IndexedDB; clearing site data or forgetting the owned entry removes the hosting identity. An invitation grants membership, not a backup of the hosting identity. Use a trusted browser profile, not a shared device.
+
 ### Invite someone on a phone
 
 The desktop dashboard offers two links. **Invite to lobby** works even when the desktop has not joined a room. **Invite to room** opens one particular room. Share the link from the dashboard, not the address bar. No CLI, VPN, or shared Wi-Fi is required on the phone.
 
 Open a lobby invitation and tap to connect. The phone joins the invited veranda through the inviting peer and lists built-in rooms and recently announced rooms. Choose a room after checking its history policy, or create one. Return to the lobby to switch rooms without a page reload. This does not move anyone on the desktop. From a direct room invitation, you can also choose the lobby instead.
 
-The phone runs its own iroh endpoint and signs its own posts; it never receives your local API token. Both link types carry a bootstrap endpoint and relay; only private invitations also contain a veranda membership key. Keep the inviting PC online for the initial connection. A direct room invite also needs a peer in that room. The static site's address alone cannot discover the lobby.
+The phone runs its own iroh endpoint and signs its own posts; it never receives a native peer's local API token. Both link types carry a bootstrap endpoint and relay; private invitations also contain a veranda membership key. The inviter can be a PC or another phone. Keep it online for the initial connection. A direct room invite also needs a peer in that room. Opening the site without a link shows the local picker, not an internet-wide directory.
 
 Room listings come from signed gossip announcements, not a central directory. To reach a participant on another relay, the mobile lobby can use iroh's public address lookup for an endpoint ID and relay address. Room names, policies, and chat messages are not published to that lookup service.
 
@@ -82,6 +90,8 @@ python browser/build.py
 Serve the contents of `target/invite-site/` with `application/wasm` for `.wasm`. Before starting the desktop peer, set `ENGAWA_INVITE_BASE` to the URL of that page (default: `https://yukimemi.github.io/engawa/`). A loopback HTTP URL is also supported for local development. Only the static client is hosted: room discovery, messages and history do not pass through the static site.
 
 For an opt-in end-to-end check, build the native binary and site, install Python Playwright and its WebKit engine, then run `python tests/browser_invite.py target/debug/engawa` (`.exe` on Windows). It uses a temporary profile, an actual HTTPS iroh relay, and a phone-sized WebKit browser. It does not announce the test room to the public lobby.
+
+Run `python tests/browser_picker.py` for the phone-only path: two isolated WebKit profiles create, share, join and reopen a private veranda over a real relay with no native host. Pass `--site https://yukimemi.github.io/engawa/` to test the deployed site instead of the local build.
 
 ## What survives when everyone leaves?
 

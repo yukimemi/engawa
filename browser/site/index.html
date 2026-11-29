@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="referrer" content="no-referrer">
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'unsafe-inline'; img-src 'self'; connect-src 'self' https: wss:; base-uri 'none'; form-action 'none'">
-  <title>招待 — engawa</title>
+  <title>縁側 — engawa</title>
   <link rel="icon" href="./assets/icon.svg" type="image/svg+xml">
   <style>
     :root { color-scheme: light dark; --paper: #f8f6ef; --panel: #fffdf7; --ink: #292f27; --muted: #515f54; --line: #cbd0c4; --accent: #315d46; --on-accent: white; --danger: #993b35; font: 100%/1.6 system-ui, sans-serif; }
@@ -14,6 +14,9 @@
     body { margin: auto; max-width: 43rem; padding: 1rem max(1rem, env(safe-area-inset-right)) max(1rem, env(safe-area-inset-bottom)) max(1rem, env(safe-area-inset-left)); background: var(--paper); color: var(--ink); }
     header { display: flex; align-items: center; gap: .8rem; margin: .5rem 0 1.2rem; }
     #veranda-name { min-width: 0; overflow-wrap: anywhere; }
+    #show-picker { margin-inline-start: auto; flex-shrink: 0; }
+    #verandas { list-style: none; padding: 0; } #verandas li { padding: .7rem 0; border-top: 1px solid var(--line); }
+    #verandas strong { display: block; overflow-wrap: anywhere; } #verandas .actions { margin-top: .3rem; }
     section { border: 1px solid var(--line); border-radius: 1rem; padding: clamp(1rem, 4vw, 1.5rem); margin-bottom: 1rem; background: var(--panel); }
     h1, h2, p { margin: 0 0 .65rem; } h1 { font-size: 1.45rem; overflow-wrap: anywhere; } h2 { font-size: 1.05rem; }
     .kicker { font: 700 .8rem/1.5 monospace; letter-spacing: .12em; color: var(--accent); }
@@ -29,25 +32,45 @@
   </style>
 </head>
 <body>
-  <header><img src="./assets/logo.svg" width="165" height="44" alt="Engawa"><span id="veranda-name" dir="auto">縁側</span></header>
+  <header><img src="./assets/logo.svg" width="165" height="44" alt="Engawa"><span id="veranda-name" dir="auto">縁側</span><button id="show-picker" type="button" hidden>縁側を選ぶ</button></header>
   <main>
-    <section aria-labelledby="room-name">
+    <noscript>縁側を開くには JavaScript を有効にしてください。</noscript>
+    <p id="status" role="status">読み込み中…</p>
+    <p id="error" role="alert" hidden></p>
+    <section id="picker" aria-labelledby="picker-title" hidden>
+      <p class="kicker" lang="en">ENGAWA / VERANDAS</p>
+      <h1 id="picker-title">縁側を選ぶ</h1>
+      <p class="muted">このブラウザーに保存した縁側です。開くまでは接続しません。</p>
+      <ul id="verandas" aria-label="保存した縁側"></ul>
+      <p id="no-verandas" hidden>まだ保存した縁側はありません。招待リンクから参加するか、新しく作ってみましょう。</p>
+      <h2>友だちだけの縁側を作る</h2>
+      <form id="new-veranda" autocomplete="off">
+        <label for="new-veranda-name">縁側の名前（96バイト以内）</label>
+        <input id="new-veranda-name" maxlength="96" required spellcheck="false" placeholder="放課後の縁側">
+        <button class="primary" type="submit">作成して開く</button>
+      </form>
+      <p class="muted">作成すると招待情報と、この端末だけのホスト鍵を保存します。友だちを迎えるには、この端末で縁側を開いたままにしてください。</p>
+      <p class="muted">保存した招待情報があれば次回も参加できます。共有端末での保存には注意してください。プライベートブラウズの終了やサイトデータの消去で失われます。</p>
+    </section>
+    <section id="connection" aria-labelledby="room-name" hidden>
       <p class="kicker" lang="en">ENGAWA / INVITATION</p>
       <h1 id="room-name" dir="auto">engawa への招待</h1>
       <p id="policy" class="muted"></p>
       <p id="visibility" class="muted"></p>
       <p id="help" hidden>参加すると、このブラウザーが独立した参加者として中継サーバーにつながります。アプリのインストールは不要です。</p>
       <p id="host-note" class="muted" hidden></p>
-      <p id="status" role="status">招待リンクを確認しています…</p>
-      <p id="error" role="alert" hidden></p>
+      <p id="saving-note" class="muted" hidden>この端末でまた開くには、招待情報を保存してください。共有端末では保存せずに参加できます。プライベートブラウズでは終了時に失われます。</p>
       <div class="actions">
         <button id="join" class="primary" type="button" disabled>参加する</button>
         <button id="retry" type="button" hidden>接続し直す</button>
         <button id="open-lobby" type="button" hidden>ロビーへ</button>
         <button id="back-to-lobby" type="button" hidden>退室してロビーへ</button>
         <button id="leave" type="button" hidden>退室</button>
+        <button id="save-veranda" type="button" hidden>この縁側を保存・更新</button>
+        <button id="share-veranda" type="button" hidden>ロビーの招待リンクをコピー</button>
       </div>
-      <noscript>参加するには JavaScript を有効にしてください。</noscript>
+      <p id="veranda-notice" role="status"></p>
+      <div id="manual-share" hidden><label for="share-link">手動でコピーする招待リンク</label><input id="share-link" readonly spellcheck="false" autocomplete="off"></div>
     </section>
     <section id="directory" hidden aria-labelledby="directory-title">
       <h2 id="directory-title">公開の部屋</h2>
