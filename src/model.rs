@@ -685,7 +685,9 @@ impl Model {
                 })
             })
             .transpose()?;
-        if !rec.dead() && let Some(tx) = &policy_tx {
+        if !rec.dead()
+            && let Some(tx) = &policy_tx
+        {
             policy::sync(tx, j, &mut self.watchers)?;
         }
         if !rec.dead() && j.policy.rules.is_blocked(&rec.author) {
