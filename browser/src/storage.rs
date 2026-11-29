@@ -3,17 +3,23 @@ use ed25519_dalek::SigningKey;
 use js_sys::{Array, Uint8Array};
 use wasm_bindgen::prelude::*;
 
-use crate::protocol::{POSTS, Record, SKEW, WEEK, is_hex};
+use crate::history::History;
+use crate::protocol::{Record, SKEW, WEEK, is_hex};
 
 type Position = (i64, String);
 
 pub struct Stored {
+    pub revision: u64,
+    pub history: History,
     pub key: [u8; 32],
     pub records: Vec<Record>,
     pub floor: Option<Position>,
 }
 
 pub struct Merge {
+    pub base: u64,
+    pub revision: u64,
+    pub history: History,
     pub kept: bool,
     pub withdrawal: Option<Record>,
     pub floor: Option<Position>,
@@ -23,6 +29,14 @@ pub struct Merge {
 extern "C" {
     #[wasm_bindgen(js_name = Object)]
     type Outcome;
+    #[wasm_bindgen(method, getter)]
+    fn base(this: &Outcome) -> f64;
+    #[wasm_bindgen(method, getter)]
+    fn revision(this: &Outcome) -> f64;
+    #[wasm_bindgen(method, getter)]
+    fn days(this: &Outcome) -> u32;
+    #[wasm_bindgen(method, getter)]
+    fn posts(this: &Outcome) -> u32;
     #[wasm_bindgen(method, getter)]
     fn key(this: &Outcome) -> Uint8Array;
     #[wasm_bindgen(method, getter)]
@@ -37,10 +51,16 @@ extern "C" {
 
 #[wasm_bindgen(module = "/src/storage.js")]
 extern "C" {
+    #[wasm_bindgen(catch, js_name = roomRevision)]
+    async fn room_revision(room: &str) -> Result<f64, JsValue>;
     #[wasm_bindgen(catch, js_name = loadTripKey)]
     async fn load_trip_key(veranda: &str) -> Result<Uint8Array, JsValue>;
     #[wasm_bindgen(catch, js_name = loadRoom)]
-    async fn load_room(room: &str, oldest: f64) -> Result<Outcome, JsValue>;
+    async fn load_room(room: &str, now: f64) -> Result<Outcome, JsValue>;
+    #[wasm_bindgen(catch, js_name = getHistory)]
+    async fn get_history() -> Result<Outcome, JsValue>;
+    #[wasm_bindgen(catch, js_name = setHistory)]
+    async fn set_history(days: u32, posts: u32, now: f64) -> Result<(), JsValue>;
     #[wasm_bindgen(catch, js_name = putRecord)]
     async fn put_record(
         room: &str,
@@ -48,9 +68,12 @@ extern "C" {
         stamp: f64,
         dead: bool,
         wire: &str,
-        oldest: f64,
-        limit: u32,
+        now: f64,
     ) -> Result<Outcome, JsValue>;
+}
+
+pub async fn revision(room: &str) -> Result<u64> {
+    Ok(room_revision(room).await.map_err(storage_error)? as u64)
 }
 
 fn storage_error(error: JsValue) -> anyhow::Error {
@@ -60,6 +83,33 @@ fn storage_error(error: JsValue) -> anyhow::Error {
         .or_else(|| error.as_string())
         .unwrap_or_else(|| "IndexedDB の操作に失敗しました".into());
     anyhow!(message)
+}
+
+fn history(outcome: &Outcome) -> Result<History> {
+    let history = History {
+        days: i64::from(outcome.days()),
+        posts: outcome.posts() as usize,
+    };
+    ensure!(history.valid(), "保存した履歴設定が不正です");
+    Ok(history)
+}
+
+pub async fn settings() -> Result<History> {
+    history(&get_history().await.map_err(storage_error)?)
+}
+
+pub async fn configure(history: History) -> Result<()> {
+    ensure!(
+        history.valid(),
+        "保存期間は7〜365日、件数は200〜5000件で指定してください"
+    );
+    set_history(
+        history.days as u32,
+        history.posts as u32,
+        crate::now() as f64,
+    )
+    .await
+    .map_err(storage_error)
 }
 
 pub async fn trip_key(veranda: &str) -> Result<SigningKey> {
@@ -83,10 +133,9 @@ fn floor(outcome: &Outcome, now: i64) -> Result<Option<Position>> {
 }
 
 pub async fn load(room: &str, now: i64) -> Result<Stored> {
-    let oldest = now - WEEK;
-    let outcome = load_room(room, oldest as f64)
-        .await
-        .map_err(storage_error)?;
+    let outcome = load_room(room, now as f64).await.map_err(storage_error)?;
+    let history = history(&outcome)?;
+    let oldest = now - history.age_ms();
     let bytes = outcome.key();
     let mut key = [0; 32];
     ensure!(bytes.length() == 32, "保存した部屋の署名鍵が不正です");
@@ -98,14 +147,14 @@ pub async fn load(room: &str, now: i64) -> Result<Stored> {
         if let Some(wire) = value.as_string()
             && let Ok(record) = serde_json::from_str::<Record>(&wire)
             && record.verified(room, oldest, now)
-            && floor.as_ref().is_none_or(|(stamp, id)| {
-                record.stamp > *stamp || (record.stamp == *stamp && record.id(room) > *id)
-            })
+            && (!record.dead() || record.stamp > now - WEEK)
         {
             records.push(record);
         }
     }
     Ok(Stored {
+        revision: outcome.revision() as u64,
+        history,
         key,
         records,
         floor,
@@ -115,22 +164,20 @@ pub async fn load(room: &str, now: i64) -> Result<Stored> {
 // The caller has already verified the peer's signature or signed this record locally.
 pub async fn put(room: &str, record: &Record, now: i64) -> Result<Merge> {
     let id = record.id(room);
-    let oldest = now - WEEK;
     let outcome = put_record(
         room,
         &id,
         record.stamp as f64,
         record.dead(),
         &serde_json::to_string(record)?,
-        oldest as f64,
-        POSTS as u32,
+        now as f64,
     )
     .await
     .map_err(storage_error)?;
     let withdrawal = if let Some(wire) = outcome.withdrawal() {
         let saved: Record = serde_json::from_str(&wire).context("保存した取り消しが不正です")?;
         ensure!(
-            saved.dead() && saved.verified(room, oldest, now) && saved.id(room) == id,
+            saved.dead() && saved.verified(room, now - WEEK, now) && saved.id(room) == id,
             "保存した取り消しを検証できません"
         );
         Some(saved)
@@ -138,6 +185,9 @@ pub async fn put(room: &str, record: &Record, now: i64) -> Result<Merge> {
         None
     };
     Ok(Merge {
+        base: outcome.base() as u64,
+        revision: outcome.revision() as u64,
+        history: history(&outcome)?,
         kept: outcome.kept(),
         withdrawal,
         floor: floor(&outcome, now)?,

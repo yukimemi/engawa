@@ -78,6 +78,45 @@ window.addEventListener('storage', e => {
   if (invite && (e.key === identityKey || e.key === null)) loadIdentity();
 });
 
+const archiveChanges = typeof BroadcastChannel === 'function' ? new BroadcastChannel('engawa.device-history') : null;
+async function refreshArchive() {
+  const s = session;
+  if (s?.start) {
+    const guest = await s.start;
+    if (session === s) await guest.reload_history();
+  }
+}
+if (archiveChanges) archiveChanges.onmessage = () => {
+  refreshArchive().catch(e => error(String(e)));
+  if ($('device-history').open) loadArchive();
+};
+async function loadArchive() {
+  $('save-archive').disabled = true;
+  try {
+    const module = await loadRuntime();
+    const policy = JSON.parse(await module.history_settings());
+    $('archive-days').value = policy.days;
+    $('archive-posts').value = policy.posts;
+    $('save-archive').disabled = false;
+    label($('archive-status'), '');
+  } catch (e) { label($('archive-status'), String(e)); }
+}
+$('device-history').ontoggle = () => { if ($('device-history').open) loadArchive(); };
+$('archive-form').onsubmit = async event => {
+  event.preventDefault();
+  if ($('save-archive').disabled || !$('archive-form').reportValidity()) return;
+  $('save-archive').disabled = true;
+  const days = $('archive-days').valueAsNumber, posts = $('archive-posts').valueAsNumber;
+  try {
+    const module = await loadRuntime();
+    await module.save_history(JSON.stringify({days, posts}));
+    archiveChanges?.postMessage(null);
+    await refreshArchive();
+    label($('archive-status'), 'このブラウザーの履歴設定を保存しました。');
+  } catch (e) { label($('archive-status'), String(e)); }
+  finally { $('save-archive').disabled = false; }
+};
+
 function parseInviteUrl(url) {
   const hash = url.hash;
   if (!hash) throw new Error(invalid);
@@ -112,8 +151,10 @@ async function loadRuntime() {
   return runtime;
 }
 
-function policy(history) {
-  return history ? '履歴あり · このブラウザーに直近7日・最大200件を保存し、同じ部屋の参加者と同期します。' : '履歴なし · 発言は保存せず、入室中に届いたものだけを表示します。';
+function policy(history, archive) {
+  if (!history) return '履歴なし · 発言を端末に保存せず、履歴の同期もしません。';
+  const local = archive ? `この端末の保存は直近${archive.days}日・最大${archive.posts}件` : '端末の履歴設定に従って保存';
+  return `履歴あり · ${local}。同期は直近7日・最大200件と取り消し通知だけです。`;
 }
 
 function controls() {
@@ -127,7 +168,7 @@ function controls() {
   label($('veranda-name'), invite ? display : '縁側を選ぶ');
   $('connection').hidden = !invite?.external || !!s;
   label($('room-name'), room?.name ? '#' + room.name : '部屋');
-  label($('room-policy'), room ? policy(room.history) : '');
+  label($('room-policy'), room ? policy(room.history, s?.archive) : '');
   $('session-tools').hidden = !s;
   $('host-note').hidden = !s || !invite?.hostSeed;
   $('save-veranda').hidden = !(ready && invite.id !== publicVeranda.id && (invite.external || invite.forgotten) && !invite.hostSeed);
@@ -457,7 +498,7 @@ function renderMessages(records) {
   const atEnd = list.scrollHeight - list.clientHeight - list.scrollTop < 8;
   const nodes = new Map(Array.from(list.children, node => [node.dataset.id, node]));
   let next = list.firstElementChild;
-  for (const m of records.slice(-200)) {
+  for (const m of records) {
     let node = nodes.get(m.id);
     if (!node) {
       node = document.createElement('li');
@@ -474,7 +515,7 @@ function renderMessages(records) {
     nodes.delete(m.id);
     label(node.children[0], m.author);
     node.children[1].hidden = !m.mine;
-    node.children[2].hidden = !m.mine;
+    node.children[2].hidden = !m.retractable;
     label(node.children[3], m.text);
     if (node !== next) list.insertBefore(node, next);
     next = node.nextElementSibling;
@@ -500,7 +541,7 @@ function renderRooms(records) {
     nodes.delete(r.id);
     const b = row.firstElementChild;
     label(b.children[0], '#' + r.name);
-    label(b.children[1], (r.history ? '履歴あり · 直近7日・最大200件' : 'その場だけ · 履歴なし') + (r.active ? ' · 最近活動あり' : ' · 最近の活動なし'));
+    label(b.children[1], (r.history ? '履歴あり · 同期は直近7日・最大200件' : 'その場だけ · 履歴なし') + (r.active ? ' · 最近活動あり' : ' · 最近の活動なし'));
     if (row !== next) list.insertBefore(row, next);
     next = row.nextElementSibling;
   }
@@ -552,7 +593,17 @@ async function connect(mode, release) {
       s.connected = snapshot.connected;
       s.ready = source.builtin ? snapshot.ready : snapshot.connected;
       s.publicInvite = snapshot.publicInvite;
-      if (isLobby) {
+      s.archive = snapshot.archive;
+      if (snapshot.closed) {
+        const mode = s.mode;
+        stop();
+        retryMode = mode;
+        label($('status'), snapshot.status);
+        controls();
+        return;
+      }
+      if (Array.isArray(snapshot.rooms)) {
+        s.mode = 'lobby';
         if (s.room !== snapshot.room) $('draft').value = '';
         s.room = snapshot.room;
         s.rooms = snapshot.rooms;
@@ -649,10 +700,7 @@ $('share-veranda').onclick = async () => {
 $('join').onclick = () => connect(invite?.direct ? 'direct' : 'lobby');
 $('retry').onclick = () => { if (confirmDisconnect()) connect(session?.mode || retryMode); };
 $('open-lobby').onclick = () => connect('lobby');
-$('back-to-lobby').onclick = () => {
-  if (session?.mode === 'direct') connect('lobby');
-  else mutate(s => s.guest.leave_room(), undefined, false);
-};
+$('back-to-lobby').onclick = () => mutate(s => s.guest.leave_room(), undefined, false);
 $('leave').onclick = () => {
   if (!confirmDisconnect()) return;
   history.replaceState(null, '', cleanBase());
