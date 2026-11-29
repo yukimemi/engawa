@@ -469,7 +469,11 @@ impl Session {
         #[derive(Serialize)]
         struct Snapshot<'a> {
             status: &'a str,
+            #[serde(rename = "statusDetail")]
+            status_detail: bool,
             connected: bool,
+            #[serde(rename = "roomConnected")]
+            room_connected: bool,
             ready: bool,
             #[serde(rename = "currentRoom")]
             current_room: Option<RoomView<'a>>,
@@ -533,6 +537,11 @@ impl Session {
             } else {
                 self.notice.map_or(status, Notice::text)
             },
+            status_detail: !connected
+                || !room_connected
+                || (public && (relay.is_none() || self.discovery_available == Some(false)))
+                || self.notice.is_some()
+                || room.is_some_and(|r| r.snapshot_stale),
             current_room: room.map(|r| self.prefs.view(r.sub.topic, r.transcript.room(), true)),
             can_manage: self
                 .current()
@@ -541,6 +550,7 @@ impl Session {
             endpoint: self.key.public(),
             relay,
             connected,
+            room_connected,
             ready: if public { relay.is_some() } else { connected },
             public_invite: relay.filter(|_| public).map(|relay| PublicInvite {
                 v: 1,

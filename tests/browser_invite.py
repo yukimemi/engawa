@@ -38,6 +38,8 @@ def stop_node(node):
 
 
 def disconnect(page):
+    if page.locator('#chat').is_visible():
+        page.locator('#open-settings').click()
     page.locator('#session-menu > summary').click()
     page.locator('#leave').click()
     expect(page.locator('#picker')).to_be_visible()
@@ -76,10 +78,11 @@ def check_retention(writer, reader, lobby_url, phone_label):
     post(writer, 'Same trip after restart in another room')
     synced = reader.locator('#messages li').filter(has_text='Same trip after restart in another room')
     expect(synced.locator('small')).to_have_text(phone_label, timeout=30000)
-    writer.locator('#identity-settings > summary').click()
+    writer.locator('#posting-identity').click()
     writer.locator('#handle').fill('つばめ')
     writer.locator('#trip').uncheck()
     writer.locator('#save-identity').click()
+    writer.locator('#close-settings').click()
     post(writer, 'Just a name')
     expect(reader.locator('#messages li').filter(has_text='Just a name').locator('small')).to_have_text('つばめ', timeout=30000)
     expect(synced.locator('small')).to_have_text(phone_label)
@@ -129,9 +132,11 @@ def check_lobby(engine, host, guest, room_url, lobby_url, desktop_room, phone_la
         guest.locator('#name').fill(phone_room)
         guest.locator('#history').select_option('on')
         guest.locator('#create button[type=submit]').click()
+        guest.locator('#open-settings').click()
         expect(guest.locator('#room-management')).to_be_visible()
         guest.locator('#share-room').click()
         phone_invite = guest.locator('#room-link').input_value()
+        guest.locator('#close-settings').click()
         phone_fields = parse_qs(urlsplit(phone_invite).fragment)
         assert phone_fields['v'] in (['3'], ['4'])
         assert set(json.loads(phone_fields['owner'][0])) == {'key', 'revision', 'closed', 'signature'}
@@ -149,6 +154,7 @@ def check_lobby(engine, host, guest, room_url, lobby_url, desktop_room, phone_la
         expect(other.locator('#messages')).to_contain_text('desktop joined the phone-created room', timeout=30000)
         expect(host.locator('#management')).to_be_hidden()
         expect(other.locator('#room-management')).to_be_hidden()
+        guest.locator('#open-settings').click()
         renamed = phone_room + '-renamed'
         guest.locator('#rename-name').fill(renamed)
         guest.locator('#rename-room').click()
@@ -252,6 +258,7 @@ def phone_filters(host, guest):
     row.locator('[data-action=mute]').click()
     expect(row).to_have_count(0)
     expect(host.locator('#messages')).to_contain_text(body)
+    guest.locator('#open-settings').click()
     panel = guest.locator('#room-moderation')
     if not panel.evaluate('(el) => el.open'):
         panel.locator('summary').click()
@@ -263,22 +270,24 @@ def phone_filters(host, guest):
     expect(row).to_have_count(0)
     rules.locator('[data-action=remove_word]').click()
     expect(row).to_be_visible()
+    guest.locator('#close-settings').click()
     row.locator('.sender-actions > summary').click()
     guest.once('dialog', lambda dialog: dialog.accept())
     row.locator('[data-action=block]').click()
     expect(row).to_have_count(0)
+    guest.locator('#open-settings').click()
     # No untrusted user data or another profile's rules should change with language.
     guest.locator('#language').select_option('en')
     expect(rules.locator('[data-kind=blocked]')).to_have_count(1)
     guest.locator('#language').select_option('ja')
     rules.locator('[data-action=allow]').click()
+    guest.locator('#close-settings').click()
     expect(row).to_be_visible()
 
 
 def portable_identity(host, guest, invite, code, native_label, local_label):
     def settings():
-        if not guest.locator('#identity-settings').evaluate('(el) => el.open'):
-            guest.locator('#identity-settings > summary').click()
+        guest.locator('#posting-identity').click()
 
     def post(text, label):
         guest.locator('#draft').fill(text)
@@ -306,6 +315,7 @@ def portable_identity(host, guest, invite, code, native_label, local_label):
     settings()
     guest.locator('#forget-trip').click()
     guest.locator('#portable-status:not(:empty)').wait_for()
+    guest.locator('#close-settings').click()
     post('Back to my original trip', local_label)
     expect(host.locator('#messages li').filter(has_text='Using the desktop trip').locator('small')).to_have_text(native_label)
 
@@ -415,10 +425,11 @@ def smoke(binary, relay, base=None, private=False, *, portable=False, check_pref
         trip = re.compile(r'^ゆき ◆[a-z2-7]{16}$')
         expect(native).to_have_text(trip)
         native_label = native.inner_text()
-        guest.locator('#identity-settings > summary').click()
+        guest.locator('#posting-identity').click()
         guest.locator('#handle').fill('ゆき')
         guest.locator('#trip').check()
         guest.locator('#save-identity').click()
+        guest.locator('#close-settings').click()
         guest.locator('#draft').fill('Same handle, another device')
         guest.locator('#send').click()
         phone = host.locator('#messages li').filter(has_text='Same handle, another device').locator('small')

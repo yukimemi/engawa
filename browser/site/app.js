@@ -23,6 +23,109 @@ let pickerRevision = 0, pickerBusy = false, pendingClose;
 const identityKey = 'engawa.posting-identity.v1';
 let postingHandle = '', postingTrip = false;
 const wide = matchMedia('(min-width: 48rem)');
+const settings = $('settings-dialog');
+const messages = $('messages');
+const draft = $('draft');
+const footer = document.querySelector('footer');
+const pageHeader = document.querySelector('body > header');
+let settingsTrigger, viewportFrame, following = true, sizedDraft;
+
+function place(parent, ...nodes) {
+  for (const node of nodes) if (node.parentElement !== parent) parent.append(node);
+}
+
+function placeConnection() {
+  if (!document.body.classList.contains('in-room')) return;
+  const banner = $('room-connection'), general = $('settings-general');
+  const parent = settings.open || session?.statusDetail === false ? general : banner;
+  const actionParent = settings.open ? general : banner;
+  if ($('status').parentElement === parent && $('error').parentElement === actionParent &&
+      $('retry').parentElement === actionParent) return;
+  const atEnd = messages.scrollHeight - messages.clientHeight - messages.scrollTop < 8;
+  if ($('status').parentElement !== parent) {
+    if (parent === banner) parent.prepend($('status'));
+    else parent.append($('status'));
+  }
+  place(actionParent, $('error'), $('retry'));
+  if (atEnd) messages.scrollTop = messages.scrollHeight;
+}
+
+function roomSurface(inRoom) {
+  document.body.classList.toggle('in-room', inRoom);
+  if (inRoom) {
+    place($('settings-general'), $('show-picker'));
+    if (!dialog.open) place($('settings-general'), $('language-setting'));
+    place($('settings-session'), $('session-tools'), footer);
+    placeConnection();
+  } else {
+    closeSettings(false);
+    place(pageHeader, $('show-picker'));
+    for (const id of ['status', 'error']) {
+      if ($(id).parentElement !== document.querySelector('main')) $('picker-dialog').before($(id));
+    }
+    if ($('retry').parentElement !== document.querySelector('main')) $('closed-room-lobby').after($('retry'));
+    if ($('session-tools').parentElement !== document.querySelector('main')) $('retry').after($('session-tools'));
+    if (!dialog.open && $('language-setting').parentElement !== document.querySelector('main'))
+      $('status').before($('language-setting'));
+    if (footer.parentElement !== document.body) document.body.append(footer);
+  }
+}
+
+function closeSettings(restore = true) {
+  if (!settings.open) return;
+  if (prefs.open) prefs.close();
+  $('identity-settings').open = false;
+  resetPortableTrip();
+  settings.close();
+  $('open-settings').setAttribute('aria-expanded', 'false');
+  $('posting-identity').setAttribute('aria-expanded', 'false');
+  placeConnection();
+  if (restore && settingsTrigger?.isConnected) settingsTrigger.focus({preventScroll: true});
+}
+
+function openSettings(trigger, identity = false) {
+  if (dialog.open || prefs.open || settings.open) return;
+  settingsTrigger = trigger;
+  trigger.setAttribute('aria-expanded', 'true');
+  settings.showModal();
+  placeConnection();
+  if (identity) {
+    $('identity-settings').open = true;
+    $('handle').focus();
+  } else $('close-settings').focus();
+}
+$('open-settings').onclick = () => openSettings($('open-settings'));
+$('posting-identity').onclick = () => openSettings($('posting-identity'), true);
+$('close-settings').onclick = () => closeSettings();
+settings.oncancel = e => { e.preventDefault(); closeSettings(); };
+
+function resizeDraft() {
+  if ($('chat').hidden) return;
+  sizedDraft = draft.value;
+  const atEnd = messages.scrollHeight - messages.clientHeight - messages.scrollTop < 8;
+  const listTop = messages.scrollTop, draftTop = draft.scrollTop;
+  draft.style.height = 'auto';
+  draft.style.height = `${draft.scrollHeight + draft.offsetHeight - draft.clientHeight}px`;
+  draft.scrollTop = draftTop;
+  messages.scrollTop = atEnd ? messages.scrollHeight : listTop;
+}
+
+messages.addEventListener('scroll', () => {
+  following = messages.scrollHeight - messages.clientHeight - messages.scrollTop < 8;
+});
+function resizeViewport() {
+  if (viewportFrame) return;
+  viewportFrame = requestAnimationFrame(() => {
+    viewportFrame = null;
+    const viewport = window.visualViewport;
+    document.body.style.setProperty('--chat-height', `${viewport && viewport.scale === 1 ? viewport.height : window.innerHeight}px`);
+    resizeDraft();
+    if (following) messages.scrollTop = messages.scrollHeight;
+  });
+}
+window.addEventListener('resize', resizeViewport);
+window.visualViewport?.addEventListener('resize', resizeViewport);
+resizeViewport();
 
 $('language').value = language;
 function changeLanguage(value) {
@@ -53,6 +156,7 @@ for (const input of document.querySelectorAll('input[required], textarea[require
 function error(message = '') {
   label($('error'), message);
   $('error').hidden = !message;
+  placeConnection();
 }
 
 function showIdentity(handle, trip) {
@@ -343,12 +447,16 @@ function controls() {
   const focused = document.activeElement;
   const enteringChat = inRoom && $('chat').hidden, enteringDirectory = directory && $('directory').hidden;
   const revealChat = inRoom && (enteringChat || (focused?.closest('#directory') && !directory));
-  const revealDirectory = directory && (enteringDirectory || (focused?.closest('#chat') && !inRoom));
+  const revealDirectory = directory && (enteringDirectory || (!inRoom && (settings.open || focused?.closest('#chat'))));
   document.body.classList.toggle('split', split);
+  roomSurface(inRoom);
+  label($('connection-indicator'), msg(s?.roomConnected ? 'chatConnected' : 'chatNoPeers'));
   $('room-prompt').hidden = !split || inRoom;
   label($('veranda-name'), invite ? display : msg('choose'));
   $('connection').hidden = !invite?.external || !!s;
-  label($('room-name'), room ? '#' + (room.alias || room.name) : msg('room'));
+  const roomLabel = room ? '#' + (room.alias || room.name) : msg('room');
+  label($('room-name'), roomLabel);
+  label($('settings-room-name'), roomLabel);
   label($('room-policy'), room ? policy(room.history, s?.archive) : '');
   $('room-management').hidden = !inRoom || !s.canManage;
   $('rename-room').disabled = !!s?.busy || !$('rename-name').value.trim();
@@ -386,7 +494,7 @@ function controls() {
   $('open-lobby').hidden = !invite?.direct || retryMode === 'lobby';
   $('retry').hidden = s ? !s.guest || s.connected : !retryMode;
   $('retry').disabled = retryMode === 'direct' && !!directUnavailable;
-  label($('retry'), msg((s?.mode || retryMode) === 'lobby' ? 'retryVeranda' : 'retryRoom'));
+  label($('retry'), msg(inRoom ? 'retryConnection' : (s?.mode || retryMode) === 'lobby' ? 'retryVeranda' : 'retryRoom'));
   const live = inRoom && room?.history === false;
   label($('back-to-lobby'), msg(split ? (live ? 'leaveDeselect' : 'deselect') : (live ? 'leaveRoom' : 'backRooms')));
   $('live-exit-note').hidden = !live;
@@ -407,6 +515,10 @@ function controls() {
   $('chat').hidden = !inRoom;
   const text = $('draft').value, length = utf8.encode(text).length;
   label($('size'), msg('bytes', length));
+  $('size').classList.toggle('near-limit', length >= 922 && length <= 1024);
+  $('size').classList.toggle('over-limit', length > 1024);
+  draft.setAttribute('aria-invalid', String(length > 1024));
+  if (inRoom && (enteringChat || sizedDraft !== text)) resizeDraft();
   $('send').disabled = !inRoom || !ready || s.busy || !text.trim() || length > 1024;
   for (const b of $('messages').querySelectorAll('.retract:not([hidden])')) b.disabled = !inRoom || !ready || s.busy;
   const filtersBusy = !inRoom || s.busy;
@@ -414,8 +526,8 @@ function controls() {
   $('import-trip').disabled = $('clear-trip').disabled = filtersBusy || !$('trip-code').value;
   $('filter-word').disabled = filtersBusy;
   $('add-word').disabled = filtersBusy || !$('filter-word').value;
-  for (const b of $('chat').querySelectorAll('button[data-action]')) b.disabled = filtersBusy;
-  if (!dialog.open && !prefs.open && (revealChat || revealDirectory) &&
+  for (const b of document.querySelectorAll('#messages button[data-action], #moderation-rules button[data-action]')) b.disabled = filtersBusy;
+  if (!dialog.open && !prefs.open && !settings.open && (revealChat || revealDirectory) &&
       (document.activeElement === document.body || focused?.closest('[hidden]'))) {
     $(revealChat ? 'room-name' : 'directory-title').focus();
   }
@@ -552,8 +664,13 @@ function hidePicker() {
   if (dialog.open) {
     dialog.close();
     dialog.after($('picker'));
-    $('status').before($('language-setting'));
-    $('show-picker').focus({preventScroll: true});
+    if (document.body.classList.contains('in-room')) {
+      place($('settings-general'), $('language-setting'));
+      $('open-settings').focus({preventScroll: true});
+    } else {
+      $('status').before($('language-setting'));
+      $('show-picker').focus({preventScroll: true});
+    }
   }
   $('show-picker').setAttribute('aria-expanded', 'false');
   $('picker').hidden = true;
@@ -565,6 +682,8 @@ function hidePicker() {
 
 function openPicker(push) {
   if (dialog.open) return;
+  if (prefs.open) return;
+  closeSettings(false);
   // Only a document-local marker goes in history, never the invitation or keys.
   if (push) history.pushState({engawaPicker: pageKey, revision}, '');
   dialog.append($('language-setting'), $('picker'));
@@ -743,7 +862,8 @@ function moderate(s, roomId, action, value) {
     if (s.currentRoom?.id !== roomId) return;
     if (action === 'add_word' && $('filter-word').value === value) $('word-form').reset();
     label($('moderation-status'), msg('rulesSaved'));
-    if (!dialog.open && document.activeElement === document.body) $('room-moderation').querySelector('summary').focus();
+    if (!dialog.open && document.activeElement === document.body)
+      (settings.open ? $('room-moderation').querySelector('summary') : messages).focus({preventScroll: true});
   }, false);
 }
 
@@ -818,14 +938,15 @@ function renderMessages(records) {
       const text = document.createElement('p'); text.dir = 'auto';
       const author = document.createElement('small'); author.dir = 'auto';
       const mine = document.createElement('span'); mine.className = 'mine'; label(mine, msg('mine'));
-      node.append(author, mine, b, text);
+      node.append(author, mine, b);
       if (!m.mine && m.sender_key) node.append(senderActions(owner, m.sender_key));
+      node.append(text);
     }
     nodes.delete(m.id);
     label(node.children[0], m.anonymous ? msg('anonymous') : m.author);
     node.children[1].hidden = !m.mine;
     node.children[2].hidden = !m.retractable;
-    label(node.children[3], m.text);
+    label(node.querySelector('p'), m.text);
     if (node !== next) list.insertBefore(node, next);
     next = node.nextElementSibling;
   }
@@ -912,6 +1033,8 @@ async function connect(mode, release) {
       if (session !== s) return;
       const snapshot = JSON.parse(data);
       s.connected = snapshot.connected;
+      s.roomConnected = snapshot.roomConnected;
+      s.statusDetail = snapshot.statusDetail;
       s.ready = source.builtin ? snapshot.ready : snapshot.connected;
       s.publicInvite = snapshot.publicInvite;
       s.archive = snapshot.archive;
@@ -1091,6 +1214,7 @@ $('draft').oninput = controls;
 $('draft').onkeydown = e => {
   if (!e.isComposing && e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); $('compose').requestSubmit(); }
 };
+$('send').onpointerdown = e => { if (document.activeElement === draft) e.preventDefault(); };
 $('compose').onsubmit = e => {
   e.preventDefault();
   if ($('send').disabled) return;
@@ -1098,6 +1222,7 @@ $('compose').onsubmit = e => {
   mutate(s => s.guest.send(text, postingHandle || undefined, postingTrip), () => { if ($('draft').value === text) $('draft').value = ''; });
 };
 window.addEventListener('popstate', event => {
+  closeSettings(false);
   if (dialog.open) {
     const resolve = pendingClose;
     pendingClose = null;
