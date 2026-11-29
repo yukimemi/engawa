@@ -3,6 +3,7 @@ mod config;
 mod history;
 mod lobby_wire;
 mod model;
+mod moderation;
 mod network;
 mod protocol;
 mod public_lobby;
@@ -101,6 +102,9 @@ enum RequestJob {
     Peer {
         op: cli_peer::Operation,
         reply: oneshot::Sender<Result<cli_peer::Reply>>,
+    },
+    WatchCurrent {
+        reply: oneshot::Sender<()>,
     },
 }
 
@@ -221,7 +225,7 @@ async fn action(
 ) -> Result<StatusCode, ApiError> {
     if !matches!(
         op.as_str(),
-        "rooms" | "join" | "leave" | "send" | "retract" | "rename" | "close"
+        "rooms" | "join" | "leave" | "send" | "retract" | "rename" | "close" | "moderate"
     ) {
         return Err((
             StatusCode::NOT_FOUND,
@@ -279,6 +283,7 @@ async fn worker(
 ) {
     // Drain replies and incoming events even when a history burst fills both network channels.
     let mut pending = VecDeque::new();
+    let mut dispatch = model::DispatchPolicy::default();
     let mut ticks = tokio::time::interval(Duration::from_secs(10));
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut online = true;
@@ -286,7 +291,14 @@ async fn worker(
     loop {
         tokio::select! {
             permit = commands.reserve(), if online && !pending.is_empty() => match permit {
-                Ok(p) => p.send(pending.pop_front().unwrap()),
+                Ok(p) => {
+                    let mut cmd = pending.pop_front().unwrap();
+                    match dispatch.permits(&model, &mut cmd) {
+                        Ok(true) => p.send(cmd),
+                        Ok(false) => {}
+                        Err(error) => eprintln!("engawa: could not check outgoing room policy: {error}"),
+                    }
+                }
                 Err(_) => { online = false; pending.clear(); }
             },
             event = events.recv(), if failure.is_none() => match event {
@@ -307,8 +319,16 @@ async fn worker(
                 let Some(job) = job else { break };
                 let (op, data, reply) = match job {
                     RequestJob::Editor { op, data, reply } => (op, data, reply),
+                    RequestJob::WatchCurrent { reply } => {
+                        if model.sync_policy().is_err() { model.close_watches(); }
+                        let _ = reply.send(());
+                        continue;
+                    }
                     RequestJob::Peer { op, reply } => {
-                        let result = if !online || commands.is_closed() || pending.len() > 2048 {
+                        let local = matches!(op, cli_peer::Operation::Moderate { .. });
+                        let result = if local && (!online || commands.is_closed()) {
+                            model.peer_command(op, &mut VecDeque::new())
+                        } else if !online || commands.is_closed() || pending.len() > 2048 {
                             Err(anyhow::anyhow!("network unavailable or busy"))
                         } else {
                             model.peer_command(op, &mut pending).map_err(|e| config::Language::En.localize(e))
@@ -318,15 +338,16 @@ async fn worker(
                     }
                 };
                 let result = if op == "state" {
-                    let mut state = model.state();
+                    model.state().map(|mut state| {
                     state["invite_base"] = json!(invite_base);
                     if !online || commands.is_closed() {
                         state["invite"] = Value::Null;
                         state["lobby_invite"] = Value::Null;
                     }
                     if let Some(error) = failure { state["status"] = json!(error); }
-                    Ok(state)
-                } else if !online && matches!(op.as_str(), "rename" | "close") {
+                    state
+                    })
+                } else if op == "moderate" || (!online && matches!(op.as_str(), "rename" | "close")) {
                     model.action(&op, data).map(|_| Value::Null)
                 } else if !online || pending.len() > 2048 {
                     Err(anyhow::anyhow!(model.language.text("Network unavailable or busy.", "ネットワークが利用できないか混雑しています。")))

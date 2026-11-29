@@ -5,6 +5,8 @@ mod invite;
 #[path = "../../src/lobby_wire.rs"]
 mod lobby_wire;
 mod management;
+#[path = "../../src/moderation.rs"]
+mod moderation;
 #[path = "../../src/protocol.rs"]
 mod protocol;
 #[path = "../../src/public_lobby.rs"]
@@ -194,6 +196,7 @@ enum Action {
     Create(String, bool),
     ReloadHistory,
     Manage(TopicId, Option<String>),
+    Moderate(TopicId, String, String),
     Leave,
 }
 
@@ -276,6 +279,17 @@ impl Guest {
             return Err(js(tr("Invalid post ID", "不正な発言IDです")));
         }
         self.command(Action::Retract(id)).await
+    }
+
+    pub async fn moderate(
+        &self,
+        room_id: String,
+        action: String,
+        value: String,
+    ) -> Result<(), JsError> {
+        let topic =
+            room_topic(&room_id).ok_or_else(|| js(tr("Invalid room ID", "部屋IDが不正です")))?;
+        self.command(Action::Moderate(topic, action, value)).await
     }
 
     pub async fn rename_room(&self, id: String, name: String) -> Result<(), JsError> {

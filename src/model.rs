@@ -1,4 +1,7 @@
 mod peer;
+mod policy;
+pub(crate) use policy::DispatchPolicy;
+use policy::{Admission, Policy};
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
@@ -118,6 +121,7 @@ struct View {
     stamp: i64,
     text: String,
     author: Option<String>,
+    sender_key: String,
     mine: bool,
 }
 
@@ -133,6 +137,7 @@ impl View {
             text,
             author,
             mine: mine == record.author,
+            sender_key: record.author,
         })
     }
 }
@@ -150,8 +155,14 @@ struct Joined {
     author: String,
     since: i64,
     visible: Vec<View>,
+    policy: Policy,
     offer_after: Option<String>,
     last_offer: Option<i64>,
+}
+
+struct Watchers {
+    messages: tokio::sync::broadcast::Sender<std::sync::Arc<Value>>,
+    current: tokio::sync::watch::Sender<()>,
 }
 
 pub struct Model {
@@ -170,7 +181,7 @@ pub struct Model {
     favorites: Vec<String>,
     joined: Option<Joined>,
     invite_endpoint: Option<(String, String)>,
-    watchers: Option<tokio::sync::broadcast::Sender<std::sync::Arc<Value>>>,
+    watchers: Option<Watchers>,
     status: String,
     version: i64,
     lifecycle_cursor: String,
@@ -216,6 +227,8 @@ impl Model {
             CREATE TABLE IF NOT EXISTS rooms(id TEXT PRIMARY KEY, name TEXT NOT NULL, touched INTEGER NOT NULL);")?;
         lifecycle::setup(&db)?;
         let time = now();
+        policy::setup(&mut db, true, time)?;
+        policy::expire(&db, time)?;
         expire(&db, time, history)?;
         {
             // A smaller configured cap applies to every room, even if it is never reopened.
@@ -232,8 +245,9 @@ impl Model {
             tx.commit()?;
         }
         db.execute("DELETE FROM rooms WHERE touched<=?1 AND NOT EXISTS (SELECT 1 FROM records WHERE records.room=rooms.id)", [time - WEEK])?;
-        let volatile = Connection::open_in_memory()?;
+        let mut volatile = Connection::open_in_memory()?;
         setup(&volatile)?;
+        policy::setup(&mut volatile, false, time)?;
         let mut session = [0; 32];
         getrandom::fill(&mut session)?;
         let mut listings = BTreeMap::new();
@@ -345,7 +359,8 @@ impl Model {
         })).collect()
     }
 
-    pub fn state(&self) -> Value {
+    pub fn state(&mut self) -> Result<Value> {
+        self.sync_policy()?;
         let time = now();
         let current = self.joined.as_ref().map(|j| &j.room.id);
         let rooms = self.known_rooms(time);
@@ -357,18 +372,20 @@ impl Model {
         let messages: Vec<_> = self
             .joined
             .iter()
-            .flat_map(|j| &j.visible)
+            .flat_map(|j| j.visible.iter().filter(move |m| !j.policy.rules.hidden(&m.sender_key, &m.text)))
             .filter(|m| m.stamp > time - age)
             .map(|m| {
-                json!({"id": m.id, "text": m.text, "mine": m.mine,
+                json!({"id": m.id, "text": m.text, "mine": m.mine, "sender_key": m.sender_key,
                 "retractable": m.mine && m.stamp > time - WEEK,
                 "author": m.author.as_deref().unwrap_or(self.language.text("Anonymous", "名無しさん"))})
             })
             .collect();
         let (invite, lobby_invite) = self.invites();
-        json!({"language": self.language, "rooms": rooms, "room": current, "messages": messages, "status": self.status,
+        Ok(
+            json!({"language": self.language, "rooms": rooms, "room": current, "moderation": self.joined.as_ref().map(|j| &j.policy.rules), "messages": messages, "status": self.status,
             "history": self.history,
-            "veranda": self.veranda_name, "invite": invite, "lobby_invite": lobby_invite})
+            "veranda": self.veranda_name, "invite": invite, "lobby_invite": lobby_invite}),
+        )
     }
 
     fn invites(&self) -> (Value, Value) {
@@ -502,9 +519,11 @@ impl Model {
             subscribed: false,
             since: time,
             visible: vec![],
+            policy: Policy::default(),
             offer_after: None,
             last_offer: None,
         };
+        policy::sync(&self.durable, &mut joined, &mut self.watchers)?;
         let room = &joined.room;
         if room.history {
             if room.owner.is_some() {
@@ -576,6 +595,14 @@ impl Model {
                     .clone(),
                 time,
             ),
+            "moderate" => {
+                self.moderate(
+                    field(self.language, &data, "room")?,
+                    field(self.language, &data, "action")?,
+                    field(self.language, &data, "value")?,
+                )?;
+                Ok(vec![])
+            }
             "leave" => {
                 self.close_watches();
                 self.joined = None;
@@ -635,17 +662,37 @@ impl Model {
                 let Packet::Item(record) = packet else {
                     unreachable!()
                 };
-                self.apply(record, &bytes)?;
+                self.apply(record, &bytes)?.require_send(self.language)?;
                 Ok(vec![Cmd::Send(bytes)])
             }
             _ => bail!(self.language.text("Unknown action.", "不明な操作です")),
         }
     }
 
-    fn apply(&mut self, rec: Record, bytes: &[u8]) -> Result<()> {
+    fn apply(&mut self, rec: Record, bytes: &[u8]) -> Result<Admission> {
         let Some(j) = self.joined.as_mut() else {
-            return Ok(());
+            return Ok(Admission::Duplicate);
         };
+        // In a retained room, read policy and reserve quota under the same writer lock
+        // as the body. For a live room hold the durable policy snapshot until the RAM
+        // transaction finishes; no live body or rate metadata reaches the profile file.
+        let policy_tx = (j.room.history || !rec.dead())
+            .then(|| {
+                self.durable.transaction_with_behavior(if j.room.history {
+                    rusqlite::TransactionBehavior::Immediate
+                } else {
+                    rusqlite::TransactionBehavior::Deferred
+                })
+            })
+            .transpose()?;
+        if !rec.dead()
+            && let Some(tx) = &policy_tx
+        {
+            policy::sync(tx, j, &mut self.watchers)?;
+        }
+        if !rec.dead() && j.policy.rules.is_blocked(&rec.author) {
+            return Ok(Admission::Blocked);
+        }
         let room = &j.room.id;
         let id = rec.id(room);
         let limit = if j.room.history {
@@ -653,12 +700,19 @@ impl Model {
         } else {
             POSTS
         };
-        let db = if j.room.history {
-            &mut self.durable
-        } else {
-            &mut self.volatile
-        };
-        let tx = db.transaction()?;
+        let live_tx = (!j.room.history)
+            .then(|| self.volatile.transaction())
+            .transpose()?;
+        let tx: &Connection = live_tx
+            .as_deref()
+            .or(policy_tx.as_deref())
+            .expect("record transaction");
+        if !rec.dead() {
+            let admission = policy::charge(tx, room, &id, &rec)?;
+            if !matches!(admission, Admission::Accepted) {
+                return Ok(admission);
+            }
+        }
         // Retain the per-post withdrawal receipt, not the session's message-signing key.
         let receipt = (j.room.history && !rec.dead() && rec.author == j.author).then(|| {
             let proof = digest("engawa/v1/withdraw", &[id.as_bytes()]);
@@ -668,12 +722,12 @@ impl Model {
             ON CONFLICT(room,id) DO UPDATE SET dead=1,packet=excluded.packet,local_withdrawal=NULL WHERE excluded.dead=1 AND records.dead=0",
             params![room, id, rec.stamp, rec.dead(), bytes, receipt])?;
         if changed == 0 {
-            return Ok(());
+            return Ok(Admission::Duplicate);
         }
         let mut floor: Option<(i64, String)> = None;
         let mut retained = true;
         if !rec.dead() {
-            trim_posts(&tx, room, limit)?;
+            trim_posts(tx, room, limit)?;
             retained = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM records WHERE room=?1 AND id=?2)",
                 params![room, id],
@@ -688,28 +742,39 @@ impl Model {
                 )?;
             }
         }
-        tx.commit()?;
+        if let Some(tx) = live_tx {
+            tx.commit()?;
+        }
+        if let Some(tx) = policy_tx {
+            tx.commit()?;
+        }
         if !retained {
-            return Ok(());
+            return Ok(Admission::Accepted);
         }
         if floor.is_some() {
             let live = self.live_rooms.back_mut().expect("current live room");
             live.floor = live.floor.take().max(floor);
         }
         if rec.dead() {
-            if let Some(tx) = &self.watchers
-                && tx.receiver_count() > 0
-                && j.visible.iter().any(|v| v.id == id)
+            if let Some(watch) = &self.watchers
+                && watch.messages.receiver_count() > 0
+                && j.visible
+                    .iter()
+                    .any(|v| v.id == id && !j.policy.rules.hidden(&v.sender_key, &v.text))
             {
-                let _ = tx.send(json!({"type":"removed","room":j.room,"id":id}).into());
+                let _ = watch
+                    .messages
+                    .send(json!({"type":"removed","room":j.room,"id":id}).into());
             }
             j.visible.retain(|v| v.id != id);
         } else if let Some(v) = View::from_record(id, &j.author, rec) {
-            if let Some(tx) = &self.watchers
-                && tx.receiver_count() > 0
+            if let Some(watch) = &self.watchers
+                && watch.messages.receiver_count() > 0
+                && !j.policy.rules.hidden(&v.sender_key, &v.text)
             {
-                let _ =
-                    tx.send(json!({"type":"message","room":j.room,"message":v.peer_json()}).into());
+                let _ = watch
+                    .messages
+                    .send(json!({"type":"message","room":j.room,"message":v.peer_json()}).into());
             }
             match j
                 .visible
@@ -722,7 +787,7 @@ impl Model {
                 j.visible.remove(0);
             }
         }
-        Ok(())
+        Ok(Admission::Accepted)
     }
 
     // Keyset paging bounds both the gossip fanout and memory, even with many unexpired withdrawals.
@@ -737,14 +802,16 @@ impl Model {
             j.offer_after.get_or_insert_with(String::new);
             j.last_offer = Some(time);
         }
-        let Some(after) = j.offer_after.as_ref() else {
+        if j.offer_after.is_none() {
             return Ok(vec![]);
-        };
+        }
         const CHUNK: usize = PAGE * 10;
         let tx = self.durable.unchecked_transaction()?;
+        policy::sync(&tx, j, &mut self.watchers)?;
+        let after = j.offer_after.as_ref().unwrap();
         let (stamp, id) = transfer_floor(&tx, &j.room.id, time)?;
         let mut stmt = tx.prepare_cached(
-            "SELECT id,dead FROM records WHERE room=?1 AND id>?2 AND stamp>?3
+            "SELECT id,dead,CASE WHEN ?7 AND dead=0 THEN packet END FROM records WHERE room=?1 AND id>?2 AND stamp>?3
              AND (dead=1 OR (stamp,id)>=(?5,?6)) ORDER BY id LIMIT ?4",
         )?;
         let mut batch = Vec::with_capacity(PAGE);
@@ -755,7 +822,8 @@ impl Model {
             time - WEEK,
             CHUNK as i64,
             stamp,
-            id
+            id,
+            !j.policy.rules.blocked_authors().is_empty()
         ])?;
         let mut next = None;
         let mut n = 0;
@@ -764,6 +832,14 @@ impl Model {
             n += 1;
             if n == CHUNK {
                 next = Some(id.clone());
+            }
+            let packet = r.get_ref(2)?;
+            if packet != rusqlite::types::ValueRef::Null
+                && j.policy
+                    .rules
+                    .is_blocked(&policy::sender_key(packet.as_blob()?)?)
+            {
+                continue;
             }
             batch.push((id, r.get(1)?));
             if batch.len() == PAGE {
@@ -880,9 +956,11 @@ impl Model {
                     }
                     Packet::Need(mut keys) if j.room.history && keys.len() <= PAGE => {
                         let tx = self.durable.unchecked_transaction()?;
+                        let j = self.joined.as_mut().unwrap();
+                        policy::sync(&tx, j, &mut self.watchers)?;
                         let (stamp, floor_id) = transfer_floor(&tx, &id, time)?;
                         let mut stmt = tx.prepare_cached(
-                            "SELECT packet FROM records WHERE room=?1 AND id=?2 AND stamp>?3
+                            "SELECT packet,dead FROM records WHERE room=?1 AND id=?2 AND stamp>?3
                             AND dead>=?4 AND (dead=1 OR (stamp,id)>=(?5,?6))",
                         )?;
                         keys.sort_unstable();
@@ -892,13 +970,16 @@ impl Model {
                             if !is_hex(&key, 64) {
                                 return Ok(vec![]);
                             }
-                            if let Some(bytes) = stmt
-                                .query_row(
-                                    params![id, key, time - WEEK, dead, stamp, floor_id],
-                                    |r| r.get(0),
-                                )
-                                .optional()?
+                            let mut rows =
+                                stmt.query(params![id, key, time - WEEK, dead, stamp, floor_id])?;
+                            if let Some(row) = rows.next()?
+                                && (row.get::<_, bool>(1)?
+                                    || j.policy.rules.blocked_authors().is_empty()
+                                    || !j.policy.rules.is_blocked(&policy::sender_key(
+                                        row.get_ref(0)?.as_blob()?,
+                                    )?))
                             {
+                                let bytes = row.get(0)?;
                                 cmds.push(Cmd::Send(bytes));
                             }
                         }
@@ -914,6 +995,9 @@ impl Model {
     pub fn tick(&mut self) -> Result<Vec<Cmd>> {
         let time = now();
         expire(&self.durable, time, self.history)?;
+        policy::expire(&self.durable, time)?;
+        policy::expire(&self.volatile, time)?;
+        self.sync_policy()?;
         self.corrections_left = lifecycle::BATCH;
         let mut updates = self.metadata_page()?;
         let version = self

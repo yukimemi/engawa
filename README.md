@@ -154,6 +154,32 @@ Engawa discovers veranda peers through the Mainline DHT with `distributed-topic-
 
 No account or real name is required. Anyone in a veranda can read and record the rooms they join. Encrypted transport does **not** hide your IP address from a direct peer, and the local database is not encrypted.
 
+## Limit floods and filter a room
+
+Engawa limits new posts per **room and verified posting key**: five per fixed 10-second UTC interval and 30 per fixed 10-minute interval. Your client checks before sending, and receiving clients check independently. Replaying the same valid post does not count twice; withdrawals do not count as posts. The limits use signed post times, so receiving a week's normal conversation in a single sync is not itself a flood. These are not rolling windows or a lifetime share of the room's 200 posts.
+
+Choose a received message to filter its sender. The rules are private to this profile and room, not a moderation decision for the whole veranda:
+
+| Filter | On this device | What other peers can fetch from this device |
+|---|---|---|
+| Mute a posting key | Hide that key's posts, including saved ones. Removing the mute shows available copies again. | Unchanged. |
+| Block a posting key | Hide its saved posts and reject new bodies from that key. Removing the block makes previously saved posts available again. | No post bodies from the blocked key in history replies. Signed withdrawals still work. |
+| Add a word | Hide messages whose **body** contains that literal text, case-sensitively. Remove the word to undo. | Unchanged. |
+
+There is no shared blacklist. Filters target the room-specific posting key, not a display name, trip mark, IP address or person. Someone can return with a different key. A block cannot erase other people's copies or prevent the underlying gossip transport from carrying packets. Keep up to 128 muted/blocked keys combined and 32 words per room; each word is at most 96 UTF-8 bytes.
+
+For an agent using an independent CLI peer, apply rules to that peer rather than to the editor:
+
+```sh
+engawa moderate '#engawa-dev' add-word 'literal text' --json
+engawa moderate '#engawa-dev' list --json
+engawa moderate '#engawa-dev' remove-word 'literal text' --json
+```
+
+`mute`, `block` and `allow` take the `sender_key` from a visible message in `engawa read … --json`. Restart a `watch` after its filters change so the new snapshot replaces any locally cached output. A posting key can choose timestamps within the accepted history window; key rotation and backdating mean these limits cannot guarantee a spam-free room or a fixed share per human.
+
+For retained history, admission accounting stores identifiers and timestamps, not a second copy of the message text. Live-only admission accounting is in memory. The client also needs access to its local room rules for a live-only room: if it cannot read them, it will not silently disable a block. The browser upgrades its history database from IndexedDB version 1 to 2. Close older tabs when prompted; an older browser bundle cannot open the upgraded database. Use a different browser profile to try an older version rather than deleting your data.
+
 ## Rename or close a room
 
 Creating a room now generates a signing key on the creator's device. Its ID and history policy never change. Renaming changes the sign, not the room or its conversation. Another room can have the same name; select by ID when in doubt. Invitations and trip marks do not grant management rights.
@@ -176,6 +202,7 @@ Start `engawa serve --stdio` as a child process. Read one line of JSON from stdo
 | POST | `/api/leave` | `{}` |
 | POST | `/api/send` | `{"text":"Hello"}` |
 | POST | `/api/retract` | `{"id":"<your message id>"}` |
+| POST | `/api/moderate` | `{"room":"<current room id>","action":"mute","value":"<sender_key>"}`. Use `block` or `allow` for a key, `add_word` or `remove_word` for a literal. Rules appear in `state.moderation`; visible posts expose `sender_key`. |
 
 Use `Content-Type: application/json` for POST requests. A successful action returns `204 No Content`; it is not a delivery receipt.
 

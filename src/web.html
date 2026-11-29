@@ -53,6 +53,17 @@
       <section id="chat" class="panel" hidden aria-labelledby="title">
         <div class="room-head"><div><p class="kicker">{{ENGAWA / ROOM|ENGAWA / 部屋}}</p><h1 id="title"></h1></div><button id="leave" type="button">{{Leave room|退室}}</button></div>
         <p id="description" class="muted"></p>
+        <details id="moderation" hidden><summary>{{My room filters|この部屋のフィルター}}</summary>
+          <p>{{These rules apply only to this profile and room. Muting hides posts. Blocking also rejects new posts from that key and stops sharing its saved posts in history replies.|この端末のこの部屋だけに適用します。ミュートは非表示にします。ブロックはさらに、その鍵の新しい投稿を拒否し、保存済みの投稿も履歴として配りません。}}</p>
+          <p id="filter-target" hidden><bdi id="filter-sender"></bdi>
+            <button id="mute" type="button">{{Mute|ミュート}}</button>
+            <button id="block" type="button">{{Block|ブロック}}</button>
+          </p>
+          <form id="add-word"><label for="filter-word">{{Hide messages containing this exact text (case-sensitive)|この文字列を含む本文を非表示（大文字・小文字を区別）}}</label>
+            <input id="filter-word" required maxlength="96" autocomplete="off"><button type="submit">{{Add filter|フィルターを追加}}</button>
+          </form>
+          <ul id="room-rules" style="overflow-wrap:anywhere"></ul>
+        </details>
         <details id="management" hidden><summary>{{Manage this room|作成した部屋を管理する}}</summary>
           <form id="rename"><label for="new-name">{{New room name|新しい部屋名}}</label><input id="new-name" required spellcheck="false"><button type="submit">{{Rename room|名前を変更}}</button></form>
           <button type="button" id="close-room">{{Close room|部屋を閉じる}}</button>
@@ -186,11 +197,39 @@
       button.type = 'button'; button.className = 'retract'; button.textContent = '{{Retract|取り消す}}'; button.onclick = () => act('retract', {id});
       const badge = document.createElement('span'); badge.className = 'muted'; badge.textContent = ' · {{You|自分}}';
       owner.dir = 'auto';
-      const text = document.createElement('p'); text.dir = 'auto'; li.append(owner, badge, button, text); return li;
+      const text = document.createElement('p'); text.dir = 'auto';
+      const filter = document.createElement('button'); filter.type = 'button'; filter.className = 'sender-filter'; filter.textContent = '{{Filter sender|投稿者を絞り込む}}';
+      filter.onclick = () => {
+        if (!li.dataset.sender || !room) return;
+        const target = $('filter-target'); target.dataset.sender = li.dataset.sender; target.dataset.room = room;
+        label($('filter-sender'), owner.textContent + ' · ' + li.dataset.sender.slice(0, 12));
+        target.hidden = false; $('moderation').open = true; $('mute').focus();
+      };
+      li.append(owner, badge, button, text, filter); return li;
+    }
+    function renderRules(rules) {
+      $('moderation').hidden = !rules;
+      if (!rules) return;
+      const items = [];
+      for (const [group, title] of [['muted','{{Muted|ミュート}}'], ['blocked','{{Blocked|ブロック}}'], ['words','{{Word|NGワード}}']]) {
+        for (const value of rules[group]) items.push({id: group + ':' + value, title, value, action: group === 'words' ? 'remove_word' : 'allow'});
+      }
+      reconcile($('room-rules'), items, () => {
+        const row = document.createElement('li'), text = document.createElement('bdi'), remove = document.createElement('button');
+        remove.type = 'button'; remove.textContent = '{{Remove filter|解除}}';
+        remove.onclick = () => act('moderate', {room: row.dataset.room, action: row.dataset.action, value: row.dataset.value});
+        row.append(text, ' ', remove); return row;
+      }, (row, item) => {
+        row.dataset.room = room; row.dataset.action = item.action; row.dataset.value = item.value;
+        label(row.firstElementChild, item.title + ': ' + item.value);
+      });
     }
     function render(state) {
       const changed = room !== state.room;
-      if (changed) $('draft').value = '';
+      if (changed) {
+        $('draft').value = ''; $('filter-word').value = ''; $('moderation').open = false; $('filter-target').hidden = true;
+        delete $('filter-target').dataset.sender; label($('filter-sender'), '');
+      }
       room = state.room;
       label($('status'), state.status);
       label($('veranda-name'), state.veranda ?? '{{Public veranda|みんなの縁側}}');
@@ -217,8 +256,11 @@
       const list = $('messages'), atEnd = list.scrollHeight - list.scrollTop - list.clientHeight < 6;
       reconcile(list, state.messages, messageRow, (li, m) => {
         label(li.children[0], m.author); li.children[1].hidden = !m.mine; li.children[2].hidden = !m.retractable; label(li.children[3], m.text);
+        li.dataset.sender = m.sender_key ?? '';
+        li.children[4].hidden = m.mine || !m.sender_key || !state.moderation;
       });
       $('no-messages').hidden = !!state.messages.length;
+      renderRules(state.moderation);
       if (changed || atEnd) list.scrollTop = list.scrollHeight;
     }
     async function refresh() {
@@ -236,6 +278,16 @@
       catch (e) { error(e.message); }
       finally { writing = false; refresh(); }
     }
+    for (const action of ['mute', 'block']) $(action).onclick = () => {
+      const target = $('filter-target');
+      if (!target.dataset.sender || room !== target.dataset.room) return;
+      if (action === 'block' && !confirm('{{Block this posting key in this room on this device?|この端末のこの部屋で、この投稿鍵をブロックしますか？}}')) return;
+      act('moderate', {room: target.dataset.room, action, value: target.dataset.sender}, () => { target.hidden = true; });
+    };
+    $('add-word').onsubmit = e => {
+      e.preventDefault();
+      if (room) act('moderate', {room, action: 'add_word', value: $('filter-word').value}, () => $('add-word').reset());
+    };
     $('create').onsubmit = e => { e.preventDefault(); const name = $('name').value.trim(); if (name) act('rooms', {name, history: $('policy').value === 'on'}, () => { $('create').reset(); $('create').closest('details').open = false; }); };
     $('leave').onclick = () => act('leave', {});
     $('rename').onsubmit = e => { e.preventDefault(); if (room) act('rename', {id: room, name: $('new-name').value}, () => $('rename').reset()); };

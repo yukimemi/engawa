@@ -228,7 +228,8 @@ fn evicting_a_withdrawal_does_not_make_its_message_replayable() {
     let mut guest = new_transcript(room.clone(), now);
     let mut posts = Vec::new();
     for i in 0..=POSTS {
-        let record = Record::new(&key, &room.id, now + i as i64, "本文").unwrap();
+        let stamp = now - (POSTS - i) as i64 * 3 * moderation::SHORT_MS;
+        let record = Record::new(&key, &room.id, stamp, "本文").unwrap();
         guest.apply(record.clone());
         posts.push(record);
     }
@@ -606,6 +607,7 @@ fn stale_tab_adopts_transaction_winner_and_does_not_forward_replayed_body() {
                 history: history::History::default(),
                 kept: false,
                 withdrawal: Some(receipt),
+                rejected: None,
                 floor: None,
             },
             time,
@@ -638,4 +640,158 @@ fn only_in_window_room_bound_records_reach_persistence() {
             transcript::Incoming::Replies(replies) if replies.is_empty()
         ));
     }
+}
+
+#[test]
+fn local_rules_filter_the_snapshot_not_the_signed_archive() {
+    let time = 3 * WEEK;
+    let room = Room::new("filtered archive", true).unwrap();
+    let author = ed25519_dalek::SigningKey::from_bytes(&[13; 32]);
+    let other = ed25519_dalek::SigningKey::from_bytes(&[14; 32]);
+    let record = |key, stamp, text| {
+        protocol::Record::named(key, &room.id, stamp, text, "same label", None).unwrap()
+    };
+    let old = record(&author, time - WEEK, "OLD Secret");
+    let visible = record(&other, time - 1, "not secret");
+    let post = record(&author, time, "[Secret] body");
+    let id = post.id(&room.id);
+    let key = post.author.clone();
+    let fresh = record(&author, time, "never stored");
+    let mut receipt = post.clone();
+    receipt.erase(&author, &room.id).unwrap();
+    let mut t = Transcript::restore(
+        room.clone(),
+        time,
+        storage::Stored {
+            revision: 0,
+            history: history::History {
+                days: 30,
+                posts: 500,
+            },
+            key: author.to_bytes(),
+            records: vec![old, visible, post],
+            floor: None,
+        },
+    );
+    let original = messages(&t);
+    assert_eq!(original[2]["sender_key"], key);
+    t.moderation.rules.apply("add_word", " Secret ").unwrap();
+    assert_eq!(messages(&t), vec![original[1].clone()]);
+    assert!(t.current_wire(&id, time).unwrap().is_some());
+    t.moderation.rules.apply("remove_word", "Secret").unwrap();
+    t.moderation.rules.apply("add_word", "same label").unwrap();
+    assert_eq!(messages(&t), original); // Display names are not message bodies.
+    t.moderation.rules.apply("mute", &key).unwrap();
+    assert_eq!(messages(&t), vec![original[1].clone()]);
+    let pending = t.current_wire(&id, time).unwrap().unwrap();
+    let old_offer = Packet::Offer(vec![(id.clone(), false)]).encode().unwrap();
+    t.moderation.rules.apply("block", &key).unwrap();
+    assert!(t.refresh_wire(pending.clone(), time).unwrap().is_none());
+    assert!(t.refresh_wire(old_offer.clone(), time).unwrap().is_none());
+    assert!(t.post("blocked locally", time, None, None).is_err());
+    assert!(t.retract(&id, time).is_ok());
+    incoming(&mut t, Packet::Item(fresh), time);
+    let offers = incoming(&mut t, Packet::Hello, time);
+    assert!(
+        matches!(&offers[..], [Packet::Offer(items)] if items.len() == 1 && items[0].0 == original[1]["id"])
+    );
+    assert!(incoming(&mut t, Packet::Need(vec![(id.clone(), false)]), time).is_empty());
+    t.moderation.rules.apply("allow", &key).unwrap();
+    assert_eq!(messages(&t), original);
+    t.moderation.rules.apply("block", &key).unwrap();
+    incoming(&mut t, Packet::Item(receipt), time);
+    let wire = t.refresh_wire(pending, time).unwrap().unwrap();
+    assert!(
+        matches!(serde_json::from_slice::<Packet>(&wire).unwrap(), Packet::Item(r) if r.dead())
+    );
+    let wire = t.refresh_wire(old_offer, time).unwrap().unwrap();
+    assert!(
+        matches!(serde_json::from_slice::<Packet>(&wire).unwrap(), Packet::Offer(entries) if entries == vec![(id.clone(), true)])
+    );
+    let replies = incoming(&mut t, Packet::Need(vec![(id, true)]), time);
+    assert!(matches!(&replies[..], [Packet::Item(r)] if r.dead()));
+    t.moderation.rules.apply("allow", &key).unwrap();
+    assert_eq!(messages(&t), original[..2]);
+}
+
+#[test]
+fn signed_buckets_ignore_replays_invalid_items_and_receipt_only_ids() {
+    use moderation::{LONG_MS, SHORT_MS};
+    let room = Room::new("signed windows", true).unwrap();
+    let start = 2 * WEEK; // Exactly on both UTC boundaries.
+    let arrival = start + WEEK - 1;
+    let author = ed25519_dalek::SigningKey::from_bytes(&[22; 32]);
+    let other = ed25519_dalek::SigningKey::from_bytes(&[23; 32]);
+    let item = |key, stamp| protocol::Record::new(key, &room.id, stamp, "post").unwrap();
+    let mut t = new_transcript(room.clone(), arrival);
+    let mut forgery = item(&author, start);
+    forgery.stamp += 1;
+    incoming(&mut t, Packet::Item(forgery), arrival);
+    let mut receipt_only = item(&author, start);
+    receipt_only.erase(&author, &room.id).unwrap();
+    incoming(&mut t, Packet::Item(receipt_only), arrival);
+    let first = item(&author, start);
+    incoming(&mut t, Packet::Item(first.clone()), arrival);
+    incoming(&mut t, Packet::Item(first.clone()), arrival);
+    for _ in 1..5 {
+        incoming(&mut t, Packet::Item(item(&author, start)), arrival);
+    }
+    assert_eq!(messages(&t).len(), 5);
+    let mut withdrawal = first;
+    withdrawal.erase(&author, &room.id).unwrap();
+    incoming(&mut t, Packet::Item(withdrawal), arrival);
+    incoming(
+        &mut t,
+        Packet::Item(item(&author, start + SHORT_MS - 1)),
+        arrival,
+    );
+    assert_eq!(messages(&t).len(), 4); // Withdrawing does not refund a slot.
+    for bucket in 1..6 {
+        for _ in 0..5 {
+            incoming(
+                &mut t,
+                Packet::Item(item(&author, start + bucket * SHORT_MS)),
+                arrival,
+            );
+        }
+    }
+    incoming(
+        &mut t,
+        Packet::Item(item(&author, start + LONG_MS - 1)),
+        arrival,
+    );
+    assert_eq!(messages(&t).len(), 29);
+    incoming(&mut t, Packet::Item(item(&other, start)), arrival);
+    incoming(
+        &mut t,
+        Packet::Item(item(&author, start + LONG_MS)),
+        arrival,
+    );
+    assert_eq!(messages(&t).len(), 31);
+}
+
+#[test]
+fn live_sender_budget_survives_the_display_cache_and_is_room_scoped() {
+    let room = Room::new("first", false).unwrap();
+    let time = 2 * WEEK;
+    let key = ed25519_dalek::SigningKey::from_bytes(&[9; 32]);
+    let mut first = Transcript::new(room.clone(), time, key.clone());
+    for _ in 0..5 {
+        let post = first.post("live", time, None, None).unwrap();
+        incoming(&mut first, post, time);
+    }
+    let budget = first.budget.take().unwrap();
+    drop(first);
+    let mut returned = Transcript::new(room, time, key.clone());
+    returned.budget = Some(budget.clone());
+    assert!(messages(&returned).is_empty());
+    assert!(returned.post("sixth", time, None, None).is_err());
+    assert!(
+        returned
+            .post("next window", time + moderation::SHORT_MS, None, None)
+            .is_ok()
+    );
+    let mut other = Transcript::new(Room::new("second", false).unwrap(), time, key);
+    other.budget = Some(budget);
+    assert!(other.post("different room", time, None, None).is_ok());
 }

@@ -6,9 +6,96 @@ use js_sys::{Array, Uint8Array};
 use wasm_bindgen::prelude::*;
 
 use crate::history::History;
+use crate::moderation::{LONG_LIMIT, LONG_MS, Rules, SHORT_LIMIT, SHORT_MS, buckets};
 use crate::protocol::{Record, SKEW, WEEK, is_hex};
 
 type Position = (i64, String);
+
+#[derive(Default, serde::Deserialize)]
+pub struct RoomRules {
+    pub version: u64,
+    pub rules: Rules,
+}
+
+impl RoomRules {
+    pub async fn sync(&mut self, scope: &str, room: &str, history: bool) -> Result<(u64, bool)> {
+        let state = room_state(scope, room, self.version as f64, history)
+            .await
+            .map_err(storage_error)?;
+        let revision = state.revision() as u64;
+        let Some(json) = state.patch() else {
+            return Ok((revision, false));
+        };
+        *self = serde_json::from_str(&json)?;
+        Ok((revision, true))
+    }
+
+    pub async fn change(
+        &mut self,
+        scope: &str,
+        room: &str,
+        action: &str,
+        value: &str,
+    ) -> Result<()> {
+        loop {
+            self.sync(scope, room, false).await?;
+            let mut rules = self.rules.clone();
+            if !rules
+                .apply(action, value)
+                .map_err(|e| anyhow!(e.text(crate::japanese())))?
+            {
+                return Ok(());
+            }
+            if set_rules(
+                scope,
+                room,
+                self.version as f64,
+                &serde_json::to_string(&rules)?,
+            )
+            .await
+            .map_err(storage_error)?
+            {
+                self.version += 1;
+                self.rules = rules;
+                return Ok(());
+            }
+        }
+    }
+}
+
+pub const ROOM_MARKS: usize = 16_384;
+pub const PROFILE_MARKS: usize = 131_072;
+
+#[derive(Clone, Copy)]
+pub enum Rejection {
+    Blocked,
+    Rate,
+    RoomFull,
+    ProfileFull,
+}
+
+impl Rejection {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::Blocked => tr(
+                "Allow your posting key before posting.",
+                "投稿するには自分の投稿鍵のブロックを解除してください",
+            ),
+            Self::Rate => tr(
+                "Posting limit reached (5 per 10 seconds or 30 per 10 minutes). Wait before posting again.",
+                "連続投稿の上限（10秒に5件、10分に30件）に達しました。時間をおいて投稿してください",
+            ),
+            Self::RoomFull => tr(
+                "This room’s posting budget is full. Wait for older entries to expire.",
+                "この部屋の投稿記録が上限に達しました。古い記録の期限が切れるまでお待ちください",
+            ),
+            Self::ProfileFull => tr(
+                "This profile’s posting budget is full. Wait for older entries to expire.",
+                "このプロファイルの投稿記録が上限に達しました。古い記録の期限が切れるまでお待ちください",
+            ),
+        }
+    }
+}
 
 pub struct Stored {
     pub revision: u64,
@@ -24,6 +111,7 @@ pub struct Merge {
     pub history: History,
     pub kept: bool,
     pub withdrawal: Option<Record>,
+    pub rejected: Option<Rejection>,
     pub floor: Option<Position>,
 }
 
@@ -35,6 +123,8 @@ extern "C" {
     fn base(this: &Outcome) -> f64;
     #[wasm_bindgen(method, getter)]
     fn revision(this: &Outcome) -> f64;
+    #[wasm_bindgen(method, getter)]
+    fn patch(this: &Outcome) -> Option<String>;
     #[wasm_bindgen(method, getter)]
     fn days(this: &Outcome) -> u32;
     #[wasm_bindgen(method, getter)]
@@ -49,12 +139,30 @@ extern "C" {
     fn withdrawal(this: &Outcome) -> Option<String>;
     #[wasm_bindgen(method, getter)]
     fn kept(this: &Outcome) -> bool;
+    #[wasm_bindgen(method, getter)]
+    fn reason(this: &Outcome) -> Option<String>;
+    #[wasm_bindgen(method, getter, js_name = seedBudget)]
+    fn seed_budget(this: &Outcome) -> bool;
 }
 
 #[wasm_bindgen(module = "/src/storage.js")]
 extern "C" {
-    #[wasm_bindgen(catch, js_name = roomRevision)]
-    async fn room_revision(room: &str) -> Result<f64, JsValue>;
+    #[wasm_bindgen(catch, js_name = roomState)]
+    async fn room_state(
+        scope: &str,
+        room: &str,
+        since: f64,
+        history: bool,
+    ) -> Result<Outcome, JsValue>;
+    #[wasm_bindgen(catch, js_name = setRules)]
+    async fn set_rules(scope: &str, room: &str, version: f64, json: &str) -> Result<bool, JsValue>;
+    #[wasm_bindgen(catch, js_name = seedBudget)]
+    async fn seed_budget(
+        room: &str,
+        entries: &str,
+        long_ms: f64,
+        capacity: u32,
+    ) -> Result<(), JsValue>;
     #[wasm_bindgen(catch, js_name = loadTripKey)]
     async fn load_trip_key(veranda: &str) -> Result<Uint8Array, JsValue>;
     #[wasm_bindgen(catch, js_name = loadRoom)]
@@ -65,17 +173,14 @@ extern "C" {
     async fn set_history(days: u32, posts: u32, now: f64) -> Result<(), JsValue>;
     #[wasm_bindgen(catch, js_name = putRecord)]
     async fn put_record(
+        scope: &str,
         room: &str,
         id: &str,
-        stamp: f64,
-        dead: bool,
         wire: &str,
+        dead: bool,
         now: f64,
+        limits: &[u32],
     ) -> Result<Outcome, JsValue>;
-}
-
-pub async fn revision(room: &str) -> Result<u64> {
-    Ok(room_revision(room).await.map_err(storage_error)? as u64)
 }
 
 pub(crate) fn storage_error(error: JsValue) -> anyhow::Error {
@@ -220,6 +325,25 @@ pub async fn load(room: &str, now: i64) -> Result<Stored> {
             records.push(record);
         }
     }
+    if outcome.seed_budget() {
+        let oldest = buckets(now - WEEK).1;
+        let marks: Vec<_> = records
+            .iter()
+            .filter(|r| !r.dead() && buckets(r.stamp).1 >= oldest)
+            .map(|r| {
+                let (short, long) = buckets(r.stamp);
+                (long, &r.author, short, r.id(room))
+            })
+            .collect();
+        seed_budget(
+            room,
+            &serde_json::to_string(&marks)?,
+            LONG_MS as f64,
+            PROFILE_MARKS as u32,
+        )
+        .await
+        .map_err(storage_error)?;
+    }
     Ok(Stored {
         revision: outcome.revision() as u64,
         history,
@@ -230,15 +354,23 @@ pub async fn load(room: &str, now: i64) -> Result<Stored> {
 }
 
 // The caller has already verified the peer's signature or signed this record locally.
-pub async fn put(room: &str, record: &Record, now: i64) -> Result<Merge> {
+pub async fn put(scope: &str, room: &str, record: &Record, now: i64) -> Result<Merge> {
     let id = record.id(room);
     let outcome = put_record(
+        scope,
         room,
         &id,
-        record.stamp as f64,
-        record.dead(),
         &serde_json::to_string(record)?,
+        record.dead(),
         now as f64,
+        &[
+            SHORT_MS as u32,
+            LONG_MS as u32,
+            SHORT_LIMIT as u32,
+            LONG_LIMIT as u32,
+            ROOM_MARKS as u32,
+            PROFILE_MARKS as u32,
+        ],
     )
     .await
     .map_err(storage_error)?;
@@ -266,6 +398,14 @@ pub async fn put(room: &str, record: &Record, now: i64) -> Result<Merge> {
         history: history(&outcome)?,
         kept: outcome.kept(),
         withdrawal,
+        rejected: match outcome.reason().as_deref() {
+            Some("blocked") => Some(Rejection::Blocked),
+            Some("rate") => Some(Rejection::Rate),
+            Some("room-full") => Some(Rejection::RoomFull),
+            Some("profile-full") => Some(Rejection::ProfileFull),
+            None => None,
+            Some(_) => anyhow::bail!(tr("Invalid admission result", "投稿判定の結果が不正です")),
+        },
         floor: floor(&outcome, now)?,
     })
 }

@@ -67,24 +67,32 @@ impl Subscription {
 }
 
 struct Joined {
+    scope: String,
     sub: Subscription,
     transcript: Transcript,
+    snapshot_stale: bool,
 }
 
 impl Joined {
     async fn reload(&mut self) -> Result<()> {
         let room = self.transcript.room().clone();
         let stored = storage::load(&room.id, now()).await?;
+        let rules = std::mem::take(&mut self.transcript.moderation);
         self.transcript = Transcript::restore(room, now(), stored);
+        self.transcript.moderation = rules;
         Ok(())
     }
 
     async fn refresh_if_stale(&mut self) -> Result<bool> {
-        if storage::revision(&self.transcript.room().id).await? == self.transcript.revision {
-            return Ok(false);
+        let mut changed = false;
+        loop {
+            let (revision, rules_changed) = self.transcript.sync_state(&self.scope).await?;
+            if revision == self.transcript.revision {
+                return Ok(changed || rules_changed);
+            }
+            self.reload().await?;
+            changed = true;
         }
-        self.reload().await?;
-        Ok(true)
     }
 
     async fn commit(
@@ -93,11 +101,17 @@ impl Joined {
         now: i64,
         outgoing: bool,
     ) -> Result<(bool, Option<Vec<u8>>)> {
-        let merged = storage::put(&self.transcript.room().id, &record, now).await
+        let merged = storage::put(&self.scope, &self.transcript.room().id, &record, now).await
             .map_err(|e| anyhow::anyhow!("{}: {e}", tr("Could not save history. Check site data permissions and free space", "履歴を保存できません。ブラウザーのサイトデータ設定と空き容量を確認してください")))?;
+        if let Some(reason) = merged.rejected {
+            ensure!(!outgoing, reason.message());
+            // A blocked replay does not erase a body that predated the block.
+            return Ok((self.refresh_if_stale().await?, None));
+        }
         let kept = merged.kept;
+        let withdrawal = record.dead() || merged.withdrawal.is_some();
         let send = outgoing && kept && self.sub.rx.is_joined();
-        let result = if merged.base != self.transcript.revision
+        let mut result = if merged.base != self.transcript.revision
             || merged.floor.as_ref() > self.transcript.floor()
         {
             self.reload().await?;
@@ -118,6 +132,12 @@ impl Joined {
                 "履歴の保持範囲外です。端末の時計を確認してください"
             )
         );
+        if !withdrawal && result.1.is_some() && self.refresh_if_stale().await? {
+            result.1 = self
+                .transcript
+                .refresh_wire(result.1.take().expect("pending wire"), crate::now())?;
+            result.0 = true;
+        }
         Ok(result)
     }
 }
@@ -194,6 +214,7 @@ pub struct Session {
     last_correction: Option<time::Instant>,
     direct: bool,
     trip_key: Option<SigningKey>,
+    live_budget: Option<crate::transcript::SharedBudget>,
     lobby: Option<LobbyState>,
     room: Option<Joined>,
     last_hello: time::Instant,
@@ -313,6 +334,7 @@ impl Session {
             last_correction: None,
             direct: direct.is_some(),
             trip_key: None,
+            live_budget: None,
             lobby: None,
             room: None,
             last_hello: time::Instant::now(),
@@ -357,7 +379,7 @@ impl Session {
             }
         }
         session.relay = live_relay(&ep.home_relay_status().get()).cloned();
-        session.update(callback)?;
+        session.update(callback).await?;
         Ok(session)
     }
 
@@ -390,7 +412,7 @@ impl Session {
         self.room.as_ref().map(|r| r.sub.topic)
     }
 
-    fn update(&self, callback: &Function) -> Result<()> {
+    async fn update(&mut self, callback: &Function) -> Result<()> {
         #[derive(Serialize)]
         struct PublicInvite<'a> {
             v: u8,
@@ -419,7 +441,11 @@ impl Session {
             #[serde(flatten)]
             lobby: Option<LobbyView<'a>>,
             messages: Messages<'a>,
+            moderation: Option<&'a crate::moderation::Rules>,
             archive: Option<crate::history::History>,
+        }
+        if let Some(r) = &mut self.room {
+            r.snapshot_stale = r.refresh_if_stale().await.is_err();
         }
         let room = self.room.as_ref();
         let room_connected = room.is_some_and(|r| r.sub.rx.is_joined());
@@ -455,7 +481,14 @@ impl Session {
             _ => tr("Disconnected from the peer", "ピアとの接続が切れました"),
         };
         let snapshot = Snapshot {
-            status: self.notice.map_or(status, Notice::text),
+            status: if room.is_some_and(|r| r.snapshot_stale) {
+                tr(
+                    "Could not refresh room settings or history. Check site data permissions.",
+                    "部屋の設定または履歴を更新できません。サイトデータ設定を確認してください。",
+                )
+            } else {
+                self.notice.map_or(status, Notice::text)
+            },
             current_room: room.map(|r| r.transcript.room()),
             can_manage: self
                 .current()
@@ -475,7 +508,11 @@ impl Session {
                 room: room.map(|r| r.transcript.room().id.as_str()),
                 rooms: Rooms(&p.directory, self.current()),
             }),
-            messages: Messages(room.map(|r| &r.transcript)),
+            messages: Messages(
+                room.filter(|r| !r.snapshot_stale || !r.transcript.retained())
+                    .map(|r| &r.transcript),
+            ),
+            moderation: room.map(|r| &r.transcript.moderation.rules),
             archive: room
                 .filter(|r| r.transcript.retained())
                 .map(|r| r.transcript.history()),
@@ -561,7 +598,7 @@ impl Session {
                 p.cache.pop_front(); // Count the live room we are entering, too.
             }
         }
-        let transcript = if let Some(stored) = retained {
+        let mut transcript = if let Some(stored) = retained {
             Transcript::restore(room, now(), stored)
         } else if let Some(mut t) = cached {
             t.resume(now());
@@ -571,7 +608,20 @@ impl Session {
             let secret = blake3::keyed_hash(&self.key.to_bytes(), room.id.as_bytes());
             Transcript::new(room, now(), SigningKey::from_bytes(secret.as_bytes()))
         };
-        self.room = Some(Joined { sub, transcript });
+        if !transcript.retained() {
+            transcript.budget = Some(
+                self.live_budget
+                    .get_or_insert_with(Default::default)
+                    .clone(),
+            );
+        }
+        let scope = self.scope.scope_id().unwrap_or_else(|| "public".into());
+        self.room = Some(Joined {
+            sub,
+            transcript,
+            scope,
+            snapshot_stale: false,
+        });
         self.notice = None;
         self.announce().await?;
         Ok(true)
@@ -672,13 +722,35 @@ impl Session {
             .with_context(|| tr("Could not send", "送信できません"))
     }
 
+    async fn broadcast_pages(&mut self, pages: Vec<Vec<u8>>) -> Result<bool> {
+        let mut stale = false;
+        for (i, bytes) in pages.into_iter().enumerate() {
+            let r = self.room.as_mut().expect("active room");
+            if i != 0 {
+                match r.refresh_if_stale().await {
+                    Ok(refreshed) => stale |= refreshed,
+                    Err(_) => return Ok(true),
+                }
+            }
+            if stale {
+                if let Some(wire) = r.transcript.refresh_wire(bytes, now())? {
+                    self.broadcast(wire).await?;
+                }
+                continue;
+            }
+            self.broadcast(bytes).await?;
+        }
+        Ok(stale)
+    }
+
     async fn hello(&mut self) -> Result<()> {
         if let Some(r) = self.room.as_mut().filter(|r| r.transcript.retained()) {
-            r.refresh_if_stale().await?;
-            // Announce our inventory to a new neighbor even if its Hello is rate-limited.
-            for offer in r.transcript.inventory(now())? {
-                self.broadcast(offer).await?;
+            if r.refresh_if_stale().await.is_err() {
+                return Ok(());
             }
+            // Announce our inventory to a new neighbor even if its Hello is rate-limited.
+            let pages = r.transcript.inventory(now())?;
+            self.broadcast_pages(pages).await?;
             self.broadcast(Packet::Hello.encode()?).await?;
         }
         self.last_hello = time::Instant::now();
@@ -719,6 +791,21 @@ impl Session {
                     })?;
                 self.apply_metadata(topic);
                 return self.enter(room).await;
+            }
+            Action::Moderate(topic, action, value) => {
+                self.sync_active().await?;
+                let r = self
+                    .room
+                    .as_mut()
+                    .filter(|r| r.sub.topic == topic)
+                    .with_context(|| {
+                        tr(
+                            "Enter the room to change its local rules",
+                            "入室中の部屋のローカル設定だけ変更できます",
+                        )
+                    })?;
+                r.transcript.change_rules(&r.scope, &action, &value).await?;
+                return Ok(true);
             }
             Action::Manage(topic, name) => {
                 ensure!(
@@ -796,8 +883,10 @@ impl Session {
                 return Ok(false);
             }
             Action::ReloadHistory => {
-                if let Some(r) = self.room.as_mut().filter(|r| r.transcript.retained()) {
-                    r.reload().await?;
+                if let Some(r) = self.room.as_mut() {
+                    if r.transcript.retained() {
+                        r.reload().await?;
+                    }
                     return Ok(true);
                 }
                 return Ok(false);
@@ -814,6 +903,10 @@ impl Session {
                 } else {
                     None
                 };
+                if let Some(r) = &mut self.room {
+                    r.transcript.expire(t);
+                    r.transcript.refresh_rules(&r.scope).await?;
+                }
                 self.writable()?.post(&text, t, handle.as_deref(), key)?
             }
             Action::Retract(id) => {
@@ -966,7 +1059,10 @@ impl Session {
                 let reloaded = if r.transcript.retained()
                     && matches!(packet, Packet::Hello | Packet::Need(_))
                 {
-                    r.refresh_if_stale().await?
+                    match r.refresh_if_stale().await {
+                        Ok(refreshed) => refreshed,
+                        Err(_) => return Ok(true),
+                    }
                 } else {
                     false
                 };
@@ -985,12 +1081,19 @@ impl Session {
                             Err(err) => Err(err),
                         }
                     }
-                    Incoming::Verified(record) => Ok(r.transcript.apply(record) || changed),
+                    Incoming::Verified(record) => {
+                        let refreshed = if record.dead() {
+                            false
+                        } else {
+                            match r.transcript.refresh_rules(&r.scope).await {
+                                Ok(refreshed) => refreshed,
+                                Err(_) => return Ok(changed || !r.snapshot_stale),
+                            }
+                        };
+                        Ok(r.transcript.apply(record) || changed || refreshed)
+                    }
                     Incoming::Replies(replies) => {
-                        for bytes in replies {
-                            self.broadcast(bytes).await?;
-                        }
-                        Ok(changed)
+                        Ok(self.broadcast_pages(replies).await? || changed)
                     }
                 }
             }
@@ -1020,9 +1123,10 @@ impl Session {
             self.publish_batch().await?;
         }
         if let Some(r) = &mut self.room {
-            if r.transcript.retained() {
-                changed |= r.refresh_if_stale().await?;
-            }
+            changed |= match r.refresh_if_stale().await {
+                Ok(refreshed) => refreshed || r.snapshot_stale,
+                Err(_) => !r.snapshot_stale,
+            };
             changed |= r.transcript.expire(now());
             if !r.sub.rx.is_joined() {
                 let topic = r.sub.topic;
@@ -1085,8 +1189,9 @@ impl Session {
                     let Some(Command(action, reply)) = cmd else { return Ok(()) };
                     let result = self.action(action, endpoint).await;
                     let changed = !matches!(result, Ok(false));
+                    if changed { self.update(callback).await?; }
                     let _ = reply.send(result.map(|_| ()));
-                    changed
+                    false
                 }
                 event = Subscription::next(self.lobby.as_mut().map(|p| &mut p.sub)) => self.lobby_event(event?).await?,
                 event = Subscription::next(self.room.as_mut().map(|r| &mut r.sub)) => {
@@ -1097,7 +1202,7 @@ impl Session {
                 _ = tick.tick() => self.refresh().await?,
             };
             if changed {
-                self.update(callback)?;
+                self.update(callback).await?;
             }
         }
     }

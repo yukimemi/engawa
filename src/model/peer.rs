@@ -1,11 +1,11 @@
 use std::collections::VecDeque;
 
 use super::*;
-use crate::cli_peer::{Operation, Reply};
+use crate::cli_peer::{ModerateAction, Operation, Reply, WatchEvents};
 
 impl View {
     pub(super) fn peer_json(&self) -> Value {
-        json!({"id":self.id,"stamp":self.stamp,"author":self.author,"text":self.text,"mine":self.mine})
+        json!({"id":self.id,"stamp":self.stamp,"author":self.author,"sender_key":self.sender_key,"text":self.text,"mine":self.mine})
     }
 }
 
@@ -49,14 +49,19 @@ impl Model {
                 );
                 room
             }
-            Operation::Send { room, .. } | Operation::Watch { room } => room,
+            Operation::Send { room, .. }
+            | Operation::Watch { room }
+            | Operation::Moderate { room, .. } => room,
         };
+        if self.watchers.is_some() {
+            self.sync_policy()?;
+        }
         let room = self.resolve(target)?;
         if self.joined.as_ref().is_none_or(|j| j.room.id != room.id) {
             ensure!(
                 self.watchers
                     .as_ref()
-                    .is_none_or(|tx| tx.receiver_count() == 0),
+                    .is_none_or(|watch| watch.messages.receiver_count() == 0),
                 "another room is being watched; stop that watch or use a separate --data-dir"
             );
             // Join and any send enter the same FIFO during this single actor turn.
@@ -67,6 +72,25 @@ impl Model {
             pending.extend(self.action("send", json!({"text":text}))?);
             return Ok(Reply::one(
                 json!({"room":self.joined.as_ref().unwrap().room,"status":"queued_locally"}),
+            ));
+        }
+        self.sync_policy()?;
+        if let Operation::Moderate { action, .. } = op {
+            let edit = match action {
+                ModerateAction::List => None,
+                ModerateAction::Mute { key } => Some(("mute", key)),
+                ModerateAction::Block { key } => Some(("block", key)),
+                ModerateAction::Allow { key } => Some(("allow", key)),
+                ModerateAction::AddWord { word } => Some(("add_word", word)),
+                ModerateAction::RemoveWord { word } => Some(("remove_word", word)),
+            };
+            if let Some((action, value)) = edit {
+                let id = self.joined.as_ref().unwrap().room.id.clone();
+                self.moderate(&id, action, &value)?;
+            }
+            let j = self.joined.as_ref().unwrap();
+            return Ok(Reply::one(
+                json!({"room":j.room,"moderation":j.policy.rules}),
             ));
         }
         let joined = self.joined.as_ref().unwrap();
@@ -81,17 +105,26 @@ impl Model {
         } else {
             WEEK
         };
-        let messages: Vec<_> = joined.visible[joined.visible.len().saturating_sub(limit)..]
+        let mut messages: Vec<_> = joined
+            .visible
             .iter()
-            .filter(|v| v.stamp > time - age)
+            .rev()
+            .filter(|v| v.stamp > time - age && !joined.policy.rules.hidden(&v.sender_key, &v.text))
+            .take(limit)
             .map(View::peer_json)
             .collect();
+        messages.reverse();
         let mut value = json!({"room":joined.room,"messages":messages,"complete":false});
         let events = watch.then(|| {
             value["type"] = json!("snapshot");
-            self.watchers
-                .get_or_insert_with(|| tokio::sync::broadcast::channel(256).0)
-                .subscribe()
+            let watch = self.watchers.get_or_insert_with(|| Watchers {
+                messages: tokio::sync::broadcast::channel(256).0,
+                current: tokio::sync::watch::channel(()).0,
+            });
+            WatchEvents {
+                messages: watch.messages.subscribe(),
+                current: watch.current.subscribe(),
+            }
         });
         Ok(Reply { value, events })
     }
@@ -164,7 +197,7 @@ mod tests {
             &mut pending,
         )?;
         assert!(matches!(
-            stream.try_recv(),
+            stream.messages.try_recv(),
             Err(tokio::sync::broadcast::error::TryRecvError::Closed)
         ));
         Ok(())
@@ -202,7 +235,7 @@ mod tests {
             },
             &mut q,
         )?;
-        let msg = watch.events.as_mut().unwrap().try_recv()?;
+        let msg = watch.events.as_mut().unwrap().messages.try_recv()?;
         assert_eq!(msg["message"]["text"], "local");
         drop(watch);
         assert!(m.peer_command(read_other(), &mut q).is_ok());
