@@ -36,6 +36,53 @@ def stop_node(node):
         node.stdout.close()
 
 
+def check_retention(writer, reader, lobby_url):
+    def reconnect(page):
+        page.locator('#leave').click()
+        page.goto('about:blank')  # Drop the Wasm instance; keep only the browser profile.
+        page.goto(lobby_url)
+        page.locator('#join').click()
+        expect(page.locator('#directory')).to_be_visible(timeout=60000)
+
+    def enter(page, name):
+        page.locator('#rooms button').filter(has_text=name).click()
+        expect(page.locator('#room-name')).to_contain_text(name)
+
+    def post(page, text):
+        page.locator('#draft').fill(text)
+        page.locator('#send').click()
+        expect(page.locator('#messages').get_by_text(text, exact=True)).to_have_count(1)
+
+    enter(writer, '質問')
+    post(writer, 'A wrote this alone')
+    reconnect(writer)
+    enter(reader, '質問')
+    post(reader, 'B wrote while A was away')
+    expect(reader.locator('#messages')).not_to_contain_text('A wrote this alone')
+    enter(writer, '質問')
+    owned = writer.locator('#messages li').filter(has_text='A wrote this alone')
+    expect(owned.locator('.retract')).to_be_visible()
+    for page in (reader, writer):
+        for text in ('A wrote this alone', 'B wrote while A was away'):
+            expect(page.get_by_text(text, exact=True)).to_have_count(1, timeout=60000)
+    owned.locator('.retract').click()
+    expect(reader.get_by_text('A wrote this alone', exact=True)).to_have_count(0, timeout=30000)
+    reconnect(writer)
+    reconnect(reader)
+    enter(writer, '質問')
+    expect(writer.get_by_text('B wrote while A was away', exact=True)).to_be_visible()
+    expect(writer.get_by_text('A wrote this alone', exact=True)).to_have_count(0)
+    writer.locator('#back-to-lobby').click()
+
+    enter(reader, 'もくもく')
+    post(reader, 'Live only, never restored')
+    reconnect(reader)
+    enter(reader, 'もくもく')
+    expect(reader.locator('#empty')).to_be_visible()
+    expect(reader.get_by_text('Live only, never restored', exact=True)).to_have_count(0)
+    reader.locator('#back-to-lobby').click()
+
+
 def check_lobby(engine, host, guest, lobby_url, desktop_room):
     guest.locator('#open-lobby').click()
     expect(guest.locator('#directory')).to_be_visible(timeout=60000)
@@ -49,9 +96,7 @@ def check_lobby(engine, host, guest, lobby_url, desktop_room):
         other.goto(lobby_url)
         other.locator('#join').click()
         expect(other.locator('#directory')).to_be_visible(timeout=60000)
-        other.locator('#rooms button').filter(has_text='もくもく').click()
-        expect(other.locator('#room-name')).to_contain_text('もくもく')
-        other.locator('#back-to-lobby').click()
+        check_retention(guest, other, lobby_url)
         # Create the room on a phone: its advertised endpoint is not the inviting PC.
         phone_room = 'from-phone-' + secrets.token_hex(5)
         if not guest.locator('#name').is_visible():
@@ -79,15 +124,17 @@ def check_lobby(engine, host, guest, lobby_url, desktop_room):
         other.close()
 
 
-def smoke(binary, relay):
-    site = Path(__file__).resolve().parents[1] / 'target/invite-site'
-    if not (site / 'pkg/engawa_browser_bg.wasm').is_file():
-        raise SystemExit('Run python browser/build.py first')
+def smoke(binary, relay, base=None):
     with ExitStack() as stack:
-        server = stack.enter_context(ThreadingHTTPServer(('127.0.0.1', 0), partial(Static, directory=str(site))))
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        stack.callback(server.shutdown)
-        base = f'http://127.0.0.1:{server.server_port}/'
+        if not base:
+            site = Path(__file__).resolve().parents[1] / 'target/invite-site'
+            if not (site / 'pkg/engawa_browser_bg.wasm').is_file():
+                raise SystemExit('Run python browser/build.py first')
+            server = stack.enter_context(ThreadingHTTPServer(('127.0.0.1', 0), partial(Static, directory=str(site))))
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            stack.callback(server.shutdown)
+            base = f'http://127.0.0.1:{server.server_port}/'
+        invite_pattern = re.compile('^' + re.escape(base) + '#.+')
         env = {**os.environ, 'ENGAWA_INVITE_BASE': base, 'ENGAWA_INVITE_RELAY': relay, 'ENGAWA_NO_AUTOUPDATE': '1'}
         env.pop('ENGAWA_PEER', None)
         profile = stack.enter_context(tempfile.TemporaryDirectory())
@@ -109,7 +156,7 @@ def smoke(binary, relay):
         host.locator('#rooms button').first.wait_for()
         host.locator('#lobby-invite-details > summary').click()
         field = host.locator('#lobby-invite-url')
-        expect(field).to_have_value(re.compile('^http://.+#.+'), timeout=60000)
+        expect(field).to_have_value(invite_pattern, timeout=60000)
         lobby_url = field.input_value()
         fields = parse_qs(urlsplit(lobby_url).fragment)
         assert set(fields) == {'v', 'kind', 'peer', 'relay'} and fields['kind'] == ['lobby']
@@ -122,7 +169,7 @@ def smoke(binary, relay):
         host.locator('#draft').fill('Before the phone joined')
         host.locator('#compose button').click()
         host.locator('#chat details > summary').click()
-        expect(host.locator('#invite-link')).to_have_value(re.compile('^http://.+#.+'), timeout=60000)
+        expect(host.locator('#invite-link')).to_have_value(invite_pattern, timeout=60000)
         invite = host.locator('#invite-link').input_value()
         assert invite.startswith(base + '#') and session['token'] not in invite
         guest.goto(invite)
@@ -146,12 +193,13 @@ def smoke(binary, relay):
         except Exception:
             print('Guest page:', guest.locator('body').inner_text(), flush=True)
             raise
-    print('PASS: direct invite, mobile lobby, empty-room entry, independent room selection, mobile creation and cross-peer chat')
+    print('PASS: mobile lobby, solo posts after reload, offline histories merge once, withdrawal survives restart, live-only isolation, cross-peer chat')
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('binary', type=Path)
     parser.add_argument('--relay', default='https://aps1-1.relay.n0.iroh.link/')
+    parser.add_argument('--site', help='Test an already-deployed invite site instead of the local bundle')
     args = parser.parse_args()
-    smoke(args.binary, args.relay)
+    smoke(args.binary, args.relay, args.site)

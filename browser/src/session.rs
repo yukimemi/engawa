@@ -18,6 +18,7 @@ use js_sys::Function;
 use n0_future::time;
 use serde::Serialize;
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     Action, Command,
@@ -25,8 +26,9 @@ use crate::{
     invite::Bootstrap,
     lobby_wire::{InviteRelay, REFRESH, lobby_topic, open_notice, room_topic, signed_notice},
     notify, now,
-    protocol::{FRAME, MAX_ROOM_FRAME, Packet, ROOM_TRAILER, Room},
-    transcript::{Messages, Transcript},
+    protocol::{FRAME, MAX_ROOM_FRAME, Packet, ROOM_TRAILER, Record, Room},
+    storage,
+    transcript::{Incoming, Messages, Transcript},
 };
 
 struct Subscription {
@@ -60,6 +62,27 @@ struct Joined {
     transcript: Transcript,
 }
 
+impl Joined {
+    async fn commit(
+        &mut self,
+        record: Record,
+        now: i64,
+        outgoing: bool,
+    ) -> Result<(bool, Option<Vec<u8>>)> {
+        let merged = storage::put(&self.transcript.room().id, &record, now).await
+            .map_err(|e| anyhow::anyhow!("履歴を保存できません。ブラウザーのサイトデータ設定と空き容量を確認してください: {e}"))?;
+        let kept = merged.kept;
+        let result =
+            self.transcript
+                .committed(record, merged, outgoing && self.sub.rx.is_joined())?;
+        ensure!(
+            !outgoing || kept,
+            "履歴の保持範囲外です。端末の時計を確認してください"
+        );
+        Ok(result)
+    }
+}
+
 struct Public {
     sub: Subscription,
     directory: Directory,
@@ -68,8 +91,11 @@ struct Public {
 
 impl Public {
     fn park(&mut self, mut transcript: Transcript) {
-        // A tab is not a disk-backed native peer. Only recently visited transcripts occupy
-        // memory. The room-specific signing key can be regenerated after cache eviction.
+        // Retained rooms always reopen the store, including changes made by other tabs.
+        // Live-only rooms cache only their in-memory withdrawal receipts on leave.
+        if transcript.retained() {
+            return;
+        }
         const CACHED_ROOMS: usize = 8;
         transcript.leave();
         if self.cache.len() == CACHED_ROOMS {
@@ -87,6 +113,7 @@ pub struct Session {
     public: Option<Public>,
     room: Option<Joined>,
     last_hello: time::Instant,
+    notice: Option<String>,
 }
 
 fn seconds() -> u64 {
@@ -135,6 +162,7 @@ impl Session {
             public: None,
             room: None,
             last_hello: time::Instant::now(),
+            notice: None,
         };
         if let Some(room) = direct {
             session.enter(room).await?;
@@ -176,7 +204,7 @@ impl Session {
         }
         #[derive(Serialize)]
         struct Snapshot<'a> {
-            status: &'static str,
+            status: &'a str,
             connected: bool,
             #[serde(flatten)]
             lobby: Option<LobbyView<'a>>,
@@ -196,7 +224,7 @@ impl Session {
             _ => "ピアとの接続が切れました",
         };
         let snapshot = Snapshot {
-            status,
+            status: self.notice.as_deref().unwrap_or(status),
             connected,
             lobby: self.public.as_ref().map(|p| LobbyView {
                 room: room.map(|r| r.transcript.room().id.as_str()),
@@ -225,6 +253,13 @@ impl Session {
         // subscribe only; awaiting joined() here would deadlock the first occupant, and
         // prevent us from reading the first advertiser that could actually connect it.
         let sub = Subscription::new(&self.gossip, topic, peers, 256).await?;
+        let retained = if room.history {
+            Some(storage::load(&room.id, now()).await.map_err(|e| anyhow::anyhow!(
+                "履歴を開けません。ブラウザーのサイトデータ設定を確認するか、履歴なしの部屋を選んでください: {e}"
+            ))?)
+        } else {
+            None
+        };
         let mut cached = None;
         if let Some(p) = &mut self.public {
             p.directory.select(topic, &room, seconds())?;
@@ -235,7 +270,9 @@ impl Session {
                 p.park(old.transcript);
             }
         }
-        let transcript = if let Some(mut t) = cached {
+        let transcript = if let Some(stored) = retained {
+            Transcript::restore(room, now(), stored)
+        } else if let Some(mut t) = cached {
             t.resume(now());
             t
         } else {
@@ -243,6 +280,7 @@ impl Session {
             Transcript::new(room, now(), SigningKey::from_bytes(secret.as_bytes()))
         };
         self.room = Some(Joined { sub, transcript });
+        self.notice = None;
         self.announce().await?;
         Ok(true)
     }
@@ -299,6 +337,7 @@ impl Session {
                 let p = self.public.as_mut().context("公開ロビーではありません")?;
                 if let Some(r) = self.room.take() {
                     p.park(r.transcript);
+                    self.notice = None;
                     return Ok(true);
                 }
                 return Ok(false);
@@ -306,6 +345,21 @@ impl Session {
             Action::Send(text) => self.writable()?.post(&text, t)?,
             Action::Retract(id) => self.writable()?.retract(&id, t)?,
         };
+        let r = self.room.as_mut().expect("writable room");
+        if r.transcript.retained() {
+            let Packet::Item(record) = packet else {
+                unreachable!()
+            };
+            let (changed, wire) = r.commit(record, t, true).await?;
+            let cleared = self.notice.take().is_some();
+            if let Some(wire) = wire
+                && self.broadcast(wire).await.is_err()
+            {
+                self.notice = Some("履歴は保存しました。ピアに再接続したときに同期します".into());
+                return Ok(true);
+            }
+            return Ok(changed || cleared);
+        }
         self.broadcast(packet.encode()?).await?;
         let Packet::Item(record) = packet else {
             unreachable!()
@@ -385,11 +439,29 @@ impl Session {
                 let Ok(packet) = serde_json::from_slice(&wire[..wire.len() - ROOM_TRAILER]) else {
                     return Ok(false);
                 };
-                let (changed, replies) = r.transcript.receive(packet, now())?;
-                for bytes in replies {
-                    self.broadcast(bytes).await?;
+                let t = now();
+                let changed = r.transcript.expire(t);
+                match r.transcript.receive(packet, t)? {
+                    Incoming::Verified(record) if r.transcript.retained() => {
+                        match r.commit(record, t, false).await {
+                            Ok((visible, _)) => Ok(visible || changed),
+                            Err(err) if self.public.is_some() => {
+                                // Don't continue serving a history that missed a withdrawal.
+                                self.room = None;
+                                self.notice = Some(format!("部屋を退出しました: {err}"));
+                                Ok(true)
+                            }
+                            Err(err) => Err(err),
+                        }
+                    }
+                    Incoming::Verified(record) => Ok(r.transcript.apply(record) || changed),
+                    Incoming::Replies(replies) => {
+                        for bytes in replies {
+                            self.broadcast(bytes).await?;
+                        }
+                        Ok(changed)
+                    }
                 }
-                Ok(changed)
             }
             _ => Ok(false),
         }
@@ -433,6 +505,7 @@ impl Session {
         &mut self,
         mut commands: mpsc::Receiver<Command>,
         callback: &Function,
+        stop: &CancellationToken,
     ) -> Result<()> {
         let mut tick = time::interval_at(time::Instant::now() + REFRESH, REFRESH);
         tick.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
@@ -440,10 +513,11 @@ impl Session {
             // There is no forwarding task for a room: replacing its subscription drops
             // the old receiver (and any buffered events) before the next poll.
             let changed = tokio::select! {
+                _ = stop.cancelled() => return Ok(()),
                 cmd = commands.recv() => {
                     let Some(Command(action, reply)) = cmd else { return Ok(()) };
                     let result = self.action(action).await;
-                    let changed = matches!(result, Ok(true));
+                    let changed = !matches!(result, Ok(false));
                     let _ = reply.send(result.map(|_| ()));
                     changed
                 }
