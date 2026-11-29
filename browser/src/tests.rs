@@ -35,7 +35,7 @@ fn retained_room_reconciles_posts_and_receipts_across_ephemeral_signers() {
     let now = 2 * WEEK;
     let mut incumbent = new_transcript(room.clone(), now - 1000);
     let mut newcomer = new_transcript(room.clone(), now);
-    let original = incumbent.post("履歴", now - 500).unwrap();
+    let original = incumbent.post("履歴", now - 500, None, None).unwrap();
     let replay = original.encode().unwrap();
     incoming(&mut incumbent, original, now);
     let offer = incoming(&mut incumbent, Packet::Hello, now).pop().unwrap();
@@ -46,6 +46,7 @@ fn retained_room_reconciles_posts_and_receipts_across_ephemeral_signers() {
     assert_eq!(view.len(), 1);
     assert_eq!(view[0]["text"], "履歴");
     assert_eq!(view[0]["mine"], false);
+    assert_eq!(view[0]["author"], "名無しさん");
     let id = view[0]["id"].as_str().unwrap();
     assert!(newcomer.retract(id, now).is_err());
     let deletion = incumbent.retract(id, now).unwrap();
@@ -70,19 +71,20 @@ fn live_room_ignores_reconciliation_and_old_or_tampered_posts() {
     let room = Room::new("ライブ", false).unwrap();
     let now = 2 * WEEK;
     let mut guest = new_transcript(room.clone(), now);
-    let old = guest.post("以前", now - SKEW - 1).unwrap();
+    let old = guest.post("以前", now - SKEW - 1, None, None).unwrap();
     incoming(&mut guest, old, now);
-    let Packet::Item(mut bad) = guest.post("改変前", now).unwrap() else {
+    let Packet::Item(mut bad) = guest.post("改変前", now, None, None).unwrap() else {
         panic!()
     };
     bad.stamp += 1;
     incoming(&mut guest, Packet::Item(bad), now);
     assert!(messages(&guest).is_empty());
-    let post = guest.post("今", now).unwrap();
+    let post = guest.post("今", now, None, None).unwrap();
     incoming(&mut guest, post, now);
     let view = messages(&guest);
     assert_eq!(view.len(), 1);
     assert_eq!(view[0]["mine"], true);
+    assert_eq!(view[0]["author"], "名無しさん");
     let key = view[0]["id"].as_str().unwrap().to_owned();
     for packet in [
         Packet::Hello,
@@ -310,7 +312,7 @@ fn lobby_parser_never_guesses_the_version_or_ignores_a_present_field() {
 fn switching_discards_live_bodies() {
     let time = 2 * WEEK;
     let mut ledger = new_transcript(Room::new("中継のみ", false).unwrap(), time);
-    let packet = ledger.post("切り替え前", time).unwrap();
+    let packet = ledger.post("切り替え前", time, None, None).unwrap();
     incoming(&mut ledger, packet, time);
     let id = messages(&ledger)[0]["id"].as_str().unwrap().to_owned();
     ledger.leave();
@@ -329,7 +331,10 @@ fn restored_signer_can_withdraw_its_post_and_sync_offline_work() {
     let room = Room::new("再入室", true).unwrap();
     let secret = [21; 32];
     let key = ed25519_dalek::SigningKey::from_bytes(&secret);
-    let own = protocol::Record::new(&key, &room.id, time, "一人で投稿").unwrap();
+    let trip = ed25519_dalek::SigningKey::from_bytes(&[37; 32]);
+    let own =
+        protocol::Record::named(&key, &room.id, time, "一人で投稿", "縁", Some(&trip)).unwrap();
+    let label = own.display_author().unwrap();
     let id = own.id(&room.id);
     let mut guest = Transcript::restore(
         room.clone(),
@@ -341,16 +346,47 @@ fn restored_signer_can_withdraw_its_post_and_sync_offline_work() {
         },
     );
     assert_eq!(messages(&guest)[0]["mine"], true);
+    assert_eq!(messages(&guest)[0]["author"], label);
     let mut peer = new_transcript(room, time + 1);
     let offer = incoming(&mut guest, Packet::Hello, time + 1).pop().unwrap();
     let need = incoming(&mut peer, offer, time + 1).pop().unwrap();
     let item = incoming(&mut guest, need, time + 1).pop().unwrap();
     incoming(&mut peer, item, time + 1);
     assert_eq!(messages(&peer)[0]["text"], "一人で投稿");
+    assert_eq!(messages(&peer)[0]["author"], label);
+    assert_eq!(messages(&peer)[0]["mine"], false);
     assert!(peer.retract(&id, time + 1).is_err());
     let withdrawal = guest.retract(&id, time + 1).unwrap();
     incoming(&mut peer, withdrawal, time + 1);
     assert!(messages(&peer).is_empty());
+}
+
+#[test]
+fn handle_changes_and_equal_names_never_change_old_labels_or_ownership() {
+    let time = 2 * WEEK;
+    let room = Room::new("投稿名", true).unwrap();
+    let mut me = new_transcript(room.clone(), time);
+    let peer = new_transcript(room, time);
+    for packet in [
+        me.post("設定前", time, None, None).unwrap(),
+        me.post("設定後", time + 1, Some("同じ名"), None).unwrap(),
+        peer.post("別の人", time + 2, Some("同じ名"), None).unwrap(),
+        me.post("解除後", time + 3, None, None).unwrap(),
+    ] {
+        incoming(&mut me, packet, time + 3);
+    }
+    let view = messages(&me);
+    let expected = [
+        ("名無しさん", true),
+        ("同じ名", true),
+        ("同じ名", false),
+        ("名無しさん", true),
+    ];
+    assert_eq!(view.len(), expected.len());
+    for (post, (label, mine)) in view.iter().zip(expected) {
+        assert_eq!(post["author"], label);
+        assert_eq!(post["mine"], mine);
+    }
 }
 
 #[test]

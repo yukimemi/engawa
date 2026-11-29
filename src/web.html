@@ -201,7 +201,7 @@
       label($('description'), current ? policy(current.history) + (current.history ? '。履歴を持つ参加者と接続すると同期します。' : '。入室中の発言のみ表示します。') : '');
       const list = $('messages'), atEnd = list.scrollHeight - list.scrollTop - list.clientHeight < 6;
       reconcile(list, state.messages, messageRow, (li, m) => {
-        label(li.children[0], m.mine ? '自分' : (m.author || '匿名')); li.children[1].hidden = !m.mine; label(li.children[2], m.text);
+        label(li.children[0], m.author); li.children[1].hidden = !m.mine; label(li.children[2], m.text);
       });
       $('no-messages').hidden = !!state.messages.length;
       if (changed || atEnd) list.scrollTop = list.scrollHeight;

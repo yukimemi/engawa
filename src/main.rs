@@ -277,7 +277,13 @@ async fn main() -> Result<()> {
         }
         None => (scope::Scope::Public, None),
     };
-    let model = model::Model::open(&dir, config.favorites, scope.clone(), veranda_name)?;
+    let model = model::Model::open(
+        &dir,
+        config.favorites,
+        scope.clone(),
+        veranda_name,
+        config.identity,
+    )?;
     if config.auto_update && std::env::var_os("ENGAWA_NO_AUTOUPDATE").is_none() {
         kaishin::Checker::new("engawa", update).spawn_auto_update();
     }

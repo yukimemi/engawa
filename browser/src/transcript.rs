@@ -4,11 +4,11 @@ use anyhow::{Context, Result, ensure};
 use ed25519_dalek::SigningKey;
 use serde::{Serialize, Serializer};
 
-use crate::protocol::{Body, PAGE, POSTS, Packet, Record, Room, SKEW, WEEK, digest, is_hex};
+use crate::protocol::{Body, PAGE, POSTS, Packet, Record, Room, SKEW, WEEK, is_hex};
 
 struct Entry {
     packet: Packet,
-    label: String,
+    label: Option<String>,
 }
 
 impl Entry {
@@ -90,13 +90,18 @@ impl Transcript {
         self.room.history
     }
 
-    pub fn post(&self, text: &str, now: i64) -> Result<Packet> {
-        Ok(Packet::Item(Record::new(
-            &self.key,
-            &self.room.id,
-            now,
-            text,
-        )?))
+    pub fn post(
+        &self,
+        text: &str,
+        now: i64,
+        handle: Option<&str>,
+        trip: Option<&SigningKey>,
+    ) -> Result<Packet> {
+        let record = match handle {
+            Some(name) => Record::named(&self.key, &self.room.id, now, text, name, trip)?,
+            None => Record::new(&self.key, &self.room.id, now, text)?,
+        };
+        Ok(Packet::Item(record))
     }
 
     pub fn retract(&self, id: &str, now: i64) -> Result<Packet> {
@@ -183,19 +188,13 @@ impl Transcript {
         }
         let pos = (record.stamp, id.clone());
         let visible = !dead || old.is_some();
-        let label = if dead {
+        if dead {
             self.posts.remove(&pos);
             self.receipts.insert(pos);
-            String::new()
         } else {
             self.posts.insert(pos);
-            digest(
-                "engawa/v1/author",
-                &[self.room.id.as_bytes(), record.author.as_bytes()],
-            )
-            .to_hex()[..8]
-                .to_owned()
-        };
+        }
+        let label = record.display_author();
         self.entries.insert(
             id,
             Entry {
@@ -312,7 +311,7 @@ impl Serialize for Messages<'_> {
                 id,
                 text,
                 mine: record.author == t.author,
-                author: &entry.label,
+                author: entry.label.as_deref().unwrap_or("名無しさん"),
             }
         }))
     }

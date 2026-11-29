@@ -7,6 +7,7 @@ use ed25519_dalek::{Signer, SigningKey};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
+use crate::config::Identity;
 use crate::network::{Cmd, Event};
 use crate::protocol::{
     Body, DEFAULTS, FRAME, PAGE, POSTS, PRESENCE, Packet, ROOMS, Record, Room, SKEW, WEEK, digest,
@@ -45,29 +46,48 @@ fn setup(db: &Connection) -> Result<()> {
     Ok(())
 }
 
+fn load_trip_key(db: &mut Connection) -> Result<SigningKey> {
+    // Taking the write lock before reading guarantees simultaneous sessions use the same key.
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS trip_key(
+            slot INTEGER PRIMARY KEY CHECK(slot=1), seed BLOB NOT NULL CHECK(length(seed)=32))",
+    )?;
+    let seed: Option<[u8; 32]> = tx
+        .query_row("SELECT seed FROM trip_key WHERE slot=1", [], |r| r.get(0))
+        .optional()?;
+    let seed = match seed {
+        Some(seed) => seed,
+        None => {
+            let mut seed = [0; 32];
+            getrandom::fill(&mut seed)?;
+            tx.execute("INSERT INTO trip_key VALUES(1,?1)", [&seed[..]])?;
+            seed
+        }
+    };
+    tx.commit()?;
+    Ok(SigningKey::from_bytes(&seed))
+}
+
 struct View {
     id: String,
     stamp: i64,
     text: String,
-    author: String,
+    author: Option<String>,
     mine: bool,
 }
 
 impl View {
-    fn from_record(id: String, room: &str, mine: &str, record: Record) -> Option<Self> {
+    fn from_record(id: String, mine: &str, record: Record) -> Option<Self> {
+        let author = record.display_author();
         let Body::Message { text, .. } = record.body else {
             return None;
         };
-        let label = digest(
-            "engawa/v1/author",
-            &[room.as_bytes(), record.author.as_bytes()],
-        )
-        .to_hex();
         Some(Self {
             id,
             stamp: record.stamp,
             text,
-            author: label[..8].into(),
+            author,
             mine: mine == record.author,
         })
     }
@@ -93,6 +113,7 @@ pub struct Model {
     // A separate memory-only database never opens the profile file, journal or temporary files.
     volatile: Connection,
     session: [u8; 32],
+    identity: Option<(String, Option<SigningKey>)>,
     listings: BTreeMap<String, Listing>,
     favorites: Vec<String>,
     joined: Option<Joined>,
@@ -107,6 +128,7 @@ impl Model {
         favorites: Vec<Room>,
         scope: Scope,
         veranda_name: Option<String>,
+        identity: Option<Identity>,
     ) -> Result<Self> {
         // Leave the existing public profile in place. A private profile is keyed by the
         // opaque scope ID, never by the bearer secret or the changeable display name.
@@ -117,7 +139,20 @@ impl Model {
         );
         let dir = private_dir.as_deref().unwrap_or(dir);
         std::fs::create_dir_all(dir)?;
-        let db = Connection::open(dir.join("history.sqlite3"))?;
+        let path = dir.join("history.sqlite3");
+        #[cfg(unix)]
+        if identity.as_ref().is_some_and(|identity| identity.trip) {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            // Protect both a new profile and an existing history file before storing a seed.
+            std::fs::File::options()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .mode(0o600)
+                .open(&path)?
+                .set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        let mut db = Connection::open(path)?;
         setup(&db)?;
         // Keep a flood of valid seven-day withdrawal receipts from filling the user's disk.
         db.execute_batch("PRAGMA max_page_count=65536;
@@ -190,6 +225,13 @@ impl Model {
                 }
             }
         }
+        let identity = match identity {
+            Some(identity) => {
+                let key = identity.trip.then(|| load_trip_key(&mut db)).transpose()?;
+                Some((identity.name, key))
+            }
+            None => None,
+        };
         let version = db.query_row("PRAGMA data_version", [], |r| r.get(0))?;
         Ok(Self {
             scope,
@@ -197,6 +239,7 @@ impl Model {
             durable: db,
             volatile,
             session,
+            identity,
             listings,
             favorites: favorite_ids,
             joined: None,
@@ -219,7 +262,10 @@ impl Model {
             .iter()
             .flat_map(|j| &j.visible)
             .filter(|m| m.stamp > time - WEEK)
-            .map(|m| json!({"id": m.id, "text": m.text, "mine": m.mine, "author": m.author}))
+            .map(|m| {
+                json!({"id": m.id, "text": m.text, "mine": m.mine,
+                "author": m.author.as_deref().unwrap_or("名無しさん")})
+            })
             .collect();
         let (invite, lobby_invite) = self.invites();
         json!({"rooms": rooms, "room": current, "messages": messages, "status": self.status,
@@ -264,8 +310,7 @@ impl Model {
         while let Some(r) = rows.next()? {
             let data = r.get_ref(1)?.as_blob()?;
             if let Packet::Item(record) = serde_json::from_slice(data)?
-                && let Some(mut view) =
-                    View::from_record(r.get(0)?, &joined.room.id, &joined.author, record)
+                && let Some(mut view) = View::from_record(r.get(0)?, &joined.author, record)
             {
                 view.mine |= r.get::<_, bool>(2)?;
                 visible.push(view);
@@ -378,7 +423,13 @@ impl Model {
             "send" | "retract" => {
                 let j = self.joined.as_ref().context("部屋に入ってください")?;
                 let record = if op == "send" {
-                    Record::new(&j.key, &j.room.id, time, field(&data, "text")?)?
+                    let text = field(&data, "text")?;
+                    match &self.identity {
+                        Some((name, trip)) => {
+                            Record::named(&j.key, &j.room.id, time, text, name, trip.as_ref())?
+                        }
+                        None => Record::new(&j.key, &j.room.id, time, text)?,
+                    }
                 } else {
                     let id = field(&data, "id")?;
                     ensure!(is_hex(id, 64), "不正な発言IDです");
@@ -426,7 +477,7 @@ impl Model {
             &mut self.volatile
         };
         let tx = db.transaction()?;
-        // Save only the per-post authorization locally, never a long-lived signing key.
+        // Retain only a per-post withdrawal receipt, never the room signing key.
         let receipt = (j.room.history && !rec.dead() && rec.author == j.author).then(|| {
             let proof = digest("engawa/v1/withdraw", &[id.as_bytes()]);
             hex::encode(j.key.sign(proof.as_bytes()).to_bytes())
@@ -461,7 +512,7 @@ impl Model {
         }
         if rec.dead() {
             j.visible.retain(|v| v.id != id);
-        } else if let Some(v) = View::from_record(id, room, &j.author, rec) {
+        } else if let Some(v) = View::from_record(id, &j.author, rec) {
             match j
                 .visible
                 .binary_search_by(|o| (o.stamp, &o.id).cmp(&(v.stamp, &v.id)))

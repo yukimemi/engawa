@@ -66,6 +66,11 @@ fn js(err: impl std::fmt::Display) -> JsError {
 }
 
 #[wasm_bindgen]
+pub fn valid_handle(handle: &str) -> bool {
+    protocol::valid_handle(handle)
+}
+
+#[wasm_bindgen]
 pub fn validate_invite(json: &str) -> Result<(), JsError> {
     Invite::parse(json).map(drop).map_err(js)
 }
@@ -120,7 +125,11 @@ impl Drop for AbortListener {
 }
 
 enum Action {
-    Send(String),
+    Send {
+        text: String,
+        handle: Option<String>,
+        trip: bool,
+    },
     Retract(String),
     Enter(TopicId),
     Create(String, bool),
@@ -157,11 +166,20 @@ impl Guest {
 
 #[wasm_bindgen]
 impl Guest {
-    pub async fn send(&self, text: String) -> Result<(), JsError> {
+    pub async fn send(
+        &self,
+        text: String,
+        handle: Option<String>,
+        trip: Option<bool>,
+    ) -> Result<(), JsError> {
         if text.len() > 1024 {
             return Err(js("本文は1024バイト以内で入力してください"));
         }
-        self.command(Action::Send(text)).await
+        let trip = trip.unwrap_or(false);
+        if handle.as_deref().is_some_and(|name| !valid_handle(name)) || (trip && handle.is_none()) {
+            return Err(js("有効な投稿名を指定してください"));
+        }
+        self.command(Action::Send { text, handle, trip }).await
     }
 
     pub async fn retract(&self, id: String) -> Result<(), JsError> {
@@ -213,8 +231,13 @@ impl Lobby {
         self.guest.command(Action::Leave).await
     }
 
-    pub async fn send(&self, text: String) -> Result<(), JsError> {
-        self.guest.send(text).await
+    pub async fn send(
+        &self,
+        text: String,
+        handle: Option<String>,
+        trip: Option<bool>,
+    ) -> Result<(), JsError> {
+        self.guest.send(text, handle, trip).await
     }
 
     pub async fn retract(&self, id: String) -> Result<(), JsError> {

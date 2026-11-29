@@ -122,6 +122,7 @@ pub struct Session {
     relay: Option<RelayUrl>,
     sequence: u64,
     scope: Scope,
+    trip_key: Option<SigningKey>,
     lobby: Option<LobbyState>,
     room: Option<Joined>,
     last_hello: time::Instant,
@@ -205,6 +206,7 @@ impl Session {
             relay: None,
             sequence: 0,
             scope,
+            trip_key: None,
             lobby: None,
             room: None,
             last_hello: time::Instant::now(),
@@ -430,7 +432,19 @@ impl Session {
                 }
                 return Ok(false);
             }
-            Action::Send(text) => self.writable()?.post(&text, t)?,
+            Action::Send { text, handle, trip } => {
+                let key = if trip {
+                    if self.trip_key.is_none() {
+                        let veranda = self.scope.scope_id();
+                        self.trip_key =
+                            Some(storage::trip_key(veranda.as_deref().unwrap_or("public")).await?);
+                    }
+                    self.trip_key.as_ref()
+                } else {
+                    None
+                };
+                self.writable()?.post(&text, t, handle.as_deref(), key)?
+            }
             Action::Retract(id) => self.writable()?.retract(&id, t)?,
         };
         let r = self.room.as_mut().expect("writable room");

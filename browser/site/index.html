@@ -37,6 +37,8 @@
     #rooms { list-style: none; margin: 0; padding: 0; } #rooms button { display: grid; width: 100%; gap: .15rem; text-align: start; overflow-wrap: anywhere; margin: .4rem 0; }
     details { margin-top: 1rem; border-top: 1px solid var(--line); padding-top: .75rem; } summary { cursor: pointer; }
     input, select { width: 100%; min-height: 44px; padding: .45rem; margin: .2rem 0 .65rem; }
+    #trip { width: auto; min-height: auto; margin: 0 .45rem 0 0; } #messages small, #posting-as { overflow-wrap: anywhere; }
+    .mine { margin-inline-start: .5rem; padding: .1rem .45rem; border-radius: .4rem; background: var(--accent); color: var(--on-accent); font-size: .75rem; }
   </style>
 </head>
 <body>
@@ -103,6 +105,17 @@
       <h2 id="messages-title">この端末に届いた発言</h2>
       <ol id="messages" aria-label="発言一覧" tabindex="0"></ol>
       <p id="empty" class="muted">まだ発言は届いていません。</p>
+      <details id="identity-settings"><summary>投稿名：<bdi id="posting-as">名無しさん</bdi>（変更）</summary>
+        <form id="identity-form" autocomplete="off">
+          <label for="handle">固定ハンドル（48バイト以内・空欄で匿名）</label>
+          <input id="handle" maxlength="48" dir="auto" spellcheck="false" placeholder="名無しさん">
+          <label><input id="trip" type="checkbox" disabled>縁側ごとのトリップを付ける</label>
+          <p class="muted">名前だけなら誰でも名乗れます。トリップを付けると、同じ縁側の別の部屋でも、このブラウザーからの投稿だと見分けられます。別の縁側では印が変わります。</p>
+          <p class="muted">保存した設定はこのブラウザーのすべての縁側で、次の投稿から使われます。過去の投稿名は変わりません。</p>
+          <button id="save-identity" type="submit">投稿名を保存</button>
+          <p id="identity-status" role="status"></p>
+        </form>
+      </details>
       <form id="compose" autocomplete="off">
         <label for="draft">発言を書く</label>
         <textarea id="draft" rows="3" maxlength="1024" spellcheck="false" required></textarea>

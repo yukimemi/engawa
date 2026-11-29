@@ -15,6 +15,8 @@ $('public-title').textContent = publicVeranda.label;
 const pageKey = crypto.getRandomValues(new Uint32Array(2)).join('-');
 let viewUrl = location.href, routeRequest = 0;
 let pickerRevision = 0, pickerBusy = false, pendingClose;
+const identityKey = 'engawa.posting-identity.v1';
+let postingHandle = '', postingTrip = false;
 
 function label(node, value) {
   if (node.textContent !== value) node.textContent = value;
@@ -24,6 +26,57 @@ function error(message = '') {
   label($('error'), message);
   $('error').hidden = !message;
 }
+
+function showIdentity(handle, trip) {
+  postingHandle = handle;
+  postingTrip = trip;
+  $('handle').value = handle;
+  $('handle').setCustomValidity('');
+  $('trip').disabled = !handle;
+  $('trip').checked = trip;
+  label($('posting-as'), handle ? `${handle}${trip ? ' · トリップあり' : ''}` : '名無しさん');
+}
+
+function loadIdentity() {
+  try {
+    const value = JSON.parse(localStorage.getItem(identityKey));
+    if (value !== null && (typeof value?.handle !== 'string' || typeof value.trip !== 'boolean' ||
+        !invite.module.valid_handle(value.handle))) throw new Error();
+    showIdentity(value?.handle ?? '', value?.trip ?? false);
+    label($('identity-status'), '');
+  } catch {
+    showIdentity('', false);
+    label($('identity-status'), '保存した投稿名を読み込めません。設定を保存し直すまでは匿名で投稿します。');
+  }
+}
+
+$('handle').oninput = () => {
+  $('handle').setCustomValidity('');
+  $('trip').disabled = !$('handle').value.trim();
+  if ($('trip').disabled) $('trip').checked = false;
+  label($('identity-status'), '');
+};
+$('identity-form').onsubmit = event => {
+  event.preventDefault();
+  const handle = $('handle').value, trip = !!handle && $('trip').checked;
+  if (handle && !invite.module.valid_handle(handle)) {
+    $('handle').setCustomValidity('48バイト以内で、前後の空白や制御文字、◆ などの記号を含まない名前を入力してください。');
+    $('handle').reportValidity();
+    return;
+  }
+  try {
+    if (handle) localStorage.setItem(identityKey, JSON.stringify({handle, trip}));
+    else localStorage.removeItem(identityKey);
+  } catch {
+    label($('identity-status'), '設定を保存できませんでした。サイトデータの保存を許可してください。');
+    return;
+  }
+  showIdentity(handle, trip);
+  label($('identity-status'), '保存しました。次の投稿から適用します。');
+};
+window.addEventListener('storage', e => {
+  if (invite && (e.key === identityKey || e.key === null)) loadIdentity();
+});
 
 function parseInviteUrl(url) {
   const hash = url.hash;
@@ -153,6 +206,7 @@ function setView(source, root = false) {
   hidePicker();
   viewUrl = location.href;
   invite = source;
+  if (invite) loadIdentity();
   if (invite?.external) {
     const {veranda, name, history} = invite.data;
     label($('invite-target'), `${veranda ?? publicVeranda.label} / ${invite.direct ? '#' + name : '部屋一覧'}`);
@@ -413,12 +467,15 @@ function renderMessages(records) {
       const owner = session;
       b.onclick = () => { if (owner === session && node.isConnected) mutate(s => s.guest.retract(m.id)); };
       const text = document.createElement('p'); text.dir = 'auto';
-      node.append(document.createElement('small'), b, text);
+      const author = document.createElement('small'); author.dir = 'auto';
+      const mine = document.createElement('span'); mine.className = 'mine'; mine.textContent = '自分';
+      node.append(author, mine, b, text);
     }
     nodes.delete(m.id);
-    label(node.children[0], m.mine ? '自分' : (m.author || '匿名'));
+    label(node.children[0], m.author);
     node.children[1].hidden = !m.mine;
-    label(node.children[2], m.text);
+    node.children[2].hidden = !m.mine;
+    label(node.children[3], m.text);
     if (node !== next) list.insertBefore(node, next);
     next = node.nextElementSibling;
   }
@@ -617,7 +674,7 @@ $('compose').onsubmit = e => {
   e.preventDefault();
   if ($('send').disabled) return;
   const text = $('draft').value;
-  mutate(s => s.guest.send(text), () => { if ($('draft').value === text) $('draft').value = ''; });
+  mutate(s => s.guest.send(text, postingHandle || undefined, postingTrip), () => { if ($('draft').value === text) $('draft').value = ''; });
 };
 window.addEventListener('popstate', event => {
   if (dialog.open) {

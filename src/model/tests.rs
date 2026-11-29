@@ -2,7 +2,14 @@ use super::*;
 use tempfile::tempdir;
 
 fn public_model(dir: &Path) -> Result<Model> {
-    Model::open(dir, vec![], Scope::Public, None)
+    Model::open(dir, vec![], Scope::Public, None, None)
+}
+
+fn named(trip: bool) -> Identity {
+    Identity {
+        name: "ゆき".into(),
+        trip,
+    }
 }
 
 fn enter(m: &mut Model, name: &str, history: bool) -> Result<String> {
@@ -84,6 +91,7 @@ async fn transport_failure_invalidates_even_an_already_issued_invite() -> Result
         vec![],
         Scope::from_key_hex(&key)?,
         Some("本の縁側".into()),
+        None,
     )?;
     let id = enter(&mut model, "本棚", true)?;
     model.event(Event::Subscribed(id))?;
@@ -250,7 +258,8 @@ fn ephemeral_chat_never_writes_to_profile_or_sends_history() -> Result<()> {
     let id = enter(&mut m, "ephemeral-only", false)?;
     let cmds = m.action("send", json!({"text":"ram-only-marker"}))?;
     let original = sent(cmds).pop().unwrap();
-    let author = m.state()["messages"][0]["author"].clone();
+    let author = m.joined.as_ref().unwrap().author.clone();
+    assert_eq!(m.state()["messages"][0]["author"], "名無しさん");
     assert!(m.event(Event::Ready(id.clone()))?.is_empty());
     assert!(
         m.event(Event::Room(id.clone(), Packet::Hello.encode()?))?
@@ -267,7 +276,8 @@ fn ephemeral_chat_never_writes_to_profile_or_sends_history() -> Result<()> {
     assert_eq!(m.state()["messages"], json!([]));
     enter(&mut m, "other-ephemeral", false)?;
     m.action("send", json!({"text":"same anonymous user"}))?;
-    assert_ne!(author, m.state()["messages"][0]["author"]);
+    assert_ne!(author, m.joined.as_ref().unwrap().author);
+    assert_eq!(m.state()["messages"][0]["author"], "名無しさん");
     drop(m);
     for file in std::fs::read_dir(dir.path())? {
         let bytes = std::fs::read(file?.path())?;
@@ -374,7 +384,13 @@ fn private_invites_expose_the_key_only_while_the_endpoint_is_live() -> Result<()
     let name = "yukimemi さん家の縁側";
     let key = "19".repeat(32);
     let scope = Scope::from_key_hex(&key)?;
-    let mut model = Model::open(dir.path(), vec![], scope, Some(name.into()))?;
+    let mut model = Model::open(
+        dir.path(),
+        vec![],
+        scope,
+        Some(name.into()),
+        Some(named(true)),
+    )?;
     assert_eq!(model.state()["veranda"], name);
     assert!(!model.state().to_string().contains(&key));
     let peer = "01".repeat(32);
@@ -410,6 +426,7 @@ fn private_favorites_defaults_and_adverts_use_scoped_room_ids() -> Result<()> {
         vec![public.clone(), public.clone()],
         scope.clone(),
         Some("縁側".into()),
+        None,
     )?;
     assert_eq!(model.favorites, [favorite.id.as_str()]);
     assert_eq!(model.state()["rooms"][0]["id"], favorite.id);
@@ -450,7 +467,13 @@ fn shared_data_dir_keeps_each_verandas_history_and_sync_separate() -> Result<()>
     ];
     let mut records = Vec::new();
     for (scope, name, text) in &groups {
-        let mut model = Model::open(dir.path(), vec![], scope.clone(), name.map(String::from))?;
+        let mut model = Model::open(
+            dir.path(),
+            vec![],
+            scope.clone(),
+            name.map(String::from),
+            Some(named(true)),
+        )?;
         let room = enter(&mut model, "本棚", true)?;
         assert_eq!(model.state()["messages"], json!([]));
         model.action("send", json!({"text": text}))?;
@@ -458,7 +481,9 @@ fn shared_data_dir_keeps_each_verandas_history_and_sync_separate() -> Result<()>
             .as_str()
             .unwrap()
             .to_owned();
-        records.push((room, id));
+        let author = model.state()["messages"][0]["author"].clone();
+        assert!(records.iter().all(|(_, _, other)| other != &author));
+        records.push((room, id, author));
     }
     for (index, (scope, name, text)) in groups.iter().enumerate() {
         // Renaming a veranda keeps its history; the same display name with a different
@@ -468,17 +493,20 @@ fn shared_data_dir_keeps_each_verandas_history_and_sync_separate() -> Result<()>
             vec![],
             scope.clone(),
             name.map(|_| "別の呼び名".into()),
+            Some(named(true)),
         )?;
-        let (room, _) = &records[index];
+        let (room, own_id, author) = &records[index];
         model.action("join", json!({"id": room}))?;
         let state = model.state();
         assert_eq!(state["messages"].as_array().unwrap().len(), 1);
         assert_eq!(state["messages"][0]["text"], *text);
+        assert_eq!(&state["messages"][0]["author"], author);
+        assert_eq!(state["messages"][0]["mine"], true);
         let rows: i64 = model
             .durable
             .query_row("SELECT count(*) FROM records", [], |r| r.get(0))?;
         assert_eq!(rows, 1);
-        for (other, (other_room, id)) in records.iter().enumerate() {
+        for (other, (other_room, id, _)) in records.iter().enumerate() {
             if other != index {
                 assert!(model.action("join", json!({"id": other_room})).is_err());
             }
@@ -486,6 +514,66 @@ fn shared_data_dir_keeps_each_verandas_history_and_sync_separate() -> Result<()>
             let replies = sent(model.event(Event::Room(room.clone(), need))?);
             assert_eq!(replies.len(), usize::from(other == index));
         }
+        let mark = sent(model.action("retract", json!({"id": own_id}))?)
+            .pop()
+            .unwrap();
+        let Packet::Item(receipt) = serde_json::from_slice(&mark)? else {
+            panic!("expected withdrawal receipt");
+        };
+        assert_eq!(&receipt.id(room), own_id);
+        assert!(receipt.verified(room, now() - WEEK, now()));
+        assert!(receipt.dead() && receipt.display_author().is_none());
+        let wire = std::str::from_utf8(&mark)?;
+        assert!(!wire.contains("ゆき") && !wire.contains("\"trip\""));
+        assert_eq!(model.state()["messages"], json!([]));
+        enter(&mut model, "ライブ", false)?;
+        model.action("send", json!({"text": "別の部屋"}))?;
+        assert_eq!(&model.state()["messages"][0]["author"], author);
+    }
+    Ok(())
+}
+
+#[test]
+fn identity_posts_display_for_peers_and_only_trip_creates_a_key() -> Result<()> {
+    let a = tempdir()?;
+    let b = tempdir()?;
+    let mut peer = public_model(b.path())?;
+    let mut stored = false;
+    for identity in [None, Some(named(false)), Some(named(true)), None] {
+        let trip = identity.as_ref().is_some_and(|i| i.trip);
+        let expected = if identity.is_some() {
+            "ゆき"
+        } else {
+            "名無しさん"
+        };
+        let mut model = Model::open(a.path(), vec![], Scope::Public, None, identity)?;
+        let room = enter(&mut peer, "ライブ", false)?;
+        enter(&mut model, "ライブ", false)?;
+        let packet = sent(model.action("send", json!({"text": "テスト"}))?)
+            .pop()
+            .unwrap();
+        let state = model.state();
+        let post = &state["messages"][0];
+        if trip {
+            let tag = post["author"]
+                .as_str()
+                .unwrap()
+                .strip_prefix("ゆき ◆")
+                .unwrap();
+            assert!(is_hex(tag, 16));
+        } else {
+            assert_eq!(post["author"], expected);
+        }
+        assert_eq!(post["mine"], true);
+        peer.event(Event::Room(room, packet))?;
+        let state = peer.state();
+        let copy = &state["messages"][0];
+        assert_eq!(copy["author"], post["author"]);
+        assert_eq!(copy["mine"], false);
+        assert!(peer.action("retract", json!({"id": post["id"]})).is_err());
+        peer.action("leave", Value::Null)?;
+        stored |= trip;
+        assert_eq!(model.durable.table_exists(None, "trip_key")?, stored);
     }
     Ok(())
 }

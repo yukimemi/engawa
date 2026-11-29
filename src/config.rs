@@ -4,7 +4,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Deserializer, Serialize};
 use teravars::{Engine, discover_config_files, load_merged, system_context};
 
-use crate::protocol::Room;
+use crate::protocol::{Room, valid_handle};
 use crate::scope::Scope;
 
 #[derive(Deserialize, Serialize)]
@@ -46,12 +46,21 @@ impl Veranda {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Identity {
+    pub name: String,
+    #[serde(default)]
+    pub trip: bool,
+}
+
+#[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct Config {
     pub auto_update: bool,
     pub data_dir: Option<PathBuf>,
     pub invite_base: String,
     pub veranda: Option<Veranda>,
+    pub identity: Option<Identity>,
     #[serde(deserialize_with = "favorites")]
     pub favorites: Vec<Room>,
 }
@@ -63,6 +72,7 @@ impl Default for Config {
             data_dir: None,
             invite_base: "https://yukimemi.github.io/engawa/".into(),
             veranda: None,
+            identity: None,
             favorites: Vec::new(),
         }
     }
@@ -132,6 +142,12 @@ impl Config {
                 base.display()
             )
         })?;
+        if let Some(identity) = &cfg.identity {
+            ensure!(
+                valid_handle(&identity.name),
+                "invalid identity.name: use 1–48 UTF-8 bytes without surrounding whitespace, controls or a trip marker"
+            );
+        }
         if let Some(dir) = &mut cfg.data_dir {
             ensure!(
                 !dir.as_os_str().is_empty(),
@@ -169,6 +185,29 @@ mod tests {
         let base = Config::load(Some(&dir.join("config.toml")))?;
         assert_eq!(base.data_dir.unwrap(), dir.join("old"));
         assert!(base.auto_update);
+        Ok(())
+    }
+
+    #[test]
+    fn identity_requires_a_valid_name_and_opts_in_to_trip() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        assert!(Config::load(Some(dir.path()))?.identity.is_none());
+        let path = dir.path().join("config.toml");
+        for (settings, trip) in [("", false), ("trip = true", true)] {
+            std::fs::write(&path, format!("[identity]\nname = 'ゆき'\n{settings}"))?;
+            let identity = Config::load(Some(&path))?.identity.unwrap();
+            assert_eq!(identity.name, "ゆき");
+            assert_eq!(identity.trip, trip);
+        }
+        for settings in [
+            "trip = true",
+            "name = ''",
+            "name = ' ゆき'",
+            "name = '◆1234'",
+        ] {
+            std::fs::write(&path, format!("[identity]\n{settings}"))?;
+            assert!(Config::load(Some(&path)).is_err());
+        }
         Ok(())
     }
 }

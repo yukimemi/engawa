@@ -2,6 +2,8 @@
 
 use anyhow::{Result, ensure};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use icu_properties::props::{DefaultIgnorableCodePoint, GeneralCategory};
+use icu_properties::{CodePointMapData, CodePointSetData};
 use serde::{Deserialize, Serialize};
 
 pub(crate) const WEEK: i64 = 7 * 24 * 60 * 60 * 1000;
@@ -119,10 +121,32 @@ impl Room {
 }
 
 #[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Identity {
+    name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    trip: Option<Trip>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Trip {
+    key: String,
+    signature: String,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Body {
-    Message { nonce: String, text: String },
-    Withdrawal { signature: String },
+    Message {
+        nonce: String,
+        text: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        identity: Option<Identity>,
+    },
+    Withdrawal {
+        signature: String,
+    },
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -133,6 +157,39 @@ pub(crate) struct Record {
     // The original post signature identifies it even when its nonce and text are erased.
     pub reference: String,
     pub body: Body,
+}
+
+pub(crate) fn valid_handle(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 48
+        && name.trim() == name
+        && name.chars().all(|c| {
+            !matches!(
+                c,
+                '◆' | '◇' | '♦' | '♢' | '⬥' | '⬩' | '🔶' | '🔷' | '🔸' | '🔹' | '\u{2800}'
+            ) && !CodePointSetData::new::<DefaultIgnorableCodePoint>().contains(c)
+                && !matches!(
+                    CodePointMapData::<GeneralCategory>::new().get(c),
+                    GeneralCategory::Control
+                        | GeneralCategory::Format
+                        | GeneralCategory::LineSeparator
+                        | GeneralCategory::ParagraphSeparator
+                )
+        })
+}
+
+fn verify_signature(key: &str, sig: &str, data: blake3::Hash) -> bool {
+    if !is_hex(key, 64) || !is_hex(sig, 128) {
+        return false;
+    }
+    let mut key_bytes = [0; 32];
+    let mut sig_bytes = [0; 64];
+    hex::decode_to_slice(key, &mut key_bytes).is_ok()
+        && hex::decode_to_slice(sig, &mut sig_bytes).is_ok()
+        && VerifyingKey::from_bytes(&key_bytes).is_ok_and(|k| {
+            k.verify_strict(data.as_bytes(), &Signature::from_bytes(&sig_bytes))
+                .is_ok()
+        })
 }
 
 fn valid_text(text: &str) -> bool {
@@ -156,7 +213,64 @@ impl Record {
         )
     }
 
+    fn named_digest(
+        room: &str,
+        stamp: i64,
+        nonce: &str,
+        text: &str,
+        author: &str,
+        name: &str,
+        trip_key: &str,
+    ) -> blake3::Hash {
+        digest(
+            "engawa/v1/named-post",
+            &[
+                room.as_bytes(),
+                &stamp.to_be_bytes(),
+                nonce.as_bytes(),
+                text.as_bytes(),
+                author.as_bytes(),
+                name.as_bytes(),
+                trip_key.as_bytes(),
+            ],
+        )
+    }
+
+    fn trip_proof(post: blake3::Hash) -> blake3::Hash {
+        digest("engawa/v1/trip-proof", &[post.as_bytes()])
+    }
+
+    // Commit the room author's reference to the exact trip proof (or its absence).
+    fn named_reference(post: blake3::Hash, signature: &str) -> blake3::Hash {
+        digest(
+            "engawa/v1/named-reference",
+            &[post.as_bytes(), signature.as_bytes()],
+        )
+    }
+
     pub(crate) fn new(key: &SigningKey, room: &str, stamp: i64, text: &str) -> Result<Self> {
+        Self::post(key, room, stamp, text, None)
+    }
+
+    pub(crate) fn named(
+        key: &SigningKey,
+        room: &str,
+        stamp: i64,
+        text: &str,
+        name: &str,
+        trip: Option<&SigningKey>,
+    ) -> Result<Self> {
+        ensure!(valid_handle(name), "コテハンに使えない名前です");
+        Self::post(key, room, stamp, text, Some((name, trip)))
+    }
+
+    fn post(
+        key: &SigningKey,
+        room: &str,
+        stamp: i64,
+        text: &str,
+        identity: Option<(&str, Option<&SigningKey>)>,
+    ) -> Result<Self> {
         ensure!(
             valid_text(text),
             "本文は空白だけにせず、1024バイト以内で入力してください"
@@ -164,15 +278,55 @@ impl Record {
         let mut nonce = [0u8; 16];
         getrandom::fill(&mut nonce)?;
         let nonce = hex::encode(nonce);
-        let message = Self::post_digest(room, stamp, &nonce, text);
+        let author = hex::encode(key.verifying_key().to_bytes());
+        let (message, identity) = if let Some((name, trip)) = identity {
+            let trip_key =
+                trip.map_or_else(String::new, |k| hex::encode(k.verifying_key().to_bytes()));
+            let post = Self::named_digest(room, stamp, &nonce, text, &author, name, &trip_key);
+            let trip = trip.map(|k| Trip {
+                key: trip_key,
+                signature: hex::encode(k.sign(Self::trip_proof(post).as_bytes()).to_bytes()),
+            });
+            let reference = Self::named_reference(
+                post,
+                trip.as_ref().map_or("", |trip| trip.signature.as_str()),
+            );
+            (
+                reference,
+                Some(Identity {
+                    name: name.into(),
+                    trip,
+                }),
+            )
+        } else {
+            (Self::post_digest(room, stamp, &nonce, text), None)
+        };
         Ok(Self {
-            author: hex::encode(key.verifying_key().to_bytes()),
+            author,
             stamp,
             reference: hex::encode(key.sign(message.as_bytes()).to_bytes()),
             body: Body::Message {
                 nonce,
                 text: text.into(),
+                identity,
             },
+        })
+    }
+
+    pub(crate) fn display_author(&self) -> Option<String> {
+        let Body::Message {
+            identity: Some(identity),
+            ..
+        } = &self.body
+        else {
+            return None;
+        };
+        Some(match &identity.trip {
+            None => identity.name.clone(),
+            Some(trip) => {
+                let hash = digest("engawa/v1/trip-fingerprint", &[trip.key.as_bytes()]).to_hex();
+                format!("{} ◆{}", identity.name, &hash.as_str()[..16])
+            }
         })
     }
 
@@ -207,36 +361,50 @@ impl Record {
     }
 
     pub(crate) fn verified(&self, room: &str, oldest: i64, time: i64) -> bool {
-        if self.stamp <= oldest
-            || self.stamp > time + SKEW
-            || !is_hex(&self.author, 64)
-            || !is_hex(&self.reference, 128)
-        {
+        if self.stamp <= oldest || self.stamp > time + SKEW {
             return false;
         }
-        let mut author = [0; 32];
-        if hex::decode_to_slice(&self.author, &mut author).is_err() {
-            return false;
-        }
-        let Ok(key) = VerifyingKey::from_bytes(&author) else {
-            return false;
-        };
         let (sig, data) = match &self.body {
-            Body::Message { nonce, text } if valid_text(text) && is_hex(nonce, 32) => (
-                &self.reference,
-                Self::post_digest(room, self.stamp, nonce, text),
-            ),
-            Body::Withdrawal { signature } if is_hex(signature, 128) => (
+            Body::Message {
+                nonce,
+                text,
+                identity,
+            } if valid_text(text) && is_hex(nonce, 32) => {
+                let data = if let Some(identity) = identity {
+                    if !valid_handle(&identity.name) {
+                        return false;
+                    }
+                    let trip_key = identity.trip.as_ref().map_or("", |trip| trip.key.as_str());
+                    let post = Self::named_digest(
+                        room,
+                        self.stamp,
+                        nonce,
+                        text,
+                        &self.author,
+                        &identity.name,
+                        trip_key,
+                    );
+                    let signature = if let Some(trip) = &identity.trip {
+                        if !verify_signature(&trip.key, &trip.signature, Self::trip_proof(post)) {
+                            return false;
+                        }
+                        trip.signature.as_str()
+                    } else {
+                        ""
+                    };
+                    Self::named_reference(post, signature)
+                } else {
+                    Self::post_digest(room, self.stamp, nonce, text)
+                };
+                (&self.reference, data)
+            }
+            Body::Withdrawal { signature } if is_hex(&self.reference, 128) => (
                 signature,
                 digest("engawa/v1/withdraw", &[self.id(room).as_bytes()]),
             ),
             _ => return false,
         };
-        let mut signature = [0; 64];
-        hex::decode_to_slice(sig, &mut signature).is_ok()
-            && key
-                .verify_strict(data.as_bytes(), &Signature::from_bytes(&signature))
-                .is_ok()
+        verify_signature(&self.author, sig, data)
     }
 }
 
@@ -254,5 +422,212 @@ impl Packet {
         let bytes = serde_json::to_vec(self)?;
         ensure!(bytes.len() <= FRAME, "パケットが大きすぎます");
         Ok(bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    #[test]
+    fn handle_validation_bounds_bytes_and_reserves_trip_display() {
+        for name in ["ゆき", "Alice 2", "e\u{0301}", &"猫".repeat(16)] {
+            assert!(valid_handle(name), "{name:?}");
+        }
+        for name in [
+            "",
+            " ",
+            " bob",
+            "a　",
+            "a\tb",
+            "a\nb",
+            "a\u{2028}b",
+            "a\u{202e}b",
+            "a\u{2066}b",
+            "a\u{200b}b",
+            "a\u{0600}b",
+            "a\u{fe0f}",
+            "a\u{e0100}",
+            "a ◆0000000000000000",
+            "a ♦0000000000000000",
+            &"猫".repeat(17),
+        ] {
+            assert!(!valid_handle(name), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn anonymous_wire_remains_v1_and_named_withdrawal_erases_identity() -> Result<()> {
+        let key = SigningKey::from_bytes(&[1; 32]);
+        let author = hex::encode(key.verifying_key().to_bytes());
+        let nonce = "12".repeat(16);
+        let stamp: i64 = 10;
+        let post = digest(
+            "engawa/v1/post",
+            &[b"room", &stamp.to_be_bytes(), nonce.as_bytes(), b"text"],
+        );
+        let wire = json!({
+            "author": author,
+            "stamp": stamp,
+            "reference": hex::encode(key.sign(post.as_bytes()).to_bytes()),
+            "body": {"message": {"nonce": nonce, "text": "text"}}
+        });
+        let record: Record = serde_json::from_value(wire.clone())?;
+        assert!(record.verified("room", 0, stamp));
+        assert_eq!(record.display_author(), None);
+        assert_eq!(serde_json::to_value(&record)?, wire);
+        let fresh = Record::new(&key, "room", stamp, "text")?;
+        assert!(
+            serde_json::to_value(fresh)?["body"]["message"]
+                .get("identity")
+                .is_none()
+        );
+
+        let trip = SigningKey::from_bytes(&[2; 32]);
+        let mut named = Record::named(&key, "room", stamp, "text", "ゆき", Some(&trip))?;
+        let id = named.id("room");
+        assert!(named.erase(&trip, "room").is_err());
+        named.erase(&key, "room")?;
+        assert_eq!(id, named.id("room"));
+        assert_eq!(named.display_author(), None);
+        let withdrawal = serde_json::to_value(&named)?;
+        assert_eq!(
+            withdrawal["body"]["withdrawal"].as_object().unwrap().len(),
+            1
+        );
+        assert!(named.verified("room", 0, stamp));
+        Ok(())
+    }
+
+    #[test]
+    fn trip_label_follows_trip_key_not_room_author_or_nonce() -> Result<()> {
+        let key = SigningKey::from_bytes(&[1; 32]);
+        let trip = SigningKey::from_bytes(&[2; 32]);
+        let other = SigningKey::from_bytes(&[3; 32]);
+        let a = Record::named(&key, "a", 10, "first", "ゆき", Some(&trip))?;
+        let b = Record::named(&other, "b", 20, "second", "ゆき", Some(&trip))?;
+        let c = Record::named(&key, "a", 10, "first", "ゆき", Some(&other))?;
+        let plain = Record::named(&key, "a", 10, "first", "ゆき", None)?;
+        assert!(a.verified("a", 0, 10));
+        assert!(b.verified("b", 0, 20));
+        assert!(c.verified("a", 0, 10));
+        assert!(plain.verified("a", 0, 10));
+        let label = a.display_author().unwrap();
+        assert!(is_hex(label.strip_prefix("ゆき ◆").unwrap(), 16));
+        assert_eq!(b.display_author().as_ref(), Some(&label));
+        assert_ne!(c.display_author().as_ref(), Some(&label));
+        assert_eq!(plain.display_author().as_deref(), Some("ゆき"));
+        let largest = Record::named(
+            &key,
+            "a",
+            10,
+            &"\"".repeat(1024),
+            &"\\".repeat(48),
+            Some(&trip),
+        )?;
+        Packet::Item(largest).encode()?;
+        Ok(())
+    }
+
+    #[test]
+    fn author_signature_prevents_adding_or_stripping_identity() -> Result<()> {
+        let key = SigningKey::from_bytes(&[1; 32]);
+        let trip = SigningKey::from_bytes(&[2; 32]);
+        let named = Record::named(&key, "a", 10, "text", "ゆき", Some(&trip))?;
+        let plain = Record::named(&key, "a", 10, "text", "ゆき", None)?;
+        let anonymous = Record::new(&key, "a", 10, "text")?;
+        let (mut named, mut plain, mut anon) = (
+            serde_json::to_value(named)?,
+            serde_json::to_value(plain)?,
+            serde_json::to_value(anonymous)?,
+        );
+        let message = &mut named["body"]["message"];
+        let identity = message.as_object_mut().unwrap().remove("identity").unwrap();
+        anon["body"]["message"]["identity"] = identity.clone();
+        plain["body"]["message"]["identity"]["trip"] = identity["trip"].clone();
+        let mut stripped = named.clone();
+        stripped["body"]["message"]["identity"] = json!({"name": "ゆき"});
+        for wire in [named, stripped, plain, anon] {
+            assert!(!serde_json::from_value::<Record>(wire)?.verified("a", 0, 10));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn trip_proof_cannot_be_transplanted_even_with_a_fresh_author_signature() -> Result<()> {
+        let key = SigningKey::from_bytes(&[1; 32]);
+        let trip = SigningKey::from_bytes(&[2; 32]);
+        let other = SigningKey::from_bytes(&[3; 32]);
+        let record = Record::named(&key, "a", 10, "text", "ゆき", Some(&trip))?;
+        let original = serde_json::to_value(record)?;
+        for (field, value) in [
+            ("room", json!("b")),
+            ("/stamp", json!(11)),
+            (
+                "/author",
+                json!(hex::encode(other.verifying_key().to_bytes())),
+            ),
+            ("/body/message/nonce", json!("ab".repeat(16))),
+            ("/body/message/text", json!("changed")),
+            ("/body/message/identity/name", json!("other")),
+            (
+                "/body/message/identity/trip/key",
+                json!(hex::encode(other.verifying_key().to_bytes())),
+            ),
+            (
+                "/body/message/identity/trip/signature",
+                json!("00".repeat(64)),
+            ),
+        ] {
+            let mut wire = original.clone();
+            let room = if field == "room" { "b" } else { "a" };
+            if field != "room" {
+                *wire.pointer_mut(field).unwrap() = value;
+            }
+            let signer = if field == "/author" { &other } else { &key };
+            let message = &wire["body"]["message"];
+            let identity = &message["identity"];
+            let post = Record::named_digest(
+                room,
+                wire["stamp"].as_i64().unwrap(),
+                message["nonce"].as_str().unwrap(),
+                message["text"].as_str().unwrap(),
+                wire["author"].as_str().unwrap(),
+                identity["name"].as_str().unwrap(),
+                identity["trip"]["key"].as_str().unwrap(),
+            );
+            let reference =
+                Record::named_reference(post, identity["trip"]["signature"].as_str().unwrap());
+            wire["reference"] =
+                Value::String(hex::encode(signer.sign(reference.as_bytes()).to_bytes()));
+            assert!(
+                !serde_json::from_value::<Record>(wire)?.verified(room, 0, 11),
+                "{field}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn correctly_signed_post_with_forged_display_marker_is_rejected_on_receipt() -> Result<()> {
+        let key = SigningKey::from_bytes(&[1; 32]);
+        let fake = "ゆき ◆1234567890abcdef";
+        assert!(Record::named(&key, "room", 10, "text", fake, None).is_err());
+        let mut record = Record::named(&key, "room", 10, "text", "ゆき", None)?;
+        let Body::Message {
+            nonce,
+            text,
+            identity: Some(identity),
+        } = &mut record.body
+        else {
+            unreachable!()
+        };
+        identity.name = fake.into();
+        let post = Record::named_digest("room", 10, nonce, text, &record.author, fake, "");
+        let reference = Record::named_reference(post, "");
+        record.reference = hex::encode(key.sign(reference.as_bytes()).to_bytes());
+        assert!(!record.verified("room", 0, 10));
+        Ok(())
     }
 }

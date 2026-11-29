@@ -7,6 +7,7 @@ from contextlib import ExitStack
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+import re
 import threading
 from urllib.parse import urlsplit, parse_qs
 
@@ -171,9 +172,17 @@ def run(base):
         expect(home.locator('#messages li')).to_have_count(0)
         back.click()
         enter(home, '雑談')
+        home.locator('#identity-settings > summary').click()
+        home.locator('#handle').fill('すずめ')
+        home.locator('#trip').check()
+        home.locator('#save-identity').click()
         retained = 'この庭だけに残る話'
         post(home, retained)
         expect(home.locator('#messages')).to_contain_text(retained)
+        trip = re.compile(r'^すずめ ◆[0-9a-f]{16}$')
+        author = home.locator('#messages li').filter(has_text=retained).locator('small')
+        expect(author).to_have_text(trip)
+        garden_mark = author.inner_text()
         expect(back).to_have_text('← 部屋一覧')
         expect(home.locator('#live-exit-note')).to_be_hidden()
         back.click()
@@ -187,6 +196,10 @@ def run(base):
         expect(home.locator('#directory')).to_be_visible(timeout=60000)
         enter(home, '雑談')
         expect(home.locator('#messages li')).to_have_count(0)
+        post(home, '別の縁側での署名')
+        sea_author = home.locator('#messages li').filter(has_text='別の縁側での署名').locator('small')
+        expect(sea_author).to_have_text(trip)
+        assert sea_author.inner_text() != garden_mark
         home.goto('about:blank'); home.goto(base)
         select(home, 'うちの庭')
         home.locator('#share-veranda').click()
@@ -197,11 +210,24 @@ def run(base):
         enter(friend, '雑談')
         post(home, '同じ招待先で再開')
         expect(friend.locator('#messages')).to_contain_text('同じ招待先で再開', timeout=30000)
+        verified = friend.locator('#messages li').filter(has_text='同じ招待先で再開').locator('small')
+        expect(verified).to_have_text(garden_mark)
+        home.locator('#identity-settings > summary').click()
+        home.locator('#handle').fill('')
+        expect(home.locator('#trip')).to_be_disabled()
+        home.locator('#save-identity').click()
+        post(home, '名乗らずに投稿')
+        anon = friend.locator('#messages li').filter(has_text='名乗らずに投稿').locator('small')
+        expect(anon).to_have_text('名無しさん', timeout=30000)
+        expect(verified).to_have_text(garden_mark)
+        friend.bring_to_front()
         open_picker(friend)
         friend.once('dialog', lambda d: d.accept())
         row(friend, '庭の縁側').locator('[data-action=forget]').click()
         expect(unsaved).to_contain_text('未保存')
         friend.locator('#close-picker').click()
+        expect(friend.locator('#picker-dialog')).to_be_hidden()
+        expect(friend.locator('#room-name')).to_have_text('#雑談')
         post(friend, '忘れても退室しない')
         expect(home.locator('#messages')).to_contain_text('忘れても退室しない', timeout=30000)
         friend.locator('#session-menu > summary').click()
