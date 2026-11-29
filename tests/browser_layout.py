@@ -71,8 +71,9 @@ def run():
             expect(draft).to_be_focused()
             if width >= 768:
                 expect(loc('#send')).to_be_in_viewport()
-        for i in range(15):
-            text = f'{i}: ' + '\n'.join(['long history line'] * 5)
+        # Overflow the panel without hitting the five-post flood limit.
+        for i in range(4):
+            text = f'{i}: ' + '\n'.join(['long history line'] * 20)
             draft.fill(text)
             draft.press('Control+Enter')
             expect(loc('#messages p').last).to_have_text(text)
@@ -94,7 +95,7 @@ def run():
         enter('雑談')
         expect(draft).to_have_value('')
         assert messages.evaluate('(el) => el.scrollHeight - el.clientHeight - el.scrollTop') < 8
-        loc('#directory details summary').click()
+        loc('#create').locator('..').locator('summary').click()
         loc('#name').fill('New layout room')
         loc('#history').select_option('on')
         loc('#create button').click()

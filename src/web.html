@@ -18,6 +18,8 @@
     button, select, input, textarea { font: inherit; color: inherit; border: 1px solid var(--line); border-radius: .5rem; background: var(--panel); } button { cursor: pointer; padding: .4rem .85rem; } button:hover, button[aria-current="true"] { background: var(--wash); } :focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; } .primary { background: var(--accent); color: var(--on-accent); } .primary:hover { background: var(--accent); filter: brightness(.92); }
     .rooms button { display: grid; width: 100%; text-align: start; margin-top: .45rem; overflow-wrap: anywhere; } .rooms strong { font-size: 1rem; } label { display: block; margin-top: .6rem; font-size: .9rem; } input, select, textarea { display: block; width: 100%; padding: .5rem; margin: .2rem 0 .65rem; } textarea { resize: vertical; } details { margin-top: 1.2rem; border-top: 1px solid var(--line); padding-top: .7rem; } summary { cursor: pointer; }
     .welcome { padding-block: 3rem; } .room-head, .send-row { display: flex; align-items: center; justify-content: space-between; gap: 1rem; } .room-head > div { min-width: 0; overflow-wrap: anywhere; } .room-head > button { flex: none; } .messages { max-height: 48vh; overflow: auto; padding: 0 .35rem .35rem 0; } .messages li { border-top: 1px solid var(--line); padding: .65rem 0; } .messages p { white-space: pre-wrap; overflow-wrap: anywhere; margin: .15rem 0 0; } .retract { margin-left: .6rem; font-size: .8rem; padding: 0 .45rem; } #error { color: var(--danger); overflow-wrap: anywhere; } footer { font-size: .85rem; }
+    #room-prefs { width: min(32rem, 94vw); max-height: 85dvh; overflow: auto; color: var(--ink); } #room-prefs::backdrop { background: rgb(0 0 0 / .55); } #room-prefs p { overflow-wrap: anywhere; }
+    .rooms .room-settings { display: inline-block; width: auto; margin-top: .15rem; padding: .2rem .65rem; font-size: .85rem; } button:disabled { opacity: .6; cursor: default; }
     @media (max-width: 42rem) { main { grid-template-columns: 1fr; } header { flex-wrap: wrap; } .messages { max-height: 45vh; } }
   </style>
 </head>
@@ -28,6 +30,9 @@
       <p class="kicker">{{VERANDA|縁側}}</p><h2 id="directory-title">{{Rooms|部屋一覧}}</h2>
       <p class="muted">{{Check the history policy, then choose a room.|履歴の設定を見て、入る部屋を選んでください。}}</p>
       <ul id="rooms" class="rooms"></ul><p id="no-rooms" class="muted">{{Looking for rooms.|部屋を探しています。}}</p>
+      <details id="hidden-room-list"><summary>{{Hidden rooms on this device|この端末で非表示の部屋}}</summary>
+        <ul id="hidden-rooms" class="rooms"></ul><p id="no-hidden-rooms" class="muted">{{No muted or blocked rooms.|ミュート・ブロック中の部屋はありません。}}</p>
+      </details>
       <details><summary>{{Create a room|部屋を作る}}</summary>
         <form id="create" autocomplete="off"><label for="name">{{Room name|部屋の名前}}</label><input id="name" required spellcheck="false">
           <label for="policy">{{History (cannot be changed after creation)|履歴（作成後は変更できません）}}</label>
@@ -53,6 +58,7 @@
       <section id="chat" class="panel" hidden aria-labelledby="title">
         <div class="room-head"><div><p class="kicker">{{ENGAWA / ROOM|ENGAWA / 部屋}}</p><h1 id="title"></h1></div><button id="leave" type="button">{{Leave room|退室}}</button></div>
         <p id="description" class="muted"></p>
+        <button type="button" id="current-room-prefs" aria-haspopup="dialog">{{My display settings|自分用の表示設定}}</button>
         <details id="moderation" hidden><summary>{{My room filters|この部屋のフィルター}}</summary>
           <p>{{These rules apply only to this profile and room. Muting hides posts. Blocking also rejects new posts from that key and stops sharing its saved posts in history replies.|この端末のこの部屋だけに適用します。ミュートは非表示にします。ブロックはさらに、その鍵の新しい投稿を拒否し、保存済みの投稿も履歴として配りません。}}</p>
           <p id="filter-target" hidden><bdi id="filter-sender"></bdi>
@@ -86,6 +92,18 @@
         </form>
       </section>
     </div>
+    <dialog id="room-prefs" class="panel" aria-labelledby="pref-title">
+      <h2 id="pref-title">{{My display settings|自分用の表示設定}}</h2>
+      <p><strong>{{Official room name:|正式な部屋名：}}</strong> <bdi id="pref-official-name"></bdi><br><small>ID: <bdi id="pref-room-id"></bdi></small></p>
+      <p class="muted">{{Only this profile on this veranda is affected. Muted rooms stay available in Hidden rooms. Blocking also leaves the room and stops room traffic until you restore it. Saved posts are kept.|この縁側の、このプロフィールだけの設定です。ミュートした部屋には「非表示の部屋」から入れます。ブロックすると退室し、解除するまでその部屋の通信を止めます。保存済みの発言は消えません。}}</p>
+      <form id="pref-alias-form" autocomplete="off"><label for="pref-alias">{{My room name (blank to use the official name)|自分用の部屋名（空欄で正式名に戻す）}}</label><input id="pref-alias" dir="auto" maxlength="96" spellcheck="false"><button id="pref-save-alias" type="submit">{{Save name|表示名を保存}}</button></form>
+      <p id="pref-visibility"></p>
+      <button id="pref-mute" type="button">{{Mute room|部屋をミュート}}</button>
+      <button id="pref-block" type="button">{{Block room|部屋をブロック}}</button>
+      <button id="pref-show" type="button">{{Restore to room list|部屋一覧に戻す}}</button>
+      <p id="pref-notice" role="status"></p>
+      <button id="pref-done" type="button">{{Done|閉じる}}</button>
+    </dialog>
   </main>
   <footer><span id="visibility"></span> {{Live-only rooms and retractions cannot erase other people’s copies or screenshots.|その場だけの部屋や取り消した発言でも、相手のコピーやスクリーンショットまでは消せません。}}</footer>
   <script>
@@ -100,6 +118,11 @@
     const policy = saved => saved ? '{{History · sync up to 200 messages from the last 7 days|履歴あり · 直近7日・最大200件を同期}}' : '{{Live only · no history sync|その場だけ · 履歴同期なし}}';
     const label = (node, value) => { if (node.textContent !== value) node.textContent = value; };
     let room = null, reading = false, writing = false, version = 0, synced = false;
+    let directory = [], hiddenRooms = [], scope, prefId, aliasEdited = false;
+    const prefs = $('room-prefs');
+    const findRoom = id => directory.find(r => r.id === id) ?? hiddenRooms.find(r => r.id === id);
+    const visibilityLabel = v => v === 'blocked' ? '{{Blocked on this device|この端末でブロック中}}'
+      : v === 'muted' ? '{{Muted on this device|この端末でミュート中}}' : '{{Shown in the room list|部屋一覧に表示中}}';
     function error(message) { label($('error'), message); $('error').hidden = !message; }
     function inviteUrl(state, i, fields) {
       if (!i || typeof i.peer !== 'string' || !/^[a-f0-9]{64}$/.test(i.peer)) return '';
@@ -158,7 +181,7 @@
         $(prefix + '-controls').hidden = !link;
       };
     }
-    const setInvite = inviteControls('invite', 'invite-link', () => $('title').textContent);
+    const setInvite = inviteControls('invite', 'invite-link', () => findRoom(room)?.name ?? 'engawa');
     const setLobbyInvite = inviteControls('lobby-invite', 'lobby-invite-url', () => $('veranda-name').textContent);
     async function api(op, body) {
       const options = { method: body ? 'POST' : 'GET', headers: { Authorization: 'Bearer ' + token }, cache: 'no-store', credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer' };
@@ -188,10 +211,59 @@
     }
     function roomRow(id) {
       const li = document.createElement('li'), button = document.createElement('button');
-      button.type = 'button'; button.append(document.createElement('strong'), document.createElement('small'));
-      button.onclick = () => { if (room !== id) act('join', {id}); };
-      li.append(button); return li;
+      button.type = 'button'; button.dataset.roomId = id;
+      const title = document.createElement('strong'); title.dir = 'auto';
+      button.append(title, document.createElement('small'));
+      button.onclick = () => { if (!button.disabled && room !== id) act('join', {id}); };
+      const settings = document.createElement('button'); settings.type = 'button'; settings.className = 'room-settings';
+      settings.setAttribute('aria-haspopup', 'dialog'); label(settings, '{{My display settings|自分用の表示設定}}'); settings.onclick = () => openPrefs(id);
+      li.append(button, settings); return li;
     }
+    function updateRow(li, r) {
+      const b = li.firstElementChild;
+      li.dataset.visibility = r.visibility;
+      label(b.children[0], '#' + (r.alias || r.name));
+      label(b.children[1], policy(r.history) + (r.visibility !== 'normal' ? ' · ' + visibilityLabel(r.visibility) : r.active ? '{{ · recently active| · 最近活動あり}}' : ''));
+      b.disabled = r.visibility === 'blocked';
+      b.setAttribute('aria-current', String(room === r.id));
+    }
+    function updatePrefs(r) {
+      const focused = document.activeElement;
+      label($('pref-official-name'), r.name); label($('pref-room-id'), r.id);
+      if (!aliasEdited && $('pref-alias').value !== (r.alias ?? '')) $('pref-alias').value = r.alias ?? '';
+      label($('pref-visibility'), visibilityLabel(r.visibility));
+      $('pref-mute').hidden = r.visibility !== 'normal'; $('pref-block').hidden = r.visibility === 'blocked';
+      $('pref-show').hidden = r.visibility === 'normal';
+      if (prefs.open && focused?.hidden) $(r.visibility === 'normal' ? 'pref-mute' : 'pref-show').focus();
+    }
+    function openPrefs(id) {
+      const r = findRoom(id); if (!r) return;
+      prefId = id; aliasEdited = false; label($('pref-notice'), ''); updatePrefs(r); prefs.showModal();
+    }
+    $('current-room-prefs').onclick = () => openPrefs(room);
+    $('pref-done').onclick = () => prefs.close();
+    prefs.onclose = () => {
+      if (document.activeElement === document.body || document.activeElement?.closest('[hidden]')) {
+        const row = Array.from($('rooms').children).find(n => n.dataset.id === prefId);
+        (row?.querySelector('.room-settings') ?? $('hidden-room-list').querySelector('summary')).focus();
+      }
+      prefId = null;
+    };
+    $('pref-alias').oninput = () => { aliasEdited = true; };
+    function roomPref(action) {
+      const r = findRoom(prefId);
+      if (!prefs.open || !r) return;
+      if (action === 'block' && !confirm(`{{Block this room on this device?|この端末でこの部屋をブロックしますか？}}\n\n${r.name}\n${r.id}`)) return;
+      const value = $('pref-alias').value;
+      label($('pref-notice'), '');
+      act('room-pref', action === 'alias' ? {id: r.id, action, value} : {id: r.id, action}, () => {
+        if (!prefs.open || prefId !== r.id) return;
+        if (action === 'alias' && value === $('pref-alias').value) aliasEdited = false;
+        label($('pref-notice'), '{{Saved on this device.|この端末に保存しました。}}');
+      });
+    }
+    $('pref-alias-form').onsubmit = event => { event.preventDefault(); roomPref('alias'); };
+    for (const action of ['mute', 'block', 'show']) $('pref-' + action).onclick = () => roomPref(action);
     function messageRow(id) {
       const li = document.createElement('li'), owner = document.createElement('small'), button = document.createElement('button');
       button.type = 'button'; button.className = 'retract'; button.textContent = '{{Retract|取り消す}}'; button.onclick = () => act('retract', {id});
@@ -225,7 +297,10 @@
       });
     }
     function render(state) {
-      const changed = room !== state.room;
+      const changed = room !== state.room || scope !== state.veranda;
+      if (scope !== state.veranda) { if (prefs.open) prefs.close(); $('hidden-room-list').open = false; }
+      scope = state.veranda;
+      directory = state.rooms; hiddenRooms = state.hidden_rooms ?? [];
       if (changed) {
         $('draft').value = ''; $('filter-word').value = ''; $('moderation').open = false; $('filter-target').hidden = true;
         delete $('filter-target').dataset.sender; label($('filter-sender'), '');
@@ -237,19 +312,18 @@
       label($('directory-title'), state.veranda ? '{{Rooms on this veranda|うちの縁側の部屋}}' : '{{Public rooms|公開の部屋}}');
       label($('visibility'), state.veranda ? '{{This veranda is invitation-only.|この縁側は招待制です。}}' : '{{Rooms on the public veranda are public.|みんなの縁側の部屋は公開です。}}');
       for (const note of document.querySelectorAll('.invite-warning')) note.hidden = !state.veranda;
-      reconcile($('rooms'), state.rooms, roomRow, (li, r) => {
-        const b = li.firstElementChild;
-        label(b.children[0], '#' + r.name); label(b.children[1], policy(r.history) + (r.active ? '{{ · recently active| · 最近活動あり}}' : ''));
-        b.setAttribute('aria-current', String(room === r.id));
-      });
+      reconcile($('rooms'), directory, roomRow, updateRow);
+      reconcile($('hidden-rooms'), hiddenRooms, roomRow, updateRow);
+      $('no-hidden-rooms').hidden = !!hiddenRooms.length;
+      if (prefs.open) { const r = findRoom(prefId); if (r) updatePrefs(r); else prefs.close(); }
       $('no-rooms').hidden = !!state.rooms.length; label($('no-rooms'), '{{No rooms found yet. You can create a room.|まだ部屋は見つかっていません。新しく作ることもできます。}}');
-      const current = state.rooms.find(r => r.id === room);
+      const current = findRoom(room);
       $('management').hidden = !current?.owned;
       if (changed) { $('management').open = false; $('new-name').value = ''; }
       $('welcome').hidden = room !== null; $('chat').hidden = room === null;
       setInvite(roomInviteUrl(state, current));
       setLobbyInvite(state.lobby_invite?.kind === 'lobby' ? inviteUrl(state, state.lobby_invite, {kind: 'lobby'}) : '');
-      label($('title'), current ? '#' + current.name : '{{Current room|現在の部屋}}');
+      label($('title'), current ? '#' + (current.alias || current.name) : '{{Current room|現在の部屋}}');
       label($('description'), current ? policy(current.history) + (current.history
         ? `{{. This device keeps up to ${state.history.posts} received messages per room for ${state.history.days} days. Messages older than 7 days cannot be retracted.|。この端末は受信した発言を部屋ごとに直近${state.history.days}日・最大${state.history.posts}件保存します。7日を過ぎた発言は取り消せません。}}`
         : '{{. Received messages stay in memory until shutdown (the last 16 rooms, up to 200 messages per room from the last 7 days). Messages sent while you were away are not synced.|。入室中に受け取った発言だけを、終了までメモリに保持します（最近の16部屋、各部屋は直近7日・最大200件）。退室中の発言は補完されません。}}') : '');
@@ -272,10 +346,10 @@
     }
     async function act(op, body, accepted) {
       if (!token || writing || !synced) return;
-      if (['join', 'leave', 'rooms', 'rename', 'close'].includes(op)) setInvite('');
+      if (['join', 'leave', 'rooms', 'rename', 'close'].includes(op) || (op === 'room-pref' && body.action === 'block' && body.id === room)) setInvite('');
       writing = true; synced = false; version++; error('');
       try { await api(op, body); if (accepted) accepted(); }
-      catch (e) { error(e.message); }
+      catch (e) { if (op === 'room-pref' && prefs.open && prefId === body.id) label($('pref-notice'), e.message); else error(e.message); }
       finally { writing = false; refresh(); }
     }
     for (const action of ['mute', 'block']) $(action).onclick = () => {
@@ -293,7 +367,7 @@
     $('rename').onsubmit = e => { e.preventDefault(); if (room) act('rename', {id: room, name: $('new-name').value}, () => $('rename').reset()); };
     $('close-room').onclick = () => {
       const id = room;
-      if (id && confirm(`{{Close |}}${$('title').textContent}{{? This cannot be undone. Other peers will learn about the closure when they connect. Messages already received are not erased.| を閉じますか？ 元に戻せません。接続した相手に順次伝わりますが、受信済みの発言は消えません。}}`)) act('close', {id});
+      if (id && confirm(`{{Close |}}${findRoom(id)?.name}{{? This cannot be undone. Other peers will learn about the closure when they connect. Messages already received are not erased.| を閉じますか？ 元に戻せません。接続した相手に順次伝わりますが、受信済みの発言は消えません。}}`)) act('close', {id});
     };
     $('compose').onsubmit = e => { e.preventDefault(); const text = $('draft').value; if (room && text.trim()) act('send', {text}, () => { if ($('draft').value === text) $('draft').value = ''; }); };
     document.addEventListener('visibilitychange', () => {

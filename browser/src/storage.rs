@@ -165,6 +165,8 @@ extern "C" {
     ) -> Result<(), JsValue>;
     #[wasm_bindgen(catch, js_name = loadTripKey)]
     async fn load_trip_key(veranda: &str) -> Result<Uint8Array, JsValue>;
+    #[wasm_bindgen(catch, js_name = setPortableTripKey)]
+    async fn set_portable_trip_key(veranda: &str, seed: Option<Uint8Array>) -> Result<(), JsValue>;
     #[wasm_bindgen(catch, js_name = loadRoom)]
     async fn load_room(room: &str, now: f64) -> Result<Outcome, JsValue>;
     #[wasm_bindgen(catch, js_name = getHistory)]
@@ -190,6 +192,12 @@ pub(crate) fn storage_error(error: JsValue) -> anyhow::Error {
             .and_then(|value| value.as_string())
     };
     let message = match field("engawaCode").or_else(|| field("name")).as_deref() {
+        Some("RoomBlocked") => crate::preferences::blocked_message(),
+        Some("PrefLimit") => tr(
+            "The room preference limit has been reached",
+            "部屋設定の保存上限に達しました",
+        ),
+        Some("RoomClosed") => tr("This room is closed", "この部屋は閉じられています"),
         Some("HistoryInUse") => tr(
             "Another tab is using the history database",
             "履歴データベースが別のタブで使用中です",
@@ -282,6 +290,13 @@ pub async fn trip_key(veranda: &str) -> Result<SigningKey> {
     );
     bytes.copy_to(&mut seed);
     Ok(SigningKey::from_bytes(&seed))
+}
+
+pub async fn set_portable_trip(veranda: &str, key: Option<&SigningKey>) -> Result<()> {
+    let seed = key.map(|k| Uint8Array::from(k.as_bytes().as_slice()));
+    set_portable_trip_key(veranda, seed)
+        .await
+        .map_err(storage_error)
 }
 
 fn floor(outcome: &Outcome, now: i64) -> Result<Option<Position>> {

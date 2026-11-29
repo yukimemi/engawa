@@ -1,10 +1,13 @@
+pub(crate) mod private_file;
+
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
+use ed25519_dalek::SigningKey;
 use serde::{Deserialize, Deserializer, Serialize};
 use teravars::{Engine, discover_config_files, load_merged, system_context};
 
-use crate::protocol::{Room, valid_handle};
+use crate::protocol::{PortableTrip, Room, valid_handle};
 use crate::scope::Scope;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -74,10 +77,36 @@ impl Veranda {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+pub(crate) struct IdentityConfig {
+    name: String,
+    #[serde(default)]
+    trip: bool,
+    trip_file: Option<PathBuf>,
+}
+
 pub(crate) struct Identity {
     pub name: String,
-    #[serde(default)]
-    pub trip: bool,
+    pub profile_trip: bool,
+    pub portable_key: Option<SigningKey>,
+}
+
+impl IdentityConfig {
+    pub(crate) fn resolve(self, scope: &Scope) -> Result<Identity> {
+        let portable_key = match self.trip_file {
+            Some(path) => {
+                let text = std::fs::read_to_string(path).context("reading identity.trip_file")?;
+                let portable = PortableTrip::parse(&text)
+                    .map_err(|_| anyhow::anyhow!("invalid recovery code in identity.trip_file"))?;
+                Some(portable.signing_key(scope))
+            }
+            None => None,
+        };
+        Ok(Identity {
+            name: self.name,
+            profile_trip: self.trip && portable_key.is_none(),
+            portable_key,
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -88,7 +117,7 @@ pub(crate) struct Config {
     pub data_dir: Option<PathBuf>,
     pub invite_base: String,
     pub veranda: Option<Veranda>,
-    pub identity: Option<Identity>,
+    pub identity: Option<IdentityConfig>,
     pub history: crate::history::History,
     #[serde(deserialize_with = "favorites")]
     pub favorites: Vec<Room>,
@@ -177,11 +206,18 @@ impl Config {
             cfg.history.valid(),
             "history.days must be 7–365 and history.posts must be 200–5000"
         );
-        if let Some(identity) = &cfg.identity {
+        if let Some(identity) = &mut cfg.identity {
             ensure!(
                 valid_handle(&identity.name),
                 "invalid identity.name: use 1–48 UTF-8 bytes without surrounding whitespace, controls or a trip marker"
             );
+            if let Some(path) = &mut identity.trip_file {
+                ensure!(identity.trip, "identity.trip_file requires trip = true");
+                ensure!(!path.as_os_str().is_empty(), "identity.trip_file is empty");
+                if path.is_relative() {
+                    *path = base.join(&*path);
+                }
+            }
         }
         if let Some(dir) = &mut cfg.data_dir {
             ensure!(
@@ -279,9 +315,41 @@ mod tests {
             "name = ''",
             "name = ' ゆき'",
             "name = '◆1234'",
+            "name = 'ゆき'\ntrip_file = 'missing'",
+            "name = 'ゆき'\ntrip = false\ntrip_file = 'missing'",
+            "name = 'ゆき'\ntrip = true\ntrip_file = ''",
         ] {
             std::fs::write(&path, format!("[identity]\n{settings}"))?;
             assert!(Config::load(Some(&path)).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn portable_trip_resolves_relative_to_config_and_rejects_bad_files_privately() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let config = dir.path().join("config.toml");
+        let file = dir.path().join("recovery.trip");
+        std::fs::write(
+            &config,
+            "[identity]\nname = 'ゆき'\ntrip = true\ntrip_file = 'recovery.trip'\n",
+        )?;
+        let load = |source: &Path| Config::load(Some(source))?.identity.context("no identity");
+        // Loading settings never depends on the recovery file existing.
+        assert!(load(&config)?.resolve(&Scope::Public).is_err());
+        let invalid = "not-a-valid-private-recovery-code";
+        std::fs::write(&file, invalid)?;
+        let err = load(&config)?.resolve(&Scope::Public).err().unwrap();
+        assert!(!format!("{err:#}").contains(invalid));
+        let trip = PortableTrip::generate()?;
+        std::fs::write(file, format!("{}\r\n", trip.phrase()))?;
+        for source in [dir.path(), &config] {
+            let resolved = load(source)?.resolve(&Scope::Public)?;
+            assert!(!resolved.profile_trip);
+            assert_eq!(
+                resolved.portable_key.unwrap().verifying_key(),
+                trip.signing_key(&Scope::Public).verifying_key()
+            );
         }
         Ok(())
     }

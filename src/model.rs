@@ -1,5 +1,6 @@
 mod peer;
 mod policy;
+mod preferences;
 pub(crate) use policy::DispatchPolicy;
 use policy::{Admission, Policy};
 
@@ -186,6 +187,8 @@ pub struct Model {
     version: i64,
     lifecycle_cursor: String,
     corrections_left: usize,
+    pref_leave_pending: bool,
+    pub(crate) cancel_queued_room: Option<String>,
 }
 
 impl Model {
@@ -226,6 +229,7 @@ impl Model {
         db.execute_batch("PRAGMA max_page_count=65536;
             CREATE TABLE IF NOT EXISTS rooms(id TEXT PRIMARY KEY, name TEXT NOT NULL, touched INTEGER NOT NULL);")?;
         lifecycle::setup(&db)?;
+        preferences::setup(&db)?;
         let time = now();
         policy::setup(&mut db, true, time)?;
         policy::expire(&db, time)?;
@@ -315,7 +319,11 @@ impl Model {
         }
         let identity = match identity {
             Some(identity) => {
-                let key = identity.trip.then(|| load_trip_key(&mut db)).transpose()?;
+                let key = if identity.profile_trip {
+                    Some(load_trip_key(&mut db)?)
+                } else {
+                    identity.portable_key
+                };
                 Some((identity.name, key))
             }
             None => None,
@@ -346,24 +354,25 @@ impl Model {
             version,
             lifecycle_cursor: String::new(),
             corrections_left: lifecycle::BATCH,
+            pref_leave_pending: false,
+            cancel_queued_room: None,
         })
-    }
-
-    fn known_rooms(&self, time: i64) -> Vec<Value> {
-        let current = self.joined.as_ref().map(|j| &j.room.id);
-        let favorites = self.favorites.iter().map(|id| &self.listings[id]);
-        favorites.chain(self.listings.values().filter(|r| !r.favorite)).map(|r| json!({
-            "id": r.room.id, "name": r.room.name, "history": r.room.history,
-            "managed": r.room.owner.is_some(), "owned": r.owned,
-            "active": Some(&r.room.id) == current || r.seen.is_some_and(|s| s > time - PRESENCE)
-        })).collect()
     }
 
     pub fn state(&mut self) -> Result<Value> {
         self.sync_policy()?;
         let time = now();
+        let (rooms, hidden_rooms) = self.known_rooms(time)?;
+        let current_room = self.joined.as_ref().and_then(|j| {
+            rooms
+                .iter()
+                .chain(&hidden_rooms)
+                .find(|r| r["id"] == j.room.id.as_str() && r["visibility"] != "blocked")
+        });
+        if current_room.is_none() && self.joined.is_some() {
+            self.invalidate_current_room();
+        }
         let current = self.joined.as_ref().map(|j| &j.room.id);
-        let rooms = self.known_rooms(time);
         let age = self
             .joined
             .as_ref()
@@ -382,7 +391,7 @@ impl Model {
             .collect();
         let (invite, lobby_invite) = self.invites();
         Ok(
-            json!({"language": self.language, "rooms": rooms, "room": current, "moderation": self.joined.as_ref().map(|j| &j.policy.rules), "messages": messages, "status": self.status,
+            json!({"language": self.language, "rooms": rooms, "hidden_rooms": hidden_rooms, "room": current, "current_room":current_room, "moderation": self.joined.as_ref().map(|j| &j.policy.rules), "messages": messages, "status": self.status,
             "history": self.history,
             "veranda": self.veranda_name, "invite": invite, "lobby_invite": lobby_invite}),
         )
@@ -474,6 +483,7 @@ impl Model {
     }
 
     fn join(&mut self, room: Room, time: i64) -> Result<Vec<Cmd>> {
+        self.ensure_room_allowed(&room.id)?;
         let (room, owned) = if room.owner.is_some() {
             let (latest, owned) =
                 lifecycle::lookup(&self.durable, &room.id)?.context(self.language.text(
@@ -553,6 +563,7 @@ impl Model {
         listing.pinned |= room.history || owned;
         listing.seen = Some(time);
         self.close_watches();
+        self.pref_leave_pending = false; // Join replaces any previous transport subscription.
         self.joined = Some(joined);
         Ok(cmds)
     }
@@ -560,6 +571,11 @@ impl Model {
     pub fn action(&mut self, op: &str, data: Value) -> Result<Vec<Cmd>> {
         let time = now();
         match op {
+            "room-pref" => self.room_pref(
+                field(self.language, &data, "id")?,
+                field(self.language, &data, "action")?,
+                data["value"].as_str(),
+            ),
             "rooms" => self.create_room(
                 field(self.language, &data, "name")?
                     .trim()
@@ -584,17 +600,7 @@ impl Model {
                     None
                 },
             ),
-            "join" => self.join(
-                self.listings
-                    .get(field(self.language, &data, "id")?)
-                    .context(
-                        self.language
-                            .text("Room not found.", "部屋が見つかりません"),
-                    )?
-                    .room
-                    .clone(),
-                time,
-            ),
+            "join" => self.join(self.known_room(field(self.language, &data, "id")?)?, time),
             "moderate" => {
                 self.moderate(
                     field(self.language, &data, "room")?,
@@ -609,6 +615,7 @@ impl Model {
                 Ok(vec![Cmd::Leave])
             }
             "send" | "retract" => {
+                self.sync_room_block()?;
                 let j = self.joined.as_ref().context(
                     self.language
                         .text("Join a room first.", "部屋に入ってください"),
@@ -676,19 +683,16 @@ impl Model {
         // In a retained room, read policy and reserve quota under the same writer lock
         // as the body. For a live room hold the durable policy snapshot until the RAM
         // transaction finishes; no live body or rate metadata reaches the profile file.
-        let policy_tx = (j.room.history || !rec.dead())
-            .then(|| {
-                self.durable.transaction_with_behavior(if j.room.history {
-                    rusqlite::TransactionBehavior::Immediate
-                } else {
-                    rusqlite::TransactionBehavior::Deferred
-                })
-            })
-            .transpose()?;
-        if !rec.dead()
-            && let Some(tx) = &policy_tx
-        {
-            policy::sync(tx, j, &mut self.watchers)?;
+        let policy_tx = self.durable.transaction_with_behavior(if j.room.history {
+            rusqlite::TransactionBehavior::Immediate
+        } else {
+            rusqlite::TransactionBehavior::Deferred
+        })?;
+        if preferences::blocked(&policy_tx, &j.room.id)? {
+            return Ok(Admission::RoomBlocked);
+        }
+        if !rec.dead() {
+            policy::sync(&policy_tx, j, &mut self.watchers)?;
         }
         if !rec.dead() && j.policy.rules.is_blocked(&rec.author) {
             return Ok(Admission::Blocked);
@@ -703,10 +707,7 @@ impl Model {
         let live_tx = (!j.room.history)
             .then(|| self.volatile.transaction())
             .transpose()?;
-        let tx: &Connection = live_tx
-            .as_deref()
-            .or(policy_tx.as_deref())
-            .expect("record transaction");
+        let tx: &Connection = live_tx.as_deref().unwrap_or(&policy_tx);
         if !rec.dead() {
             let admission = policy::charge(tx, room, &id, &rec)?;
             if !matches!(admission, Admission::Accepted) {
@@ -745,9 +746,7 @@ impl Model {
         if let Some(tx) = live_tx {
             tx.commit()?;
         }
-        if let Some(tx) = policy_tx {
-            tx.commit()?;
-        }
+        policy_tx.commit()?;
         if !retained {
             return Ok(Admission::Accepted);
         }
@@ -807,6 +806,9 @@ impl Model {
         }
         const CHUNK: usize = PAGE * 10;
         let tx = self.durable.unchecked_transaction()?;
+        if preferences::blocked(&tx, &j.room.id)? {
+            return Ok(vec![]);
+        }
         policy::sync(&tx, j, &mut self.watchers)?;
         let after = j.offer_after.as_ref().unwrap();
         let (stamp, id) = transfer_floor(&tx, &j.room.id, time)?;
@@ -856,6 +858,17 @@ impl Model {
     }
 
     pub fn event(&mut self, event: Event) -> Result<Vec<Cmd>> {
+        self.sync_room_block()?;
+        let batch = self.receive_event(event)?;
+        if self.take_pref_leave() {
+            let mut cmds = vec![Cmd::Leave];
+            cmds.extend(batch);
+            return Ok(cmds);
+        }
+        Ok(batch)
+    }
+
+    fn receive_event(&mut self, event: Event) -> Result<Vec<Cmd>> {
         let time = now();
         match event {
             Event::Status(s) => self.status = s,
@@ -958,6 +971,9 @@ impl Model {
                         let tx = self.durable.unchecked_transaction()?;
                         let j = self.joined.as_mut().unwrap();
                         policy::sync(&tx, j, &mut self.watchers)?;
+                        if preferences::blocked(&tx, &id)? {
+                            return Ok(vec![]);
+                        }
                         let (stamp, floor_id) = transfer_floor(&tx, &id, time)?;
                         let mut stmt = tx.prepare_cached(
                             "SELECT packet,dead FROM records WHERE room=?1 AND id=?2 AND stamp>?3
@@ -1000,6 +1016,9 @@ impl Model {
         self.sync_policy()?;
         self.corrections_left = lifecycle::BATCH;
         let mut updates = self.metadata_page()?;
+        if self.take_pref_leave() {
+            updates.insert(0, Cmd::Leave);
+        }
         let version = self
             .durable
             .query_row("PRAGMA data_version", [], |r| r.get(0))?;

@@ -120,11 +120,113 @@ function readRevision(keys, room, on, next) {
   on(keys.get(key), value => next(value ?? 0, key));
 }
 
+const prefClock = ['room-pref-clock'];
+const prefKey = (scope, id) => ['room-pref', scope, id];
+const prefChange = 'engawa-room-pref-change';
+
+function advancePrefs(keys, on) {
+  on(keys.get(prefClock), old => keys.put((old ?? 0) + 1, prefClock));
+}
+
+export function listRoomPrefs(scope, since) {
+  return transaction(['keys'], (tx, on, finish) => {
+    const keys = tx.objectStore('keys');
+    on(keys.get(prefClock), value => {
+      const version = value ?? 0;
+      if (version === since) return finish(null);
+      on(keys.getAll(prefix(['room-pref', scope])), rows => finish(JSON.stringify({version, rows})));
+    });
+  }, 'readonly');
+}
+
+export function roomBlocked(scope, id) {
+  return transaction(['keys'], (tx, on, finish) => {
+    on(tx.objectStore('keys').get(prefKey(scope, id)), row => finish(row?.visibility === 'blocked'));
+  }, 'readonly');
+}
+
+function guardRoom(keys, on, scope, id) {
+  on(keys.get(prefKey(scope, id)), pref => {
+    if (pref?.visibility === 'blocked') throw storageFailure('RoomBlocked');
+  });
+}
+
+export function watchRoomPrefs(callback) {
+  const storage = event => {
+    if (!event.key || event.key === prefChange) callback();
+  };
+  let channel;
+  try {
+    channel = new BroadcastChannel(prefChange);
+    channel.onmessage = callback;
+  } catch {}
+  window.addEventListener('storage', storage);
+  window.addEventListener(prefChange, callback);
+  return () => {
+    channel?.close();
+    window.removeEventListener('storage', storage);
+    window.removeEventListener(prefChange, callback);
+  };
+}
+
+export async function changeRoomPref(scope, json, action, alias, capacity) {
+  const room = JSON.parse(json);
+  await transaction(['keys'], (tx, on) => {
+    const keys = tx.objectStore('keys'), key = prefKey(scope, room.id);
+    on(keys.get(key), old => {
+      const row = old ?? {room, alias: null, visibility: 'normal'};
+      if (action === 'mute' && row.visibility === 'blocked') throw storageFailure('RoomBlocked');
+      switch (action) {
+        case 'alias': row.alias = alias || null; break;
+        case 'mute': row.visibility = 'muted'; break;
+        case 'block': row.visibility = 'blocked'; break;
+        case 'show': row.visibility = 'normal'; break;
+        default: throw new TypeError('invalid room preference');
+      }
+      if (!row.alias && row.visibility === 'normal') {
+        if (old) { keys.delete(key); advancePrefs(keys, on); }
+        return;
+      }
+      const write = () => {
+        keys.put(row, key);
+        advancePrefs(keys, on);
+      };
+      const admit = () => {
+        if (old) return write();
+        on(keys.count(prefix(['room-pref'])), count => {
+          if (count >= capacity) throw storageFailure('PrefLimit');
+          write();
+        });
+      };
+      if (!room.owner) return admit();
+      on(keys.get(['managed', scope, room.id]), saved => {
+        // A stale invitation or form must never roll back a signed rename/close.
+        const official = saved && JSON.parse(saved).room;
+        if (official?.owner.closed) throw storageFailure('RoomClosed');
+        if (official) row.room = official;
+        admit();
+      });
+    });
+  });
+  // The notification carries no preference, room name, private scope or invite.
+  window.dispatchEvent(new Event(prefChange));
+  try {
+    localStorage.setItem(prefChange, crypto.randomUUID());
+  } catch {
+    try {
+      const channel = new BroadcastChannel(prefChange);
+      channel.postMessage(null);
+      channel.close();
+    } catch {}
+  }
+}
+
 const ruleKey = (scope, room) => ['moderation', scope, room];
 
 export function roomState(scope, room, since, history) {
   return transaction(['keys'], (tx, on, finish) => {
     const keys = tx.objectStore('keys');
+    guardRoom(keys, on, scope, room);
     on(keys.get(ruleKey(scope, room)), row => {
       const patch = (row?.version ?? 0) === since ? null : JSON.stringify(row ?? {version: 0, rules: {muted: [], blocked: [], words: []}});
       if (history) readRevision(keys, room, on, revision => finish({revision, patch}));
@@ -136,6 +238,7 @@ export function roomState(scope, room, since, history) {
 export async function setRules(scope, room, expected, json) {
   const saved = await transaction(['keys'], (tx, on, finish) => {
     const keys = tx.objectStore('keys'), key = ruleKey(scope, room);
+    guardRoom(keys, on, scope, room);
     on(keys.get(key), row => {
       if ((row?.version ?? 0) !== expected) return finish(false);
       keys.put({version: expected + 1, rules: JSON.parse(json)}, key);
@@ -176,11 +279,26 @@ function getOrCreateKey(keys, id, on, next) {
   });
 }
 
+const portableTripKey = veranda => ['portable-trip', veranda];
+
 export function loadTripKey(veranda) {
   // Room withdrawal keys have string IDs. An array ID cannot alias one, even
   // when posting in live rooms, where we must never open a history transaction.
   return transaction(['keys'], (tx, on, finish) => {
-    getOrCreateKey(tx.objectStore('keys'), ['trip', veranda], on, finish);
+    const keys = tx.objectStore('keys');
+    on(keys.get(portableTripKey(veranda)), key => {
+      if (key === undefined) return getOrCreateKey(keys, ['trip', veranda], on, finish);
+      if (!(key instanceof Uint8Array) || key.length !== 32) throw storageFailure('InvalidKey');
+      finish(key);
+    });
+  });
+}
+
+export function setPortableTripKey(veranda, seed) {
+  return transaction(['keys'], tx => {
+    const keys = tx.objectStore('keys'), id = portableTripKey(veranda);
+    if (seed == null) keys.delete(id);
+    else keys.put(seed, id);
   });
 }
 
@@ -210,6 +328,12 @@ function storeManaged(keys, on, scope, id, row, finish) {
     const value = JSON.stringify(row);
     keys.put(id, ['managed-change', scope, clock]); // One change index per room, including visits.
     keys.put(clock, clockKey);
+    on(keys.get(prefKey(scope, id)), pref => {
+      if (!pref || pref.room.owner?.signature === row.room.owner.signature) return;
+      if (row.room.owner.closed) keys.delete(prefKey(scope, id));
+      else keys.put({...pref, room: row.room}, prefKey(scope, id));
+      advancePrefs(keys, on);
+    });
     keys.put(value, ['managed', scope, id]);
     finish(value);
   });
@@ -409,6 +533,9 @@ export function putRecord(scope, room, id, wire, withdrawn, now, limits) {
   const policyLimits = Array.from(limits); // The WASM slice is borrowed only during this call.
   const {author, stamp} = JSON.parse(wire);
   return historyTransaction(room, now, (keys, records, floors, on, finish, policy) => {
+    // Run in the record transaction: a concurrent block also excludes receipts
+    // and signed local posts, without deleting anything committed before it.
+    guardRoom(keys, on, scope, room);
     on(keys.getKey(room), key => {
       if (key === undefined) throw storageFailure('MissingRoomKey');
       on(floors.get(room), floor => {

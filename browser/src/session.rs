@@ -29,6 +29,7 @@ use crate::{
     lobby_wire::{InviteRelay, REFRESH, open_notice, room_topic, signed_metadata, signed_notice},
     management::Registry,
     notify, now,
+    preferences::{Changes, Preferences, RoomView, blocked_message},
     protocol::{FRAME, MAX_ROOM_FRAME, Packet, Record, Room},
     public_lobby,
     scope::Scope,
@@ -172,6 +173,7 @@ pub enum Entry {
 #[derive(Clone, Copy)]
 enum Notice {
     Closed,
+    Blocked,
     MetadataSaved,
     HistorySaved,
     HistoryFailed,
@@ -180,6 +182,7 @@ enum Notice {
 impl Notice {
     fn text(self) -> &'static str {
         match self {
+            Self::Blocked => blocked_message(),
             Self::Closed => tr(
                 "The creator closed this room",
                 "作成者がこの部屋を閉じました",
@@ -210,10 +213,11 @@ pub struct Session {
     sequence: u64,
     scope: Scope,
     management: Registry,
+    prefs: Preferences,
+    pref_changes: Changes,
     metadata_cursor: Option<TopicId>,
     last_correction: Option<time::Instant>,
     direct: bool,
-    trip_key: Option<SigningKey>,
     live_budget: Option<crate::transcript::SharedBudget>,
     lobby: Option<LobbyState>,
     room: Option<Joined>,
@@ -276,6 +280,13 @@ impl Session {
                 )
             }
         };
+        let mut prefs = Preferences::new(&scope);
+        let pref_changes = Changes::listen();
+        prefs.refresh(&scope).await?;
+        if let Some(room) = &direct {
+            let topic = room_topic(&room.id).expect("validated invite");
+            ensure!(!prefs.blocked(topic), blocked_message());
+        }
         // Legacy direct invites need neither directory metadata nor a management database.
         let mut management = if direct.as_ref().is_some_and(|room| room.owner.is_none()) {
             Registry::empty(&scope)
@@ -330,10 +341,11 @@ impl Session {
             sequence: 0,
             scope,
             management,
+            prefs,
+            pref_changes,
             metadata_cursor: None,
             last_correction: None,
             direct: direct.is_some(),
-            trip_key: None,
             live_budget: None,
             lobby: None,
             room: None,
@@ -361,20 +373,22 @@ impl Session {
         if let Some(room) = direct {
             session.enter(room).await?;
             if session.lobby.is_none() {
+                let r = session.room.as_mut().expect("just entered");
+                loop {
+                    tokio::select! {
+                        result = r.sub.rx.joined() => {
+                            result.with_context(|| tr("Could not connect to a peer in the room", "部屋のピアに接続できません"))?;
+                            break;
+                        }
+                        _ = session.pref_changes.receiver.changed() => {
+                            session.prefs.ensure_allowed(&r.transcript.room().id).await?;
+                        }
+                    }
+                }
                 session
-                    .room
-                    .as_mut()
-                    .expect("just entered")
-                    .sub
-                    .rx
-                    .joined()
-                    .await
-                    .with_context(|| {
-                        tr(
-                            "Could not connect to a peer in the room",
-                            "部屋のピアに接続できません",
-                        )
-                    })?;
+                    .prefs
+                    .ensure_allowed(&r.transcript.room().id)
+                    .await?;
                 session.hello().await?;
             }
         }
@@ -412,6 +426,33 @@ impl Session {
         self.room.as_ref().map(|r| r.sub.topic)
     }
 
+    async fn refresh_prefs(&mut self) -> Result<bool> {
+        let changed = self.prefs.refresh(&self.scope).await?;
+        if self.current().is_some_and(|id| self.prefs.blocked(id)) {
+            let old = self.room.take().expect("blocked current room");
+            if let Some(p) = &mut self.lobby {
+                p.park(old.transcript);
+            }
+            self.notice = Some(Notice::Blocked);
+            return Ok(true);
+        }
+        Ok(changed)
+    }
+
+    fn known_room(&self, topic: TopicId) -> Result<&Room> {
+        self.room
+            .as_ref()
+            .filter(|r| r.sub.topic == topic)
+            .map(|r| r.transcript.room())
+            .or_else(|| {
+                self.lobby
+                    .as_ref()
+                    .and_then(|p| p.directory.room(topic).ok())
+            })
+            .or_else(|| self.prefs.rows.get(&topic).map(|p| &p.room))
+            .with_context(|| tr("Room not found", "部屋が見つかりません"))
+    }
+
     async fn update(&mut self, callback: &Function) -> Result<()> {
         #[derive(Serialize)]
         struct PublicInvite<'a> {
@@ -431,7 +472,9 @@ impl Session {
             connected: bool,
             ready: bool,
             #[serde(rename = "currentRoom")]
-            current_room: Option<&'a Room>,
+            current_room: Option<RoomView<'a>>,
+            #[serde(rename = "hiddenRooms")]
+            hidden_rooms: Rooms<'a>,
             #[serde(rename = "canManage")]
             can_manage: bool,
             endpoint: EndpointId,
@@ -447,6 +490,7 @@ impl Session {
         if let Some(r) = &mut self.room {
             r.snapshot_stale = r.refresh_if_stale().await.is_err();
         }
+        self.refresh_prefs().await?;
         let room = self.room.as_ref();
         let room_connected = room.is_some_and(|r| r.sub.rx.is_joined());
         let public = self.public_routes.is_some();
@@ -489,7 +533,7 @@ impl Session {
             } else {
                 self.notice.map_or(status, Notice::text)
             },
-            current_room: room.map(|r| r.transcript.room()),
+            current_room: room.map(|r| self.prefs.view(r.sub.topic, r.transcript.room(), true)),
             can_manage: self
                 .current()
                 .and_then(|id| self.management.entries.get(&id))
@@ -506,8 +550,19 @@ impl Session {
             }),
             lobby: self.lobby.as_ref().map(|p| LobbyView {
                 room: room.map(|r| r.transcript.room().id.as_str()),
-                rooms: Rooms(&p.directory, self.current()),
+                rooms: Rooms {
+                    directory: Some(&p.directory),
+                    prefs: &self.prefs,
+                    current: self.current(),
+                    hidden: false,
+                },
             }),
+            hidden_rooms: Rooms {
+                directory: self.lobby.as_ref().map(|p| &p.directory),
+                prefs: &self.prefs,
+                current: self.current(),
+                hidden: true,
+            },
             messages: Messages(
                 room.filter(|r| !r.snapshot_stale || !r.transcript.retained())
                     .map(|r| &r.transcript),
@@ -539,6 +594,7 @@ impl Session {
     async fn enter(&mut self, room: Room) -> Result<bool> {
         let topic =
             room_topic(&room.id).with_context(|| tr("Invalid room ID", "部屋IDが不正です"))?;
+        self.prefs.ensure_allowed(&room.id).await?;
         let room = if room.owner.is_some() {
             self.management.reload(&room, room.history).await?;
             self.apply_metadata(topic);
@@ -569,6 +625,7 @@ impl Session {
         let peers = self.peers(topic);
         // subscribe only; awaiting joined() here would deadlock the first occupant, and
         // prevent us from reading the first advertiser that could actually connect it.
+        self.prefs.ensure_allowed(&room.id).await?;
         let sub = Subscription::new(&self.gossip, topic, peers, 256).await?;
         let retained = if room.history {
             Some(storage::load(&room.id, now()).await.map_err(|e| anyhow::anyhow!(
@@ -615,6 +672,7 @@ impl Session {
                     .clone(),
             );
         }
+        self.prefs.ensure_allowed(&transcript.room().id).await?;
         let scope = self.scope.scope_id().unwrap_or_else(|| "public".into());
         self.room = Some(Joined {
             sub,
@@ -661,6 +719,9 @@ impl Session {
     async fn publish_metadata(&mut self, topic: TopicId) -> Result<()> {
         if let Some(p) = &self.lobby {
             let room = &self.management.entries[&topic].room;
+            if self.prefs.blocked_now(&room.id).await? {
+                return Ok(());
+            }
             self.sequence += 1;
             let wire = signed_metadata(&self.scope, &self.key, seconds(), self.sequence, room)?;
             p.sub.tx.broadcast(wire.into()).await?;
@@ -693,6 +754,9 @@ impl Session {
 
     async fn announce(&mut self) -> Result<()> {
         if let (Some(p), Some(r)) = (&self.lobby, &self.room) {
+            if self.prefs.blocked_now(&r.transcript.room().id).await? {
+                return Ok(());
+            }
             self.sequence += 1;
             let notice = signed_notice(
                 &self.scope,
@@ -711,6 +775,9 @@ impl Session {
             .room
             .as_ref()
             .with_context(|| tr("Join a room first", "入室していません"))?;
+        self.prefs
+            .ensure_allowed(&room.transcript.room().id)
+            .await?;
         self.sequence += 1;
         let bytes =
             self.scope
@@ -758,16 +825,16 @@ impl Session {
     }
 
     async fn action(&mut self, action: Action, endpoint: &Endpoint) -> Result<bool> {
+        self.refresh_prefs().await?;
         let t = now();
         let packet = match action {
             Action::Enter(topic) => {
-                let room = self
-                    .lobby
-                    .as_ref()
-                    .with_context(|| tr("Join a veranda first", "縁側ではありません"))?
-                    .directory
-                    .room(topic)?
-                    .clone();
+                ensure!(
+                    self.lobby.is_some(),
+                    tr("Join a veranda first", "縁側ではありません")
+                );
+                ensure!(!self.prefs.blocked(topic), blocked_message());
+                let room = self.known_room(topic)?.clone();
                 self.enable_directory_routes(endpoint)?;
                 return self.enter(room).await;
             }
@@ -792,6 +859,18 @@ impl Session {
                 self.apply_metadata(topic);
                 return self.enter(room).await;
             }
+            Action::RoomPref(topic, action, value) => {
+                let room = self.known_room(topic)?.clone();
+                self.prefs.change(&room, &action, value.as_deref()).await?;
+                if action == "show"
+                    && let Some(lobby) = &mut self.lobby
+                    && lobby.directory.room(topic).is_err()
+                {
+                    lobby.directory.metadata(topic, &room, true);
+                }
+                self.refresh_prefs().await?;
+                return Ok(true);
+            }
             Action::Moderate(topic, action, value) => {
                 self.sync_active().await?;
                 let r = self
@@ -807,7 +886,24 @@ impl Session {
                 r.transcript.change_rules(&r.scope, &action, &value).await?;
                 return Ok(true);
             }
+            Action::SetPortableTrip(topic, trip) => {
+                self.sync_active().await?;
+                let r = self
+                    .room
+                    .as_ref()
+                    .filter(|r| r.sub.topic == topic)
+                    .with_context(|| {
+                        tr(
+                            "Enter the room to change its veranda’s tripcode",
+                            "入室中の縁側のトリップだけ変更できます",
+                        )
+                    })?;
+                let key = trip.map(|trip| trip.signing_key(&self.scope));
+                storage::set_portable_trip(&r.scope, key.as_ref()).await?;
+                return Ok(false);
+            }
             Action::Manage(topic, name) => {
+                self.sync_active().await?;
                 ensure!(
                     self.current() == Some(topic),
                     tr(
@@ -815,7 +911,6 @@ impl Session {
                         "管理する部屋に入室してください"
                     )
                 );
-                self.sync_active().await?;
                 let entry = self.management.entries.get(&topic).with_context(|| {
                     tr("This room cannot be managed", "この部屋は管理できません")
                 })?;
@@ -831,6 +926,7 @@ impl Session {
                     name.as_deref().unwrap_or(&entry.room.name),
                     name.is_none(),
                 )?;
+                self.prefs.ensure_allowed(&room.id).await?;
                 let winner = self
                     .management
                     .merge(topic, &room, None)
@@ -893,25 +989,20 @@ impl Session {
             }
             Action::Send { text, handle, trip } => {
                 self.sync_active().await?;
+                let r = self.writable()?;
+                r.transcript.expire(t);
+                r.transcript.refresh_rules(&r.scope).await?;
                 let key = if trip {
-                    if self.trip_key.is_none() {
-                        let veranda = self.scope.scope_id();
-                        self.trip_key =
-                            Some(storage::trip_key(veranda.as_deref().unwrap_or("public")).await?);
-                    }
-                    self.trip_key.as_ref()
+                    Some(storage::trip_key(&r.scope).await?)
                 } else {
                     None
                 };
-                if let Some(r) = &mut self.room {
-                    r.transcript.expire(t);
-                    r.transcript.refresh_rules(&r.scope).await?;
-                }
-                self.writable()?.post(&text, t, handle.as_deref(), key)?
+                r.transcript
+                    .post(&text, t, handle.as_deref(), key.as_ref())?
             }
             Action::Retract(id) => {
                 self.sync_active().await?;
-                self.writable()?.retract(&id, t)?
+                self.writable()?.transcript.retract(&id, t)?
             }
         };
         let r = self.room.as_mut().expect("writable room");
@@ -942,26 +1033,27 @@ impl Session {
     }
 
     async fn sync_active(&mut self) -> Result<bool> {
+        let changed = self.refresh_prefs().await?;
         if let Some(r) = &self.room
             && r.transcript.room().owner.is_some()
         {
             let topic = r.sub.topic;
             self.management.reload(r.transcript.room(), false).await?;
-            return Ok(self.apply_metadata(topic));
+            return Ok(self.apply_metadata(topic) || changed);
         }
-        Ok(false)
+        Ok(changed)
     }
 
-    fn writable(&self) -> Result<&Transcript> {
+    fn writable(&mut self) -> Result<&mut Joined> {
         let r = self
             .room
-            .as_ref()
+            .as_mut()
             .with_context(|| tr("Join a room first", "入室していません"))?;
         ensure!(
             !self.direct || r.sub.rx.is_joined(),
             tr("Not connected to the room", "部屋に接続していません")
         );
-        Ok(&r.transcript)
+        Ok(r)
     }
 
     async fn lobby_event(&mut self, event: Event) -> Result<bool> {
@@ -993,6 +1085,7 @@ impl Session {
                     let closed = entry.room.closed();
                     changed |= self.apply_metadata(topic);
                     if correct
+                        && !self.prefs.blocked(topic)
                         && self
                             .last_correction
                             .is_none_or(|last| last.elapsed() >= Duration::from_secs(1))
@@ -1003,6 +1096,11 @@ impl Session {
                     if closed || !live {
                         return Ok(changed);
                     }
+                }
+                if self.prefs.blocked(topic)
+                    || (current == Some(topic) && self.prefs.blocked_now(&room.id).await?)
+                {
+                    return Ok(changed);
                 }
                 let p = self.lobby.as_mut().expect("directory");
                 changed |= p.directory.observe(topic, room, peer, stamp, t);
@@ -1072,6 +1170,9 @@ impl Session {
                     Incoming::Verified(record) if r.transcript.retained() => {
                         match r.commit(record, t, false).await {
                             Ok((visible, _)) => Ok(visible || changed),
+                            Err(_) if self.prefs.blocked_now(&r.transcript.room().id).await? => {
+                                self.refresh_prefs().await
+                            }
                             Err(_) if self.lobby.is_some() => {
                                 // Don't continue serving a history that missed a withdrawal.
                                 self.room = None;
@@ -1102,7 +1203,7 @@ impl Session {
     }
 
     async fn refresh(&mut self) -> Result<bool> {
-        let mut changed = false;
+        let mut changed = self.refresh_prefs().await?;
         if self.lobby.is_some() {
             for topic in self.management.refresh().await? {
                 changed |= self.apply_metadata(topic);
@@ -1132,6 +1233,17 @@ impl Session {
                 let topic = r.sub.topic;
                 let peers = self.peers(topic);
                 if !peers.is_empty() {
+                    self.prefs
+                        .ensure_allowed(
+                            &self
+                                .room
+                                .as_ref()
+                                .expect("current room")
+                                .transcript
+                                .room()
+                                .id,
+                        )
+                        .await?;
                     self.room
                         .as_ref()
                         .expect("current room")
@@ -1145,6 +1257,20 @@ impl Session {
             }
         }
         Ok(changed)
+    }
+
+    // A block can commit in another tab while we're awaiting gossip or IDB.
+    // Treat that rejection as leaving the room, not losing the whole veranda.
+    async fn room_result(&mut self, result: Result<bool>) -> Result<bool> {
+        if result.is_err()
+            && let Some(id) = self.current()
+        {
+            self.refresh_prefs().await?;
+            if self.prefs.blocked(id) {
+                return Ok(true);
+            }
+        }
+        result
     }
 
     pub async fn serve(
@@ -1165,6 +1291,7 @@ impl Session {
             // There is no forwarding task for a room: replacing its subscription drops
             // the old receiver (and any buffered events) before the next poll.
             let changed = tokio::select! {
+                _ = self.pref_changes.receiver.changed() => self.refresh_prefs().await?,
                 _ = language.changed() => true,
                 Some(change) = public_events.next(), if public => match change {
                     public_lobby::Event::Available(value) => self.discovery_available.replace(value) != Some(value),
@@ -1189,7 +1316,7 @@ impl Session {
                     let Some(Command(action, reply)) = cmd else { return Ok(()) };
                     let result = self.action(action, endpoint).await;
                     let changed = !matches!(result, Ok(false));
-                    if changed { self.update(callback).await?; }
+                    if changed && (self.lobby.is_some() || self.room.is_some()) { self.update(callback).await?; }
                     let _ = reply.send(result.map(|_| ()));
                     false
                 }
@@ -1197,10 +1324,19 @@ impl Session {
                 event = Subscription::next(self.room.as_mut().map(|r| &mut r.sub)) => {
                     let event = event?;
                     let changed = self.sync_active().await?;
-                    if self.room.is_some() { self.room_event(event).await? || changed } else { changed }
+                    if self.room.is_some() {
+                        let result = self.room_event(event).await;
+                        self.room_result(result).await? || changed
+                    } else { changed }
                 }
-                _ = tick.tick() => self.refresh().await?,
+                _ = tick.tick() => {
+                    let result = self.refresh().await;
+                    self.room_result(result).await?
+                }
             };
+            if self.lobby.is_none() && self.room.is_none() {
+                return Ok(());
+            }
             if changed {
                 self.update(callback).await?;
             }

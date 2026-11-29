@@ -70,6 +70,15 @@ fn store(db: &Connection, room: &Room, seed: Option<&[u8; 32]>) -> Result<()> {
     db.execute("INSERT INTO managed_rooms(id,cert,seed,revision,closed) VALUES(?1,?2,?3,?4,?5)
         ON CONFLICT(id) DO UPDATE SET cert=excluded.cert,revision=excluded.revision,closed=excluded.closed",
         params![room.id, serde_json::to_vec(room)?, seed.map(|s| s.as_slice()), i64::try_from(owner.revision)?, owner.closed])?;
+    // Keep the local recovery directory on the same certificate revision as discovery.
+    if owner.closed {
+        db.execute("DELETE FROM room_prefs WHERE id=?1", [&room.id])?;
+    } else {
+        db.execute(
+            "UPDATE room_prefs SET name=?2 WHERE id=?1",
+            params![room.id, room.name],
+        )?;
+    }
     Ok(())
 }
 
@@ -92,6 +101,13 @@ impl Model {
         let tx = self
             .durable
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        ensure!(
+            !preferences::blocked(&tx, id)?,
+            self.language.text(
+                "Restore this blocked room first.",
+                "先に部屋のブロックを解除してください。"
+            )
+        );
         let (cert, seed): (Vec<u8>, [u8; 32]) = tx
             .query_row(
                 "SELECT cert,seed FROM managed_rooms WHERE id=?1 AND seed IS NOT NULL",
@@ -161,7 +177,7 @@ impl Model {
         };
         tx.commit()?;
         let mut cmds = self.show_metadata(&room, owned, seen)?;
-        if correct && self.corrections_left > 0 {
+        if correct && self.corrections_left > 0 && !preferences::blocked(&self.durable, &room.id)? {
             self.corrections_left -= 1;
             cmds.push(Cmd::Metadata(room));
         }
@@ -238,7 +254,9 @@ impl Model {
     pub(super) fn metadata_page(&mut self) -> Result<Vec<Cmd>> {
         let mut stmt = self.durable.prepare_cached(
             "SELECT id,cert FROM managed_rooms
-            WHERE revision>1 AND id>?1 ORDER BY id LIMIT ?2",
+            WHERE revision>1 AND id>?1 AND NOT EXISTS
+            (SELECT 1 FROM room_prefs WHERE room_prefs.id=managed_rooms.id AND visibility='blocked')
+            ORDER BY id LIMIT ?2",
         )?;
         let mut rows = stmt.query(params![self.lifecycle_cursor, BATCH as i64])?;
         let mut batch = Vec::new();

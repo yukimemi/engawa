@@ -271,7 +271,7 @@ def run(base):
         retained = 'この庭だけに残る話'
         post(home, retained)
         expect(home.locator('#messages')).to_contain_text(retained)
-        trip = re.compile(r'^すずめ ◆[0-9a-f]{16}$')
+        trip = re.compile(r'^すずめ ◆[a-z2-7]{16}$')
         author = home.locator('#messages li').filter(has_text=retained).locator('small')
         expect(author).to_have_text(trip)
         garden_mark = author.inner_text()
@@ -282,7 +282,7 @@ def run(base):
         enter(home, '雑談')
         expect(home.locator('#messages')).to_contain_text(retained)
         back.click()
-        home.locator('#directory details > summary').click()
+        home.locator('#create').locator('..').locator('summary').click()
         empty_room = '発言のない部屋'
         home.locator('#name').fill(empty_room)
         home.locator('#history').select_option('off')

@@ -68,7 +68,27 @@ name = "ゆき"
 trip = true  # optional; omit for a name without a mark
 ```
 
-In the standalone browser, open the name settings in a room and save a handle; clear it to return to anonymous posting. Settings affect new posts, not old ones. A plain name is not unique. With the optional `◆` mark, peers verify a signature from your local veranda-specific key. The mark is stable across rooms and restarts in the same profile, but is different in another veranda or browser profile. Reusing a distinctive name can still link you across verandas. Clearing profile data loses the key; the invitation does not contain it. Handles are sent with posts, not with presence announcements. Older clients can still exchange anonymous posts, but cannot display the new named posts.
+In the standalone browser, open the name settings in a room and save a handle; clear it to post anonymously. A plain name is not unique. With `◆`, peers verify a signature from a veranda-specific key. By default this key is generated locally: it stays the same across rooms and restarts on that profile. CLI (`engawa peer`) has its own profile, independent of Neovim and `engawa web`. Changes affect future posts only. Reusing a distinctive name can still link you across verandas.
+
+**Use the same ◆ on selected clients.** Generate a recovery code in a private location, outside your dotfiles repository:
+
+```sh
+engawa trip new --out my.trip
+```
+
+The command creates a new file and will not overwrite an existing one. Set `trip_file` in the same `[identity]` section as `name` and `trip = true`, for example `trip_file = "my.trip"` if the file is beside `config.toml`. Restart the native session (`q`, then `:Engawa` in Neovim). CLI and Neovim will share the mark if they use that config; to keep your AI separate, start its peer and commands with a config that omits `trip_file`.
+
+On the phone, open the name settings in a room, save a handle with the trip mark enabled, and import the code from the file. Alternatively, generate a code in the browser, back it up privately, and import it on the devices you choose. The browser remembers only the derived key for that veranda; repeat the import on other verandas. The same code gives the same ◆ across clients within a veranda, but a different ◆ in another veranda. Forgetting the imported key (or removing `trip_file` and restarting) restores the profile's original mark if it still exists.
+
+Treat the code like a password: anyone who has it can impersonate the mark. Never post it, put it in a URL or command argument, or check it into version control. It does **not** copy message history, room ownership, moderation rules, or the right to withdraw another device's posts. There is no remote revocation.
+
+**Find a memorable mark.** All clients display the fingerprint as 16 lowercase Base32 characters (`a`–`z`, `2`–`7`). To find three new keys whose mark contains `yuki` anywhere:
+
+```sh
+engawa --veranda public trip find yuki --count 3 --out-dir ./private-trips
+```
+
+The search runs locally without joining a room. Each hit prints its public ◆ and saves a private `<mark>.trip` recovery file; it never selects an identity for you or overwrites an existing file. Point `trip_file` at the candidate you want. For a private veranda use `--veranda private --config <its-config.toml>`: a match in one veranda will generally not match in another. Longer patterns take exponentially more work. Stop with Ctrl-C or set `--max-attempts N`; already saved candidates remain usable. Compare the whole mark, not just the chosen word.
 
 **Desktop upgrade and downgrade (v0.6.0):** Stop all older Engawa processes, including editor sessions, and back up the profile directory before upgrading. v0.6.0 can read existing anonymous history, but once a named post is sent or received in a retained room, v0.5.0 cannot read that room's history database records and may fail to enter or refresh the entire room, including anonymous posts. Even a client with no `[identity]` configured can save named posts from other peers. Do not share a data directory between v0.6.0 and older desktop versions, across either public or private verandas. To downgrade, stop v0.6.0 and use a separate data directory or restore the pre-upgrade backup into a separate directory; also remove `[identity]` from the older client's configuration. Keep the upgraded profile intact for use with v0.6.0 or later. Anonymous wire compatibility does not imply shared-storage compatibility.
 
@@ -180,6 +200,28 @@ engawa moderate '#engawa-dev' remove-word 'literal text' --json
 
 For retained history, admission accounting stores identifiers and timestamps, not a second copy of the message text. Live-only admission accounting is in memory. The client also needs access to its local room rules for a live-only room: if it cannot read them, it will not silently disable a block. The browser upgrades its history database from IndexedDB version 1 to 2. Close older tabs when prompted; an older browser bundle cannot open the upgraded database. Use a different browser profile to try an older version rather than deleting your data.
 
+## Organize rooms for yourself
+
+Room preferences belong to your local profile, not the room owner. They apply to a **room ID within one veranda**, not to its name. Two rooms named `Chat` can have different settings. An owner's rename does not reset your choices.
+
+| Your setting | What changes for you |
+|---|---|
+| Alias | Use a personal display name in your directory and chat. The official name remains in the room details and invitations; other participants never see your alias. Clear the alias to use the official name again. |
+| Mute | Hide the room and its activity from the ordinary directory. You can still open it from the hidden list. |
+| Block | Hide the room, leave it if you are in it, and refuse entry and history sync, even from a direct invitation. Previously saved posts are not erased. |
+
+Open the hidden-room list to undo a mute or block. Restoring visibility keeps your alias; unblocking does not automatically rejoin. These settings do not close the room or affect anyone else's access. An independent CLI peer and a standalone browser each maintain their own preferences.
+
+```sh
+engawa room-pref '#engawa-dev' alias 'Development'
+engawa room-pref '#engawa-dev' mute
+engawa rooms --hidden --json
+engawa room-pref '#engawa-dev' block
+engawa room-pref '#engawa-dev' show
+```
+
+Use a room ID when an alias or official name is ambiguous. Room preferences are separate from the per-sender `moderate` commands.
+
 ## Rename or close a room
 
 Creating a room now generates a signing key on the creator's device. Its ID and history policy never change. Renaming changes the sign, not the room or its conversation. Another room can have the same name; select by ID when in doubt. Invitations and trip marks do not grant management rights.
@@ -194,10 +236,11 @@ Start `engawa serve --stdio` as a child process. Read one line of JSON from stdo
 
 | Method | Path | Request or response |
 |---|---|---|
-| GET | `/api/state` | Poll for `rooms`, `room` (current ID or null), `messages`, and `status`. |
+| GET | `/api/state` | Poll for `rooms` (visible), `hidden_rooms` (muted or blocked), `room` (current ID or null), `messages`, and `status`. Directory rows keep the official `name` separate from `alias` and `visibility`. |
 | POST | `/api/rooms` | `{"name":"Tea room","history":true}` — create and enter. |
 | POST | `/api/rename` | `{"id":"<owned room id>","name":"New sign"}` |
 | POST | `/api/close` | `{"id":"<owned room id>"}` — terminal, not transcript erasure. |
+| POST | `/api/room-pref` | `{"id":"<room id>","action":"alias","value":"My label"}`; an empty alias clears it. `mute`, `block`, and `show` take no value and leave any alias intact. |
 | POST | `/api/join` | `{"id":"<room id>"}` |
 | POST | `/api/leave` | `{}` |
 | POST | `/api/send` | `{"text":"Hello"}` |

@@ -9,6 +9,7 @@ mod protocol;
 mod public_lobby;
 mod rendezvous;
 mod scope;
+mod trip_search;
 
 use std::{
     collections::VecDeque,
@@ -69,6 +70,11 @@ enum Command {
         #[command(subcommand)]
         command: VerandaCommand,
     },
+    /// Manage a portable trip identity.
+    Trip {
+        #[command(subcommand)]
+        command: TripCommand,
+    },
     /// Install the latest Engawa release without prompting.
     SelfUpdate {
         /// Check for a newer release without installing it.
@@ -91,6 +97,23 @@ enum VerandaCommand {
         #[arg(long)]
         out: Option<PathBuf>,
     },
+}
+
+#[derive(Subcommand)]
+enum TripCommand {
+    /// Generate a recovery code in a new private file. Never prints the code.
+    New {
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Find new local trip identities whose displayed mark contains a substring.
+    Find(trip_search::Find),
+}
+
+fn write_trip_file(path: &std::path::Path, trip: &protocol::PortableTrip) -> Result<()> {
+    let mut phrase = trip.phrase();
+    phrase.push('\n');
+    config::private_file::write(path, &phrase)
 }
 
 enum RequestJob {
@@ -225,7 +248,15 @@ async fn action(
 ) -> Result<StatusCode, ApiError> {
     if !matches!(
         op.as_str(),
-        "rooms" | "join" | "leave" | "send" | "retract" | "rename" | "close" | "moderate"
+        "rooms"
+            | "join"
+            | "leave"
+            | "send"
+            | "retract"
+            | "rename"
+            | "close"
+            | "moderate"
+            | "room-pref"
     ) {
         return Err((
             StatusCode::NOT_FOUND,
@@ -286,10 +317,25 @@ async fn worker(
     let mut dispatch = model::DispatchPolicy::default();
     let mut ticks = tokio::time::interval(Duration::from_secs(10));
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // A different process can edit the same profile even while this peer is idle.
+    let mut pref_ticks = tokio::time::interval(Duration::from_millis(500));
+    pref_ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut online = true;
     let mut failure = None;
     loop {
+        if model.take_pref_leave() && online {
+            pending.push_back(network::Cmd::Leave);
+        }
+        if let Some(id) = model.cancel_queued_room.take() {
+            dispatch.cancel_room(&id, &mut pending);
+        }
         tokio::select! {
+            _ = pref_ticks.tick() => {
+                if let Err(error) = model.sync_room_block() {
+                    model.close_watches();
+                    eprintln!("engawa: could not check current room preference: {error}");
+                }
+            }
             permit = commands.reserve(), if online && !pending.is_empty() => match permit {
                 Ok(p) => {
                     let mut cmd = pending.pop_front().unwrap();
@@ -325,15 +371,16 @@ async fn worker(
                         continue;
                     }
                     RequestJob::Peer { op, reply } => {
-                        let local = matches!(op, cli_peer::Operation::Moderate { .. });
-                        let result = if local && (!online || commands.is_closed()) {
+                        let prefs = matches!(op, cli_peer::Operation::Rooms { .. } | cli_peer::Operation::RoomPref { .. });
+                        let offline = !online || commands.is_closed();
+                        let result = if offline && (prefs || matches!(op, cli_peer::Operation::Moderate { .. })) {
                             model.peer_command(op, &mut VecDeque::new())
-                        } else if !online || commands.is_closed() || pending.len() > 2048 {
+                        } else if offline || (!prefs && pending.len() > 2048) {
                             Err(anyhow::anyhow!("network unavailable or busy"))
                         } else {
-                            model.peer_command(op, &mut pending).map_err(|e| config::Language::En.localize(e))
+                            model.peer_command(op, &mut pending)
                         };
-                        let _ = reply.send(result);
+                        let _ = reply.send(result.map_err(|e| config::Language::En.localize(e)));
                         continue;
                     }
                 };
@@ -347,8 +394,11 @@ async fn worker(
                     if let Some(error) = failure { state["status"] = json!(error); }
                     state
                     })
-                } else if op == "moderate" || (!online && matches!(op.as_str(), "rename" | "close")) {
-                    model.action(&op, data).map(|_| Value::Null)
+                } else if matches!(op.as_str(), "moderate" | "room-pref") || (!online && matches!(op.as_str(), "rename" | "close")) {
+                    model.action(&op, data).map(|batch| {
+                        if online && !commands.is_closed() { pending.extend(batch); }
+                        Value::Null
+                    })
                 } else if !online || pending.len() > 2048 {
                     Err(anyhow::anyhow!(model.language.text("Network unavailable or busy.", "ネットワークが利用できないか混雑しています。")))
                 } else {
@@ -363,23 +413,19 @@ async fn worker(
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    if let Some(Command::Trip {
+        command: TripCommand::New { out },
+    }) = cli.command
+    {
+        return write_trip_file(&out, &protocol::PortableTrip::generate()?);
+    }
     if let Some(Command::Veranda {
         command: VerandaCommand::New { name, out },
     }) = cli.command
     {
         let snippet = config::Veranda::generate(name)?;
         if let Some(path) = out {
-            let mut options = std::fs::OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            let mut file = options
-                .open(&path)
-                .with_context(|| format!("creating {}", path.display()))?;
-            file.write_all(snippet.as_bytes())?;
+            config::private_file::write(&path, &snippet)?;
             eprintln!("Created private veranda config: {}", path.display());
         } else {
             print!("{snippet}");
@@ -410,6 +456,19 @@ async fn main() -> Result<()> {
         ),
         None => {}
     }
+    let (scope, veranda_name) = match config.veranda {
+        Some(veranda) => {
+            let (scope, name) = veranda.into_scope()?;
+            (scope, Some(name))
+        }
+        None => (scope::Scope::Public, None),
+    };
+    if let Some(Command::Trip {
+        command: TripCommand::Find(find),
+    }) = cli.command
+    {
+        return find.run(&scope, std::io::stdout().lock());
+    }
     let invite_base = match std::env::var("ENGAWA_INVITE_BASE") {
         Ok(value) => invite_base(&value)?,
         Err(std::env::VarError::NotPresent) => invite_base(&config.invite_base)?,
@@ -432,20 +491,14 @@ async fn main() -> Result<()> {
         .or(config.data_dir)
         .or_else(|| dirs::data_local_dir().map(|p| p.join("engawa")))
         .context("no profile directory; specify --data-dir")?;
-    let (scope, veranda_name) = match config.veranda {
-        Some(veranda) => {
-            let (scope, name) = veranda.into_scope()?;
-            (scope, Some(name))
-        }
-        None => (scope::Scope::Public, None),
-    };
+    let identity = config.identity.map(|i| i.resolve(&scope)).transpose()?;
     let (dir, session) = if matches!(cli.command, Some(Command::Peer | Command::Chat(_))) {
         let chat_dir = dir.join("cli");
         let profile = cli_peer::Profile::new(
             &chat_dir,
             &scope,
             veranda_name.as_deref(),
-            config.identity.as_ref(),
+            identity.as_ref(),
             &config.favorites,
             config.history,
         )?;
@@ -461,7 +514,7 @@ async fn main() -> Result<()> {
         config.favorites,
         scope.clone(),
         veranda_name,
-        config.identity,
+        identity,
         config.history,
         language,
     )?;
@@ -470,7 +523,8 @@ async fn main() -> Result<()> {
         kaishin::Checker::new("engawa", update).spawn_auto_update();
     }
     let (jobs, requests) = mpsc::channel(32);
-    let (commands, cmd_rx) = mpsc::channel(64);
+    // Leave backpressure in the model's policy-checked FIFO, not in the transport.
+    let (commands, cmd_rx) = mpsc::channel(1);
     let (events, event_rx) = mpsc::channel(64);
     let network_task = tokio::spawn(async move {
         if let Err(e) = network::run(cmd_rx, events, scope, language).await {
@@ -567,5 +621,28 @@ mod tests {
             assert_eq!(output.contains(url), terminal);
             assert_eq!(output.contains("private-session"), terminal);
         }
+    }
+
+    #[test]
+    fn portable_trip_requires_a_new_private_output_file() -> Result<()> {
+        assert!(Cli::try_parse_from(["engawa", "trip", "new"]).is_err());
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("portable.trip");
+        let trip = protocol::PortableTrip::generate()?;
+        write_trip_file(&path, &trip)?;
+        let text = std::fs::read_to_string(&path)?;
+        assert!(protocol::PortableTrip::parse(&text).is_ok());
+        assert!(write_trip_file(&path, &trip).is_err());
+        assert!(std::fs::read_to_string(&path)? == text);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt, symlink};
+            assert_eq!(std::fs::metadata(&path)?.permissions().mode() & 0o077, 0);
+            let link = tmp.path().join("symlink");
+            symlink(&path, &link)?;
+            assert!(write_trip_file(&link, &trip).is_err());
+            assert!(std::fs::read_to_string(path)? == text);
+        }
+        Ok(())
     }
 }

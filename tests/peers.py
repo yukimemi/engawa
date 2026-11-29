@@ -12,10 +12,11 @@ from urllib.request import ProxyHandler, Request, build_opener
 
 
 @contextmanager
-def peer(binary, directory, seed="", language=None):
+def peer(binary, directory, seed="", language=None, *, config=None):
     directory.mkdir(exist_ok=True)
-    config = directory / "config.toml"
-    config.write_text("auto_update = false\n" + (f'language = "{language}"\n' if language else ""), encoding="utf-8")
+    if config is None:
+        config = directory / "config.toml"
+        config.write_text("auto_update = false\n" + (f'language = "{language}"\n' if language else ""), encoding="utf-8")
     env = {**os.environ, "ENGAWA_PEER": seed}
     env.pop("ENGAWA_LANGUAGE", None)
     proc = subprocess.Popen(

@@ -156,6 +156,69 @@ pub(crate) fn is_hex(s: &str, len: usize) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+pub(crate) const TRIP_ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
+
+/// First 80 fingerprint bits as unpadded lowercase RFC 4648 Base32.
+pub(crate) fn trip_mark(public_key_hex: &[u8]) -> [u8; 16] {
+    let hash = digest("engawa/v1/trip-fingerprint", &[public_key_hex]);
+    let mut mark = [0; 16];
+    let (chunks, _) = hash.as_bytes()[..10].as_chunks::<5>();
+    for (&[a, b, c, d, e], out) in chunks.iter().zip(mark.as_chunks_mut::<8>().0) {
+        let bits = u64::from_be_bytes([0, 0, 0, a, b, c, d, e]);
+        for (i, ch) in out.iter_mut().enumerate() {
+            *ch = TRIP_ALPHABET[((bits >> (35 - 5 * i)) & 31) as usize];
+        }
+    }
+    mark
+}
+
+/// The printable recovery code belongs to the user; only a veranda-derived key signs posts.
+pub(crate) struct PortableTrip([u8; 32]);
+
+impl PortableTrip {
+    const PREFIX: &'static str = "engawa-trip-v1-";
+    const INVALID: &'static str = "Invalid portable trip recovery code";
+
+    pub(crate) fn generate() -> Result<Self> {
+        let mut seed = [0; 32];
+        getrandom::fill(&mut seed)?;
+        Ok(Self(seed))
+    }
+
+    fn checksum(&self) -> blake3::Hash {
+        digest("engawa/v1/portable-trip-checksum", &[&self.0])
+    }
+
+    pub(crate) fn phrase(&self) -> String {
+        let mut bytes = Vec::with_capacity(Self::PREFIX.len() + 72);
+        bytes.extend_from_slice(Self::PREFIX.as_bytes());
+        bytes.resize(Self::PREFIX.len() + 72, 0);
+        let (seed, check) = bytes[Self::PREFIX.len()..].split_at_mut(64);
+        hex::encode_to_slice(self.0, seed).expect("64 hex digits");
+        hex::encode_to_slice(&self.checksum().as_bytes()[..4], check).expect("8 hex digits");
+        String::from_utf8(bytes).expect("ASCII recovery code")
+    }
+
+    pub(crate) fn parse(text: &str) -> Result<Self> {
+        let hex = text.trim().strip_prefix(Self::PREFIX).unwrap_or("");
+        ensure!(is_hex(hex, 72), Self::INVALID);
+        let mut decoded = [0; 36];
+        hex::decode_to_slice(hex, &mut decoded).expect("validated hex");
+        let (seed, check) = decoded.split_first_chunk().expect("32-byte seed");
+        let trip = Self(*seed);
+        ensure!(&trip.checksum().as_bytes()[..4] == check, Self::INVALID);
+        Ok(trip)
+    }
+
+    pub(crate) fn signing_key(&self, scope: &crate::scope::Scope) -> SigningKey {
+        let seed = digest(
+            "engawa/v1/portable-trip-signing-key",
+            &[&self.0, scope.lobby_topic().as_bytes()],
+        );
+        SigningKey::from_bytes(seed.as_bytes())
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Room {
@@ -176,7 +239,7 @@ pub(crate) struct RoomOwner {
 }
 
 impl Room {
-    fn validate_name(name: &str) -> Result<()> {
+    pub(crate) fn validate_name(name: &str) -> Result<()> {
         ensure!(
             !name.is_empty()
                 && name.len() <= 96
@@ -510,8 +573,12 @@ impl Record {
         Some(match &identity.trip {
             None => identity.name.clone(),
             Some(trip) => {
-                let hash = digest("engawa/v1/trip-fingerprint", &[trip.key.as_bytes()]).to_hex();
-                format!("{} ◆{}", identity.name, &hash.as_str()[..16])
+                let mark = trip_mark(trip.key.as_bytes());
+                format!(
+                    "{} ◆{}",
+                    identity.name,
+                    str::from_utf8(&mark).expect("Base32 is ASCII")
+                )
             }
         })
     }
@@ -687,6 +754,56 @@ mod tests {
     }
 
     #[test]
+    fn portable_trip_requires_an_intact_code_and_only_shares_within_a_veranda() -> Result<()> {
+        use crate::scope::Scope;
+        let original = PortableTrip::generate()?;
+        let code = original.phrase();
+        let imported = PortableTrip::parse(&format!("{code}\r\n"))?;
+        let public = original.signing_key(&Scope::Public).verifying_key();
+        assert_eq!(public, imported.signing_key(&Scope::Public).verifying_key());
+        let private = Scope::from_key_hex(&"ab".repeat(32))?;
+        let other = Scope::from_key_hex(&"cd".repeat(32))?;
+        let first = imported.signing_key(&private).verifying_key();
+        assert_eq!(first, original.signing_key(&private).verifying_key());
+        assert_ne!(first, public);
+        assert_ne!(first, imported.signing_key(&other).verifying_key());
+        let mut typo = code.into_bytes();
+        let digit = &mut typo[PortableTrip::PREFIX.len()];
+        *digit = if *digit == b'0' { b'1' } else { b'0' };
+        for bad in ["#cat", std::str::from_utf8(&typo)?] {
+            assert_eq!(
+                PortableTrip::parse(bad).err().unwrap().to_string(),
+                PortableTrip::INVALID
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn portable_v1_codes_recover_the_same_identity_after_upgrades() -> Result<()> {
+        use crate::scope::Scope;
+        let code = concat!(
+            "engawa-trip-v1-000102030405060708090a0b0c0d0e0f",
+            "101112131415161718191a1b1c1d1e1f79c9f53d"
+        );
+        let trip = PortableTrip::parse(code)?;
+        assert_eq!(trip.phrase(), code);
+        for (scope, expected) in [
+            (Scope::Public, "fixture ◆shfo3kwnonmaoxy2"),
+            (
+                Scope::from_key_hex(&"ab".repeat(32))?,
+                "fixture ◆crh755yfc3r56rne",
+            ),
+        ] {
+            let room_key = SigningKey::from_bytes(&[42; 32]);
+            let key = trip.signing_key(&scope);
+            let record = Record::named(&room_key, "room", 10, "post", "fixture", Some(&key))?;
+            assert_eq!(record.display_author().as_deref(), Some(expected));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn trip_label_follows_trip_key_not_room_author_or_nonce() -> Result<()> {
         let key = SigningKey::from_bytes(&[1; 32]);
         let trip = SigningKey::from_bytes(&[2; 32]);
@@ -700,7 +817,9 @@ mod tests {
         assert!(c.verified("a", 0, 10));
         assert!(plain.verified("a", 0, 10));
         let label = a.display_author().unwrap();
-        assert!(is_hex(label.strip_prefix("ゆき ◆").unwrap(), 16));
+        let mark = label.strip_prefix("ゆき ◆").unwrap();
+        assert_eq!(mark.len(), 16);
+        assert!(mark.bytes().all(|b| TRIP_ALPHABET.contains(&b)));
         assert_eq!(b.display_author().as_ref(), Some(&label));
         assert_ne!(c.display_author().as_ref(), Some(&label));
         assert_eq!(plain.display_author().as_deref(), Some("ゆき"));

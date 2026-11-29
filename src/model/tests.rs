@@ -16,7 +16,8 @@ fn public_model(dir: &Path) -> Result<Model> {
 fn named(trip: bool) -> Identity {
     Identity {
         name: "ゆき".into(),
-        trip,
+        profile_trip: trip,
+        portable_key: None,
     }
 }
 
@@ -588,7 +589,7 @@ fn identity_posts_display_for_peers_and_only_trip_creates_a_key() -> Result<()> 
     let mut peer = public_model(b.path())?;
     let mut stored = false;
     for identity in [None, Some(named(false)), Some(named(true)), None] {
-        let trip = identity.as_ref().is_some_and(|i| i.trip);
+        let trip = identity.as_ref().is_some_and(|i| i.profile_trip);
         let expected = if identity.is_some() {
             "ゆき"
         } else {
@@ -616,7 +617,11 @@ fn identity_posts_display_for_peers_and_only_trip_creates_a_key() -> Result<()> 
                 .unwrap()
                 .strip_prefix("ゆき ◆")
                 .unwrap();
-            assert!(is_hex(tag, 16));
+            assert_eq!(tag.len(), 16);
+            assert!(
+                tag.bytes()
+                    .all(|b| crate::protocol::TRIP_ALPHABET.contains(&b))
+            );
         } else {
             assert_eq!(post["author"], expected);
         }
@@ -636,6 +641,78 @@ fn identity_posts_display_for_peers_and_only_trip_creates_a_key() -> Result<()> 
         stored |= trip;
         assert_eq!(model.durable.table_exists(None, "trip_key")?, stored);
     }
+    Ok(())
+}
+
+#[test]
+fn portable_trip_shares_the_display_not_post_ownership_or_the_profile_trip() -> Result<()> {
+    let a = tempdir()?;
+    let b = tempdir()?;
+    let portable = crate::protocol::PortableTrip::generate()?;
+    let open = |dir: &Path, use_portable: bool| {
+        let identity = if use_portable {
+            Identity {
+                portable_key: Some(portable.signing_key(&Scope::Public)),
+                ..named(false)
+            }
+        } else {
+            named(true)
+        };
+        Model::open(
+            dir,
+            vec![],
+            Scope::Public,
+            None,
+            Some(identity),
+            History::default(),
+            Language::En,
+        )
+    };
+    let mut original = open(a.path(), false)?;
+    let room = enter(&mut original, "shared", true)?;
+    original.action("send", json!({"text":"before import"}))?;
+    let old = original.state()?["messages"][0].clone();
+    drop(original);
+
+    let mut sender = open(a.path(), true)?;
+    let mut peer = open(b.path(), true)?;
+    enter(&mut sender, "shared", true)?;
+    assert_eq!(sender.state()?["messages"][0], old);
+    enter(&mut peer, "shared", true)?;
+    let packet = sent(sender.action("send", json!({"text":"after import"}))?)
+        .pop()
+        .unwrap();
+    let state = sender.state()?;
+    let post = state["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["text"] == "after import")
+        .unwrap();
+    assert_ne!(post["author"], old["author"]);
+    sender.action("retract", json!({"id":old["id"]}))?;
+    peer.event(Event::Room(room, packet))?;
+    let remote = &peer.state()?["messages"][0];
+    assert_eq!(remote["author"], post["author"]);
+    assert_eq!(remote["mine"], false);
+    assert!(peer.action("retract", json!({"id":post["id"]})).is_err());
+    peer.action("send", json!({"text":"from second profile"}))?;
+    let state = peer.state()?;
+    let other = state["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["mine"] == true)
+        .unwrap();
+    assert_eq!(other["author"], post["author"]);
+    assert_ne!(other["sender_key"], post["sender_key"]);
+    assert!(!peer.durable.table_exists(None, "trip_key")?);
+    drop(sender);
+
+    let mut original = open(a.path(), false)?;
+    enter(&mut original, "another room", true)?;
+    original.action("send", json!({"text":"after opt-out"}))?;
+    assert_eq!(original.state()?["messages"][0]["author"], old["author"]);
     Ok(())
 }
 
@@ -1082,3 +1159,4 @@ fn concurrent_owner_sessions_advance_one_revision_and_honor_a_stored_close() -> 
 }
 
 mod moderation;
+mod room_preferences;

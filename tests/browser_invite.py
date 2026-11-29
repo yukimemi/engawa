@@ -125,7 +125,7 @@ def check_lobby(engine, host, guest, room_url, lobby_url, desktop_room, phone_la
         # Create the room on a phone: its advertised endpoint is not the inviting PC.
         phone_room = 'from-phone-' + secrets.token_hex(5)
         if not guest.locator('#name').is_visible():
-            guest.locator('#directory details > summary').click()
+            guest.locator('#create').locator('..').locator('summary').click()
         guest.locator('#name').fill(phone_room)
         guest.locator('#history').select_option('on')
         guest.locator('#create button[type=submit]').click()
@@ -275,7 +275,42 @@ def phone_filters(host, guest):
     expect(row).to_be_visible()
 
 
-def smoke(binary, relay, base=None, private=False):
+def portable_identity(host, guest, invite, code, native_label, local_label):
+    def settings():
+        if not guest.locator('#identity-settings').evaluate('(el) => el.open'):
+            guest.locator('#identity-settings > summary').click()
+
+    def post(text, label):
+        guest.locator('#draft').fill(text)
+        guest.locator('#send').click()
+        item = host.locator('#messages li').filter(has_text=text)
+        expect(item.locator('small')).to_have_text(label, timeout=30000)
+        expect(item.locator('.retract')).to_be_hidden()
+
+    settings()
+    field = guest.locator('#trip-code')
+    guest.locator('#generate-trip').click()
+    expect(field).to_have_value(re.compile(r'^engawa-trip-v1-'))
+    guest.locator('#clear-trip').click()
+    expect(field).to_have_attribute('type', 'password')
+    field.fill(code)
+    guest.locator('#import-trip').click()
+    expect(field).to_have_value('')
+    guest.goto('about:blank')
+    guest.goto(invite)
+    guest.locator('#join').click()
+    expect(guest.locator('#messages')).to_contain_text('Same handle, another device')
+    post('Using the desktop trip', native_label)
+    original = guest.locator('#messages li').filter(has_text='Before the phone joined')
+    expect(original.locator('.retract')).to_be_hidden()
+    settings()
+    guest.locator('#forget-trip').click()
+    guest.locator('#portable-status:not(:empty)').wait_for()
+    post('Back to my original trip', local_label)
+    expect(host.locator('#messages li').filter(has_text='Using the desktop trip').locator('small')).to_have_text(native_label)
+
+
+def smoke(binary, relay, base=None, private=False, *, portable=False, check_preferences=False):
     with ExitStack() as stack:
         if not base:
             site = Path(__file__).resolve().parents[1] / 'target/invite-site'
@@ -297,8 +332,14 @@ def smoke(binary, relay, base=None, private=False):
             key = tomllib.loads(conf.read_text(encoding='utf-8'))['veranda']['key']
         else:
             conf.touch()
+        trip_config = ''
+        if portable:
+            recovery = Path(profile) / 'fixture.trip'
+            subprocess.run([str(binary.resolve()), 'trip', 'new', '--out', str(recovery)], check=True)
+            code = recovery.read_text(encoding='utf-8').strip()
+            trip_config = 'trip_file = "fixture.trip"\n'
         conf.write_text('language = "ja"\n' + conf.read_text(encoding='utf-8') +
-                        '\n[identity]\nname = "ゆき"\ntrip = true\n', encoding='utf-8')
+                        '\n[identity]\nname = "ゆき"\ntrip = true\n' + trip_config, encoding='utf-8')
         env.pop('ENGAWA_LANGUAGE', None)
         node = subprocess.Popen([str(binary.resolve()), '--config', str(conf), '--data-dir', profile, 'serve', '--stdio'],
                                 env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
@@ -308,7 +349,9 @@ def smoke(binary, relay, base=None, private=False):
         engine = pw.webkit.launch()
         stack.callback(engine.close)
         host = engine.new_page()
-        guest = engine.new_page(viewport={'width': 390, 'height': 844}, is_mobile=True, has_touch=True)
+        phone_profile = engine.new_context(viewport={'width': 390, 'height': 844}, is_mobile=True, has_touch=True)
+        stack.callback(phone_profile.close)
+        guest = phone_profile.new_page()
         guest.set_default_timeout(60000)
         requests = []
         guest.on('request', lambda req: requests.append(req.url))
@@ -339,7 +382,7 @@ def smoke(binary, relay, base=None, private=False):
         fields = parse_qs(urlsplit(invite).fragment)
         assert fields['v'] == ['4' if private else '3']
         assert set(json.loads(fields['owner'][0])) == {'key', 'revision', 'closed', 'signature'}
-        if private:
+        if private and not check_preferences:
             check_private_invite(engine, invite, lobby_url, key, veranda)
         guest.goto(invite)
         expect(guest.locator('#language')).to_have_value('en')
@@ -357,6 +400,11 @@ def smoke(binary, relay, base=None, private=False):
         expect(guest.locator('#chat')).to_be_hidden()
         guest.locator('#join').click()
         expect(guest.locator('#messages')).to_contain_text('Before the phone joined', timeout=60000)
+        if check_preferences:
+            from room_preferences import check
+            check(host, guest, invite, name, fields['room'][0])
+            print('PASS: private room aliases, mute, block, hidden list, cross-tab exit and invite recovery')
+            return
         guest.locator('#draft').fill('こんにちは from the phone')
         guest.locator('#send').click()
         remote = host.locator('#messages li').filter(has_text='こんにちは from the phone')
@@ -364,7 +412,7 @@ def smoke(binary, relay, base=None, private=False):
         expect(remote.locator('.retract')).to_be_hidden()
         expect(remote.locator('small')).to_have_text('名無しさん')
         native = guest.locator('#messages li').filter(has_text='Before the phone joined').locator('small')
-        trip = re.compile(r'^ゆき ◆[0-9a-f]{16}$')
+        trip = re.compile(r'^ゆき ◆[a-z2-7]{16}$')
         expect(native).to_have_text(trip)
         native_label = native.inner_text()
         guest.locator('#identity-settings > summary').click()
@@ -376,6 +424,11 @@ def smoke(binary, relay, base=None, private=False):
         phone = host.locator('#messages li').filter(has_text='Same handle, another device').locator('small')
         expect(phone).to_have_text(trip, timeout=30000)
         assert phone.inner_text() != native_label
+        if portable:
+            portable_identity(host, guest, invite, code, native_label, phone.inner_text())
+            assert all(code not in url for url in requests)
+            print('PASS: phone imports the native trip, reloads, posts without taking ownership, and restores its original trip')
+            return
         host.locator('#draft').fill('Hello from the desktop')
         host.locator('#compose button').click()
         expect(guest.locator('#messages')).to_contain_text('Hello from the desktop', timeout=20000)
@@ -409,5 +462,9 @@ if __name__ == '__main__':
     parser.add_argument('--relay', default='https://aps1-1.relay.n0.iroh.link/')
     parser.add_argument('--site', help='Test an already-deployed invite site instead of the local bundle')
     parser.add_argument('--private', action='store_true', help='Use a new private veranda and test membership isolation')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--room-preferences', action='store_true', help='Check private room preferences on a desktop and two phone tabs')
+    mode.add_argument('--portable-trip', action='store_true', help='Verify cross-device trip import in a new private veranda')
     args = parser.parse_args()
-    smoke(args.binary, args.relay, args.site, args.private)
+    smoke(args.binary, args.relay, args.site, args.private or args.room_preferences or args.portable_trip,
+          portable=args.portable_trip, check_preferences=args.room_preferences)

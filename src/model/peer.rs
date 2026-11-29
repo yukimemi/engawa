@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 
 use super::*;
-use crate::cli_peer::{ModerateAction, Operation, Reply, WatchEvents};
+use crate::cli_peer::{ModerateAction, Operation, Reply, RoomPrefAction, WatchEvents};
 
 impl View {
     pub(super) fn peer_json(&self) -> Value {
@@ -14,20 +14,40 @@ impl Model {
         self.watchers = None;
     }
 
-    fn resolve(&self, target: &str) -> Result<&Room> {
-        let name = target.strip_prefix('#').unwrap_or(target);
-        if !target.starts_with('#')
-            && let Some(listing) = self.listings.get(target)
+    fn resolve(&self, target: &str) -> Result<Room> {
+        if is_hex(target, 64)
+            && (self.listings.contains_key(target)
+                || self
+                    .durable
+                    .prepare_cached("SELECT 1 FROM room_prefs WHERE id=?1")?
+                    .exists([target])?)
         {
-            return Ok(&listing.room);
+            return self.known_room(target);
         }
-        let mut matches = self.listings.values().filter(|l| l.room.name == name);
-        let listing = matches.next().context("room not known to this peer; discovery is asynchronous, check `rooms --json` and retry")?;
-        ensure!(
-            matches.next().is_none(),
-            "ambiguous room name; use an exact room id from `rooms --json`"
-        );
-        Ok(&listing.room)
+        let name = target.strip_prefix('#').unwrap_or(target);
+        let ambiguous = "ambiguous room name or alias; use an exact id from `rooms --json` or `rooms --hidden --json`";
+        let mut listed = None;
+        for l in self.listings.values().filter(|l| l.room.name == name) {
+            let room = self.known_room(&l.room.id)?;
+            // Another session may already have received a signed rename.
+            if room.name == name {
+                ensure!(listed.is_none(), ambiguous);
+                listed = Some(room);
+            }
+        }
+        // The same id can match its official name and its alias. Count it once,
+        // including when a preference is the only local record left for a room.
+        let mut stmt = self.durable.prepare_cached(
+            "SELECT id FROM room_prefs WHERE (name=?1 OR alias=?1) AND id IS NOT ?2 LIMIT 2",
+        )?;
+        let mut rows = stmt.query(params![name, listed.as_ref().map(|r| &r.id)])?;
+        if let Some(row) = rows.next()? {
+            ensure!(listed.is_none(), ambiguous);
+            let room = self.known_room(row.get_ref(0)?.as_str()?)?;
+            ensure!(rows.next()?.is_none(), ambiguous);
+            return Ok(room);
+        }
+        listed.context("room not known to this peer; check `rooms --json` or `rooms --hidden --json` and retry")
     }
 
     pub(crate) fn peer_command(
@@ -37,10 +57,12 @@ impl Model {
     ) -> Result<Reply> {
         let time = now();
         let target = match &op {
-            Operation::Rooms => {
-                return Ok(Reply::one(
-                    json!({"rooms":self.known_rooms(time),"complete":false}),
-                ));
+            Operation::Rooms { hidden } => {
+                let (rooms, hidden_rooms) = self.known_rooms(time)?;
+                return Ok(Reply::one(json!({
+                    "rooms": if *hidden { hidden_rooms } else { rooms },
+                    "complete": false
+                })));
             }
             Operation::Read { room, limit } => {
                 ensure!(
@@ -51,12 +73,31 @@ impl Model {
             }
             Operation::Send { room, .. }
             | Operation::Watch { room }
-            | Operation::Moderate { room, .. } => room,
+            | Operation::Moderate { room, .. }
+            | Operation::RoomPref { room, .. } => room,
         };
         if self.watchers.is_some() {
             self.sync_policy()?;
         }
         let room = self.resolve(target)?;
+        if let Operation::RoomPref { action, .. } = op {
+            let (action, value) = match &action {
+                RoomPrefAction::Alias { text } => ("alias", Some(text.as_str())),
+                RoomPrefAction::Mute => ("mute", None),
+                RoomPrefAction::Block => ("block", None),
+                RoomPrefAction::Show => ("show", None),
+            };
+            pending.extend(self.room_pref(&room.id, action, value)?);
+            return Ok(Reply::one(json!({"room":{
+                "id":room.id, "name":room.name, "alias":self.room_alias(&room.id)?,
+                "visibility":self.room_visibility(&room.id)?
+            }})));
+        }
+        let blocked = self.language.text(
+            "This room is blocked locally. Use `room-pref ROOM show` to restore access.",
+            "この部屋はローカルでブロックされています。`room-pref ROOM show` で解除してください。",
+        );
+        self.ensure_room_allowed(&room.id)?;
         if self.joined.as_ref().is_none_or(|j| j.room.id != room.id) {
             ensure!(
                 self.watchers
@@ -66,12 +107,12 @@ impl Model {
             );
             // Join and any send enter the same FIFO during this single actor turn.
             // Even an invalid send must not leave the model ahead of its transport.
-            pending.extend(self.join(room.clone(), time)?);
+            pending.extend(self.join(room, time)?);
         }
         if let Operation::Send { text, .. } = op {
             pending.extend(self.action("send", json!({"text":text}))?);
             return Ok(Reply::one(
-                json!({"room":self.joined.as_ref().unwrap().room,"status":"queued_locally"}),
+                json!({"room":self.joined.as_ref().context(blocked)?.room,"status":"queued_locally"}),
             ));
         }
         self.sync_policy()?;
@@ -85,15 +126,15 @@ impl Model {
                 ModerateAction::RemoveWord { word } => Some(("remove_word", word)),
             };
             if let Some((action, value)) = edit {
-                let id = self.joined.as_ref().unwrap().room.id.clone();
+                let id = self.joined.as_ref().context(blocked)?.room.id.clone();
                 self.moderate(&id, action, &value)?;
             }
-            let j = self.joined.as_ref().unwrap();
+            let j = self.joined.as_ref().context(blocked)?;
             return Ok(Reply::one(
                 json!({"room":j.room,"moderation":j.policy.rules}),
             ));
         }
-        let joined = self.joined.as_ref().unwrap();
+        let joined = self.joined.as_ref().context(blocked)?;
         let watch = matches!(op, Operation::Watch { .. });
         let limit = if let Operation::Read { limit, .. } = op {
             limit
@@ -133,6 +174,38 @@ impl Model {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preference_selection_never_joins_and_ids_take_precedence() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut model = Model::open(
+            dir.path(),
+            vec![],
+            Scope::Public,
+            None,
+            None,
+            History::default(),
+            Language::En,
+        )?;
+        let room = model.resolve("#質問")?;
+        let other = model.resolve("#もくもく")?;
+        let mut pending = VecDeque::new();
+        for alias in [&room.name, &other.id] {
+            model.peer_command(
+                Operation::RoomPref {
+                    room: room.id.clone(),
+                    action: RoomPrefAction::Alias {
+                        text: alias.clone(),
+                    },
+                },
+                &mut pending,
+            )?;
+            assert_eq!(model.resolve(&format!("#{alias}"))?.id, room.id);
+        }
+        assert_eq!(model.resolve(&other.id)?.id, other.id);
+        assert!(model.joined.is_none() && pending.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn exact_selection_and_atomic_room_transitions() -> Result<()> {
