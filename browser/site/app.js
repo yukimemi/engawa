@@ -40,7 +40,7 @@ async function loadRuntime() {
 }
 
 function policy(history) {
-  return history ? '履歴あり · 履歴を持つ参加者から直近7日・最大200件を同期します。' : '履歴なし · 入室中に届いた発言だけを表示します。';
+  return history ? '履歴あり · このブラウザーに直近7日・最大200件を保存し、同じ部屋の参加者と同期します。' : '履歴なし · 発言は保存せず、入室中に届いたものだけを表示します。';
 }
 
 function controls() {
@@ -240,7 +240,7 @@ $('back-to-lobby').onclick = () => mutate(s => s.guest.leave_room(), undefined, 
 $('leave').onclick = () => {
   const lobby = session?.mode === 'lobby';
   retryMode = null; stop(); error();
-  label($('status'), lobby ? 'ロビーから切断しました。この端末の発言一覧を消去しました。' : '退室しました。この端末の発言一覧を消去しました。');
+  label($('status'), lobby ? 'ロビーから切断しました。' : '退室しました。');
 };
 $('name').oninput = controls;
 $('create').onsubmit = e => {

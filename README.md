@@ -25,7 +25,7 @@ The phone runs its own iroh endpoint and signs its own posts; it never receives 
 
 Room listings come from signed gossip announcements, not a central directory. To reach a participant on another relay, the mobile lobby can use iroh's public address lookup for an endpoint ID and relay address. Room names, policies, and chat messages are not published to that lookup service.
 
-Guest messages and keys live in tab memory. Retained rooms can supply recent posts from online peers; a reload or new guest session loses the ability to withdraw that session's posts. A live-only room never supplies history.
+In a retained room, the guest stores its room-specific signing key and recent signed posts in this browser's IndexedDB. Rejoining from the same browser profile and site restores the conversation, including the ability to withdraw your own saved posts. Clearing the site's data also clears those local copies and keys. Private browsing or browser storage eviction can remove them sooner. Live-only rooms never write their posts or keys to IndexedDB.
 
 ### Host the static invite page
 
@@ -46,7 +46,7 @@ For an opt-in end-to-end check, build the native binary and site, install Python
 Built-in rooms always appear in the lobby. Other rooms are announced by their participants. An activity indicator means a peer was seen recently, not that an exact number of people are online.
 
 - **Live only:** The client keeps messages in memory while you're in the room and discards them when you leave.
-- **With history:** Each peer keeps up to 200 posts per room from the last seven days in a local SQLite database. Returning peers exchange history. A newcomer can't fetch a conversation from a peer that's offline. Data that expires while the app is closed is pruned when it runs again.
+- **With history:** Each peer keeps up to 200 posts per room from the last seven days (SQLite on desktop, IndexedDB on mobile). Leaving does not erase copies that other participants already received. If Alice wrote a post alone, Bob cannot fetch it while Alice is offline; when both are back in the same room, their clients exchange missing signed posts and withdrawals without duplicating messages. Expired data is pruned when the store is used again.
 
 The history policy is part of the room ID. Two rooms can share a display name without sharing messages. Withdrawing your own post sends a signed removal notice; it can't erase screenshots, backups, or copies kept by other clients.
 

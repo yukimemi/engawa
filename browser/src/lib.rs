@@ -5,6 +5,7 @@ mod lobby_wire;
 #[path = "../../src/protocol.rs"]
 mod protocol;
 mod session;
+mod storage;
 mod transcript;
 
 use std::time::Duration;
@@ -244,11 +245,7 @@ async fn start(
         finished,
     };
     spawn_local(async move {
-        let serving = tokio::select! {
-            biased;
-            _ = stop.cancelled() => Ok(()),
-            result = session.serve(input, &on_update) => result,
-        };
+        let serving = session.serve(input, &on_update, &stop).await;
         stop.cancel();
         drop(session);
         drop(listener);

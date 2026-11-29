@@ -11,13 +11,17 @@ fn new_transcript(room: Room, now: i64) -> Transcript {
 }
 
 fn incoming(ledger: &mut Transcript, packet: Packet, time: i64) -> Vec<Packet> {
-    ledger
-        .receive(packet, time)
-        .unwrap()
-        .1
-        .into_iter()
-        .map(|wire| serde_json::from_slice(&wire).unwrap())
-        .collect()
+    ledger.expire(time);
+    match ledger.receive(packet, time).unwrap() {
+        transcript::Incoming::Verified(record) => {
+            ledger.apply(record);
+            Vec::new()
+        }
+        transcript::Incoming::Replies(replies) => replies
+            .into_iter()
+            .map(|wire| serde_json::from_slice(&wire).unwrap())
+            .collect(),
+    }
 }
 
 fn messages(ledger: &Transcript) -> Vec<Value> {
@@ -163,25 +167,125 @@ fn lobby_bootstrap_cannot_smuggle_a_room_or_alternate_address() {
 }
 
 #[test]
-fn switching_discards_live_bodies_but_retains_history_and_ownership() {
+fn switching_discards_live_bodies() {
     let time = 2 * WEEK;
-    for history in [false, true] {
-        let mut ledger = new_transcript(Room::new("同じ名前", history).unwrap(), time);
-        let packet = ledger.post("切り替え前", time).unwrap();
-        incoming(&mut ledger, packet, time);
-        let id = messages(&ledger)[0]["id"].as_str().unwrap().to_owned();
-        ledger.leave();
-        ledger.resume(time + 1);
-        if history {
-            assert!(messages(&ledger)[0]["mine"].as_bool().unwrap());
-            assert!(ledger.retract(&id, time + 1).is_ok());
-        } else {
-            assert!(messages(&ledger).is_empty());
-            assert!(ledger.retract(&id, time + 1).is_err());
-        }
-    }
+    let mut ledger = new_transcript(Room::new("中継のみ", false).unwrap(), time);
+    let packet = ledger.post("切り替え前", time).unwrap();
+    incoming(&mut ledger, packet, time);
+    let id = messages(&ledger)[0]["id"].as_str().unwrap().to_owned();
+    ledger.leave();
+    ledger.resume(time + 1);
+    assert!(messages(&ledger).is_empty());
+    assert!(ledger.retract(&id, time + 1).is_err());
     assert_eq!(
         serde_json::to_value(transcript::Messages(None)).unwrap(),
         json!([])
     );
+}
+
+#[test]
+fn restored_signer_can_withdraw_its_post_and_sync_offline_work() {
+    let time = 2 * WEEK;
+    let room = Room::new("再入室", true).unwrap();
+    let secret = [21; 32];
+    let key = ed25519_dalek::SigningKey::from_bytes(&secret);
+    let own = protocol::Record::new(&key, &room.id, time, "一人で投稿").unwrap();
+    let id = own.id(&room.id);
+    let mut guest = Transcript::restore(
+        room.clone(),
+        time + 1,
+        storage::Stored {
+            key: secret,
+            records: vec![own],
+            floor: None,
+        },
+    );
+    assert_eq!(messages(&guest)[0]["mine"], true);
+    let mut peer = new_transcript(room, time + 1);
+    let offer = incoming(&mut guest, Packet::Hello, time + 1).pop().unwrap();
+    let need = incoming(&mut peer, offer, time + 1).pop().unwrap();
+    let item = incoming(&mut guest, need, time + 1).pop().unwrap();
+    incoming(&mut peer, item, time + 1);
+    assert_eq!(messages(&peer)[0]["text"], "一人で投稿");
+    assert!(peer.retract(&id, time + 1).is_err());
+    let withdrawal = guest.retract(&id, time + 1).unwrap();
+    incoming(&mut peer, withdrawal, time + 1);
+    assert!(messages(&peer).is_empty());
+}
+
+#[test]
+fn restore_floor_and_unseen_withdrawal_prevent_peer_replays() {
+    let time = 2 * WEEK;
+    let room = Room::new("保持境界", true).unwrap();
+    let secret = [31; 32];
+    let key = ed25519_dalek::SigningKey::from_bytes(&secret);
+    let old = protocol::Record::new(&key, &room.id, time - 1, "境界上").unwrap();
+    let post = protocol::Record::new(&key, &room.id, time, "取り消し済み").unwrap();
+    let mut receipt = post.clone();
+    receipt.erase(&key, &room.id).unwrap();
+    let floor = Some((old.stamp, old.id(&room.id)));
+    let mut guest = Transcript::restore(
+        room,
+        time,
+        storage::Stored {
+            key: secret,
+            records: vec![old.clone(), receipt],
+            floor,
+        },
+    );
+    for replay in [old, post] {
+        incoming(&mut guest, Packet::Item(replay), time);
+    }
+    assert!(messages(&guest).is_empty());
+    let replies = incoming(&mut guest, Packet::Hello, time);
+    assert!(matches!(replies.as_slice(), [Packet::Offer(items)] if items.len() == 1 && items[0].1));
+}
+
+#[test]
+fn stale_tab_adopts_transaction_winner_and_does_not_forward_replayed_body() {
+    let time = 2 * WEEK;
+    let room = Room::new("複数タブ", true).unwrap();
+    let key = ed25519_dalek::SigningKey::from_bytes(&[15; 32]);
+    let post = protocol::Record::new(&key, &room.id, time, "古い表示").unwrap();
+    let mut receipt = post.clone();
+    receipt.erase(&key, &room.id).unwrap();
+    let mut guest = new_transcript(room, time);
+    guest.apply(post.clone());
+    let (changed, wire) = guest
+        .committed(
+            post.clone(),
+            storage::Merge {
+                kept: false,
+                withdrawal: Some(receipt),
+                floor: None,
+            },
+            true,
+        )
+        .unwrap();
+    assert!(changed && wire.is_none());
+    incoming(&mut guest, Packet::Item(post), time);
+    assert!(messages(&guest).is_empty());
+}
+
+#[test]
+fn only_in_window_room_bound_records_reach_persistence() {
+    let time = 2 * WEEK;
+    let room = Room::new("検証", true).unwrap();
+    let foreign = Room::new("別室", true).unwrap();
+    let key = ed25519_dalek::SigningKey::from_bytes(&[17; 32]);
+    let mut invalid_receipt = protocol::Record::new(&key, &room.id, time, "改変").unwrap();
+    invalid_receipt.erase(&key, &room.id).unwrap();
+    invalid_receipt.stamp -= 1;
+    let mut guest = new_transcript(room.clone(), time);
+    for invalid in [
+        invalid_receipt,
+        protocol::Record::new(&key, &foreign.id, time, "別室の発言").unwrap(),
+        protocol::Record::new(&key, &room.id, time - WEEK, "期限切れ").unwrap(),
+        protocol::Record::new(&key, &room.id, time + SKEW + 1, "未来").unwrap(),
+    ] {
+        assert!(matches!(
+            guest.receive(Packet::Item(invalid), time).unwrap(),
+            transcript::Incoming::Replies(replies) if replies.is_empty()
+        ));
+    }
 }
