@@ -3,6 +3,8 @@ mod lobby_wire;
 mod model;
 mod network;
 mod protocol;
+mod public_lobby;
+mod rendezvous;
 mod scope;
 
 use std::{

@@ -4,13 +4,13 @@ use anyhow::{Context, Result, ensure};
 use ed25519_dalek::SigningKey;
 use futures_lite::{StreamExt, stream};
 use iroh::{
-    Endpoint, EndpointId, RelayMode, SecretKey, Watcher,
+    Endpoint, EndpointId, RelayMode, RelayUrl, SecretKey, Watcher,
     address_lookup::{
         AddrFilter,
         memory::MemoryLookup,
         pkarr::{PkarrPublisher, PkarrResolver},
     },
-    endpoint::presets,
+    endpoint::{RelayStatus, presets},
     protocol::Router,
 };
 use iroh_gossip::{Event, Gossip, GossipReceiver, GossipSender, JoinOptions, TopicId};
@@ -18,15 +18,15 @@ use js_sys::Function;
 use n0_future::time;
 use serde::Serialize;
 use tokio::sync::mpsc;
-use tokio_util::sync::CancellationToken;
 
 use crate::{
     Action, Command,
     directory::{Directory, Rooms},
-    invite::Bootstrap,
+    invite::{Bootstrap, Invite},
     lobby_wire::{InviteRelay, REFRESH, open_notice, room_topic, signed_notice},
     notify, now,
     protocol::{FRAME, MAX_ROOM_FRAME, Packet, Record, Room},
+    public_lobby,
     scope::Scope,
     storage,
     transcript::{Incoming, Messages, Transcript},
@@ -107,15 +107,19 @@ impl LobbyState {
 }
 
 pub enum Entry {
-    Room(Room),
-    JoinLobby,
-    HostLobby(SecretKey),
+    Public,
+    Room(Invite),
+    JoinLobby(Bootstrap),
+    HostLobby(Bootstrap, SecretKey),
 }
 
 pub struct Session {
     gossip: Gossip,
     key: SecretKey,
     seed: Option<EndpointId>,
+    public_routes: Option<MemoryLookup>,
+    discovery_available: Option<bool>,
+    relay: Option<RelayUrl>,
     sequence: u64,
     scope: Scope,
     lobby: Option<LobbyState>,
@@ -128,37 +132,57 @@ fn seconds() -> u64 {
     (now().max(0) as u64) / 1000
 }
 
+fn live_relay(statuses: &[RelayStatus]) -> Option<&RelayUrl> {
+    statuses.iter().find(|r| r.is_connected()).map(|r| r.url())
+}
+
 impl Session {
     pub async fn connect(
-        bootstrap: Bootstrap,
         entry: Entry,
         owner: &mut Option<Router>,
         callback: &Function,
     ) -> Result<Self> {
-        let seed = (!matches!(entry, Entry::HostLobby(_))).then_some(bootstrap.host.id);
-        let builder = Endpoint::builder(presets::Minimal)
-            .relay_mode(RelayMode::custom([bootstrap.relay.clone()]))
-            .addr_filter(AddrFilter::relay_only());
-        let (builder, direct) = match entry {
-            Entry::HostLobby(key) => (
-                builder
+        let invited = |relay: &RelayUrl| {
+            Endpoint::builder(presets::Minimal).relay_mode(RelayMode::custom([relay.clone()]))
+        };
+        let mut public_routes = None;
+        let (builder, scope, seed, direct) = match entry {
+            Entry::Public => {
+                let routes = MemoryLookup::new();
+                let builder = Endpoint::builder(presets::N0).address_lookup(routes.clone());
+                public_routes = Some(routes);
+                (builder, Scope::Public, None, None)
+            }
+            Entry::HostLobby(bootstrap, key) => (
+                invited(&bootstrap.relay)
                     .secret_key(key)
                     .address_lookup(InviteRelay(bootstrap.relay)),
+                bootstrap.scope,
+                None,
                 None,
             ),
             // Older native peers advertise their endpoint IDs, not their relay URLs.
-            Entry::JoinLobby => (
-                builder
+            Entry::JoinLobby(bootstrap) => (
+                invited(&bootstrap.relay)
                     .address_lookup(InviteRelay(bootstrap.relay))
                     .address_lookup(PkarrPublisher::n0_dns())
                     .address_lookup(PkarrResolver::n0_dns()),
+                bootstrap.scope,
+                Some(bootstrap.host.id),
                 None,
             ),
-            Entry::Room(room) => (
-                builder.address_lookup(MemoryLookup::from_endpoint_info([bootstrap.host])),
-                Some(room),
-            ),
+            Entry::Room(Invite { bootstrap, room }) => {
+                let seed = bootstrap.host.id;
+                (
+                    invited(&bootstrap.relay)
+                        .address_lookup(MemoryLookup::from_endpoint_info([bootstrap.host])),
+                    bootstrap.scope,
+                    Some(seed),
+                    Some(room),
+                )
+            }
         };
+        let builder = builder.addr_filter(AddrFilter::relay_only());
         #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
         let builder = builder.clear_ip_transports();
         let ep = builder.bind().await.context("ピアを起動できません")?;
@@ -176,8 +200,11 @@ impl Session {
             gossip,
             key,
             seed,
+            public_routes,
+            discovery_available: None,
+            relay: None,
             sequence: 0,
-            scope: bootstrap.scope,
+            scope,
             lobby: None,
             room: None,
             last_hello: time::Instant::now(),
@@ -210,7 +237,8 @@ impl Session {
                 cache: VecDeque::new(),
             });
         }
-        session.update(callback, true)?;
+        session.relay = live_relay(&ep.home_relay_status().get()).cloned();
+        session.update(callback)?;
         Ok(session)
     }
 
@@ -218,7 +246,14 @@ impl Session {
         self.room.as_ref().map(|r| r.sub.topic)
     }
 
-    fn update(&self, callback: &Function, relay_ready: bool) -> Result<()> {
+    fn update(&self, callback: &Function) -> Result<()> {
+        #[derive(Serialize)]
+        struct PublicInvite<'a> {
+            v: u8,
+            kind: &'static str,
+            peer: EndpointId,
+            relay: &'a RelayUrl,
+        }
         #[derive(Serialize)]
         struct LobbyView<'a> {
             room: Option<&'a str>,
@@ -228,18 +263,29 @@ impl Session {
         struct Snapshot<'a> {
             status: &'a str,
             connected: bool,
+            ready: bool,
+            #[serde(rename = "publicInvite")]
+            public_invite: Option<PublicInvite<'a>>,
             #[serde(flatten)]
             lobby: Option<LobbyView<'a>>,
             messages: Messages<'a>,
         }
         let room = self.room.as_ref();
         let room_connected = room.is_some_and(|r| r.sub.rx.is_joined());
+        let public = self.public_routes.is_some();
+        let relay = self.relay.as_ref();
         let connected = match (&self.lobby, self.seed) {
-            (Some(_), None) => relay_ready,
-            (Some(lobby), Some(_)) => lobby.sub.rx.is_joined(),
+            (Some(_), None) if !public => relay.is_some(),
+            (Some(lobby), _) => lobby.sub.rx.is_joined(),
             (None, _) => room_connected,
         };
         let status = match (&self.lobby, connected, room, room_connected) {
+            _ if public && relay.is_none() => "公開の縁側のリレーに再接続中",
+            _ if public
+                && (!connected || self.discovery_available == Some(false) || room.is_none()) =>
+            {
+                public_lobby::status(connected, self.discovery_available)
+            }
             (Some(_), false, _, _) => "ロビーに再接続中",
             (Some(_), true, None, _) => "ロビーに接続しました",
             (_, _, _, true) => "部屋に接続しました",
@@ -249,6 +295,13 @@ impl Session {
         let snapshot = Snapshot {
             status: self.notice.as_deref().unwrap_or(status),
             connected,
+            ready: if public { relay.is_some() } else { connected },
+            public_invite: relay.filter(|_| public).map(|relay| PublicInvite {
+                v: 1,
+                kind: "lobby",
+                peer: self.key.public(),
+                relay,
+            }),
             lobby: self.lobby.as_ref().map(|p| LobbyView {
                 room: room.map(|r| r.transcript.room().id.as_str()),
                 rooms: Rooms(&p.directory, self.current()),
@@ -432,7 +485,9 @@ impl Session {
                 let changed = p.directory.observe(topic, room, peer, stamp, t);
                 if let Some(r) = &self.room
                     && current == Some(topic)
-                    && !r.sub.rx.is_joined()
+                    && (!r.sub.rx.is_joined()
+                        || (self.public_routes.is_some()
+                            && !r.sub.rx.neighbors().any(|id| id == peer)))
                     && p.directory.peers(topic, t).any(|id| id == peer)
                 {
                     r.sub.tx.join_peers(vec![peer]).await?;
@@ -545,23 +600,38 @@ impl Session {
         &mut self,
         mut commands: mpsc::Receiver<Command>,
         callback: &Function,
-        stop: &CancellationToken,
         endpoint: &Endpoint,
     ) -> Result<()> {
         let mut tick = time::interval_at(time::Instant::now() + REFRESH, REFRESH);
         tick.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
         let hosted = self.seed.is_none();
-        let mut relay_ready = true;
+        let public = self.public_routes.is_some();
+        let mut public_events =
+            std::pin::pin!(public_lobby::events(endpoint, self.public_routes.clone()));
         let mut relays =
             stream::iter(hosted.then(|| endpoint.home_relay_status().stream())).flatten();
         loop {
             // There is no forwarding task for a room: replacing its subscription drops
             // the old receiver (and any buffered events) before the next poll.
             let changed = tokio::select! {
-                _ = stop.cancelled() => return Ok(()),
+                Some(change) = public_events.next(), if public => match change {
+                    public_lobby::Event::Available(value) => self.discovery_available.replace(value) != Some(value),
+                    public_lobby::Event::Peer(id) => {
+                        let sub = &self.lobby.as_ref().expect("public lobby").sub;
+                        if !sub.rx.neighbors().any(|neighbor| neighbor == id) {
+                            sub.tx.join_peers(vec![id]).await?;
+                        }
+                        false
+                    }
+                },
                 Some(statuses) = relays.next(), if hosted => {
-                    let ready = statuses.iter().any(|relay| relay.is_connected());
-                    std::mem::replace(&mut relay_ready, ready) != ready
+                    let next = live_relay(&statuses);
+                    if self.relay.as_ref() == next {
+                        false
+                    } else {
+                        self.relay = next.cloned();
+                        true
+                    }
                 }
                 cmd = commands.recv() => {
                     let Some(Command(action, reply)) = cmd else { return Ok(()) };
@@ -575,7 +645,7 @@ impl Session {
                 _ = tick.tick() => self.refresh().await?,
             };
             if changed {
-                self.update(callback, relay_ready)?;
+                self.update(callback)?;
             }
         }
     }

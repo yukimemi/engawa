@@ -30,6 +30,7 @@ use crate::lobby_wire::{
     signed_notice,
 };
 use crate::protocol::{MAX_ROOM_FRAME, Room, public_relay};
+use crate::public_lobby;
 use crate::scope::Scope;
 
 const LOBBY: &str = "engawa/public-lobby/v1";
@@ -169,6 +170,8 @@ pub async fn run(
         "choose ENGAWA_PEER or ENGAWA_INVITE_RELAY, not both"
     );
     let discover = local.is_none() && relay.is_none();
+    let public = discover && matches!(scope, Scope::Public);
+    let public_routes = public.then(MemoryLookup::new);
     let (endpoint, seed) = if let Some(value) = &local {
         let peer = explicit_peer(value.to_str().context("ENGAWA_PEER must be UTF-8")?)?;
         let seed = peer.as_ref().map(|p| p.id);
@@ -196,7 +199,12 @@ pub async fn run(
             .await?;
         (endpoint, None)
     } else {
-        (Endpoint::bind(presets::N0).await?, None)
+        let builder = Endpoint::builder(presets::N0);
+        let builder = match &public_routes {
+            Some(routes) => builder.address_lookup(routes.clone()),
+            None => builder,
+        };
+        (builder.bind().await?, None)
     };
     let key = endpoint.secret_key();
     let me = endpoint.id();
@@ -218,7 +226,7 @@ pub async fn run(
     // DHT startup can take a long time. Relay invitations do not depend on it.
     let mut discovery = JoinSet::new();
     let mut tracker = None;
-    if discover {
+    if discover && !(public && cfg!(feature = "rendezvous-test")) {
         let (topic, secret) = tracker_config(&scope);
         let publisher =
             RecordPublisher::builder(topic, SigningKey::from_bytes(&key.to_bytes()), secret)
@@ -231,6 +239,8 @@ pub async fn run(
         });
     }
     let mut relay_status = endpoint.home_relay_status().stream();
+    let mut public_events = std::pin::pin!(public_lobby::events(&endpoint, public_routes));
+    let mut available = None;
     let lobby_label = if matches!(scope, Scope::Public) {
         "公開ロビー"
     } else {
@@ -245,6 +255,8 @@ pub async fn run(
         format!("local peer {me}@{addr}")
     } else if !discover {
         "招待用リレーに接続中".into()
+    } else if public {
+        public_lobby::status(false, None).into()
     } else {
         format!("{lobby_label}のピアを探索中")
     };
@@ -256,12 +268,28 @@ pub async fn run(
     refresh.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
+            Some(change) = public_events.next(), if public => match change {
+                public_lobby::Event::Peer(id) => {
+                    if !lobby_rx.neighbors().any(|peer| peer == id) {
+                        lobby_tx.join_peers(vec![id]).await?;
+                    }
+                }
+                public_lobby::Event::Available(value) => {
+                    available = Some(value);
+                    emit(&events, Event::Status(public_lobby::status(lobby_rx.is_joined(), available).into())).await?;
+                }
+            },
             Some(result) = discovery.join_next(), if !discovery.is_empty() => {
                 match result.context("lobby discovery task stopped").and_then(|r| r) {
                     Ok(topic) => tracker = Some(topic),
                     Err(e) => {
                         eprintln!("engawa: lobby unavailable: {e:#}");
-                        emit(&events, Event::Status(format!("{lobby_label}に接続できません（招待で参加できます）"))).await?;
+                        let status = if public {
+                            "DHT探索を利用できません（公開ピア探索と招待で参加できます）".into()
+                        } else {
+                            format!("{lobby_label}に接続できません（招待で参加できます）")
+                        };
+                        emit(&events, Event::Status(status)).await?;
                     }
                 }
             },
@@ -308,7 +336,10 @@ pub async fn run(
                     if let Some((peer, topic, meta, stamp)) = open_notice(&scope, &msg.content, now)
                         && peer != me {
                         hints.remember(topic, peer, stamp.min(now));
-                        if let Some(r) = &room && r.topic == topic && !r.rx.is_joined() {
+                        if let Some(r) = &room && r.topic == topic
+                            && (!r.rx.is_joined() || (public
+                                && !r.rx.neighbors().any(|id| id == peer)
+                                && hints.peers(topic, now).any(|id| id == peer))) {
                             r.tx.join_peers(vec![peer]).await?;
                         }
                         emit(&events, Event::Lobby(meta, stamp)).await?;
@@ -316,10 +347,15 @@ pub async fn run(
                 }
                 GossipEvent::NeighborUp(_) => {
                     announce(&scope, &lobby_tx, room.as_ref(), key, &mut seq).await?;
-                    if discover { emit(&events, Event::Status(format!("{lobby_label}に接続"))).await?; }
+                    if public {
+                        emit(&events, Event::Status(public_lobby::status(true, available).into())).await?;
+                    } else if discover {
+                        emit(&events, Event::Status(format!("{lobby_label}に接続"))).await?;
+                    }
                 }
                 GossipEvent::NeighborDown(_) if discover && !lobby_rx.is_joined() => {
-                    emit(&events, Event::Status(format!("{lobby_label}のピアを探索中"))).await?;
+                    let status = if public { public_lobby::status(false, available).into() } else { format!("{lobby_label}のピアを探索中") };
+                    emit(&events, Event::Status(status)).await?;
                 }
                 _ => {}
             },

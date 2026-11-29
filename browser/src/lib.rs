@@ -4,6 +4,10 @@ mod invite;
 mod lobby_wire;
 #[path = "../../src/protocol.rs"]
 mod protocol;
+#[path = "../../src/public_lobby.rs"]
+mod public_lobby;
+#[path = "../../src/rendezvous.rs"]
+mod rendezvous;
 #[path = "../../src/scope.rs"]
 mod scope;
 mod session;
@@ -27,6 +31,31 @@ use invite::{Bootstrap, Invite};
 use lobby_wire::room_topic;
 use protocol::is_hex;
 use session::{Entry, Session};
+
+#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+mod nostr_clock {
+    use std::time::Duration;
+    use universal_time::{Instant, MonotonicClock, SystemTime, WallClock, define_time_provider};
+
+    struct BrowserClock;
+
+    impl WallClock for BrowserClock {
+        fn system_time(&self) -> SystemTime {
+            SystemTime::from_unix_duration(Duration::from_millis(js_sys::Date::now() as u64))
+        }
+    }
+
+    impl MonotonicClock for BrowserClock {
+        fn instant(&self) -> Instant {
+            let perf = web_sys::window()
+                .and_then(|w| w.performance())
+                .expect("browser Performance API");
+            Instant::from_ticks(Duration::from_secs_f64(perf.now() / 1000.0))
+        }
+    }
+
+    define_time_provider!(BrowserClock);
+}
 
 fn now() -> i64 {
     js_sys::Date::now() as i64
@@ -198,13 +227,22 @@ impl Lobby {
 }
 
 #[wasm_bindgen]
+pub async fn join_public(
+    on_update: Function,
+    signal: Option<AbortSignal>,
+) -> Result<Lobby, JsError> {
+    let guest = start(Entry::Public, on_update, signal).await?;
+    Ok(Lobby { guest })
+}
+
+#[wasm_bindgen]
 pub async fn join_lobby(
     json: String,
     on_update: Function,
     signal: Option<AbortSignal>,
 ) -> Result<Lobby, JsError> {
     let bootstrap = Bootstrap::lobby(&json).map_err(js)?;
-    let guest = start(bootstrap, Entry::JoinLobby, on_update, signal).await?;
+    let guest = start(Entry::JoinLobby(bootstrap), on_update, signal).await?;
     Ok(Lobby { guest })
 }
 
@@ -216,7 +254,7 @@ pub async fn host_lobby(
     signal: Option<AbortSignal>,
 ) -> Result<Lobby, JsError> {
     let (bootstrap, key) = Bootstrap::owned(&json, &host_seed_hex).map_err(js)?;
-    let guest = start(bootstrap, Entry::HostLobby(key), on_update, signal).await?;
+    let guest = start(Entry::HostLobby(bootstrap, key), on_update, signal).await?;
     Ok(Lobby { guest })
 }
 
@@ -227,17 +265,10 @@ pub async fn join(
     signal: Option<AbortSignal>,
 ) -> Result<Guest, JsError> {
     let invite = Invite::parse(&json).map_err(js)?;
-    start(
-        invite.bootstrap,
-        Entry::Room(invite.room),
-        on_update,
-        signal,
-    )
-    .await
+    start(Entry::Room(invite), on_update, signal).await
 }
 
 async fn start(
-    bootstrap: Bootstrap,
     entry: Entry,
     on_update: Function,
     signal: Option<AbortSignal>,
@@ -253,8 +284,8 @@ async fn start(
     let listener = signal.map(|s| AbortListener::new(s, &stop)).transpose()?;
     let mut router: Option<Router> = None;
     let lobby = !matches!(entry, Entry::Room(_));
-    let hosting = matches!(entry, Entry::HostLobby(_));
-    let connecting = Session::connect(bootstrap, entry, &mut router, &on_update);
+    let hosting = matches!(entry, Entry::HostLobby(..) | Entry::Public);
+    let connecting = Session::connect(entry, &mut router, &on_update);
     let connected = tokio::select! {
         biased;
         _ = stop.cancelled() => Err(anyhow!("参加を中止しました")),
@@ -286,9 +317,11 @@ async fn start(
         finished,
     };
     spawn_local(async move {
-        let serving = session
-            .serve(input, &on_update, &stop, router.endpoint())
-            .await;
+        let serving = tokio::select! {
+            biased;
+            _ = stop.cancelled() => Ok(()),
+            result = session.serve(input, &on_update, router.endpoint()) => result,
+        };
         stop.cancel();
         drop(session);
         drop(listener);
@@ -302,7 +335,7 @@ async fn start(
             |_| "退出しました".into(),
         );
         let snapshot = if lobby {
-            serde_json::json!({"status": status, "connected": false, "room": null, "rooms": [], "messages": []})
+            serde_json::json!({"status": status, "connected": false, "ready": false, "publicInvite": null, "room": null, "rooms": [], "messages": []})
         } else {
             serde_json::json!({"status": status, "connected": false, "messages": []})
         };

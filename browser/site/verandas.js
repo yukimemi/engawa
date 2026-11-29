@@ -1,4 +1,6 @@
 // Keep picker metadata separate: listing or renaming a veranda never reads its keys.
+export const publicVeranda = Object.freeze({id: 'public', label: 'みんなの縁側', owned: false});
+
 let connection;
 function openDirectory() {
   if (connection) return connection;
@@ -43,11 +45,16 @@ async function transact(stores, mode, work) {
 export function listVerandas() {
   return transact(['list'], 'readonly', (tx, result) => {
     const q = tx.objectStore('list').getAll();
-    q.onsuccess = () => result(q.result.sort((a, b) => a.label.localeCompare(b.label)));
+    q.onsuccess = () => {
+      // v1 invitations used to save a peer route and local alias under "public".
+      const privateEntries = q.result.filter(row => row.id !== publicVeranda.id);
+      result([publicVeranda, ...privateEntries.sort((a, b) => a.label.localeCompare(b.label))]);
+    };
   });
 }
 
 export function getVeranda(id) {
+  if (id === publicVeranda.id) return Promise.resolve(publicVeranda);
   return transact(['list', 'routes'], 'readonly', (tx, result) => {
     const row = tx.objectStore('list').get(id);
     const route = tx.objectStore('routes').get(id);
@@ -56,6 +63,7 @@ export function getVeranda(id) {
 }
 
 export function saveOwned(id, label, invite, hostSeed) {
+  if (id === publicVeranda.id || invite.v === 1) return Promise.reject(new Error('公開の縁側にはホスト鍵を保存できません。'));
   return transact(['list', 'routes'], 'readwrite', tx => {
     tx.objectStore('list').add({id, label, owned: true});
     tx.objectStore('routes').add({invite, hostSeed}, id);
@@ -63,6 +71,7 @@ export function saveOwned(id, label, invite, hostSeed) {
 }
 
 export function saveJoined(id, label, invite) {
+  if (id === publicVeranda.id || invite.v === 1) return Promise.resolve();
   return transact(['list', 'routes'], 'readwrite', tx => {
     const list = tx.objectStore('list');
     const q = list.get(id);
@@ -76,6 +85,7 @@ export function saveJoined(id, label, invite) {
 }
 
 export function renameVeranda(id, label) {
+  if (id === publicVeranda.id) return Promise.reject(new Error('公開の縁側の名前は変更できません。'));
   return transact(['list'], 'readwrite', tx => {
     const list = tx.objectStore('list');
     const q = list.get(id);
@@ -84,6 +94,7 @@ export function renameVeranda(id, label) {
 }
 
 export function forgetVeranda(id) {
+  if (id === publicVeranda.id) return Promise.reject(new Error('公開の縁側は一覧から削除できません。'));
   return transact(['list', 'routes'], 'readwrite', tx => {
     tx.objectStore('list').delete(id);
     tx.objectStore('routes').delete(id);

@@ -1,6 +1,6 @@
 [package]
 name = "engawa-chat"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 description = "A peer-to-peer chat lobby for editors and browsers"
 license = "MIT"
@@ -9,6 +9,9 @@ repository = "https://github.com/yukimemi/engawa"
 [[bin]]
 name = "engawa"
 path = "src/main.rs"
+
+[features]
+rendezvous-test = []
 
 [dependencies]
 anyhow = "1.0.105"
@@ -20,11 +23,14 @@ dirs = "7"
 distributed-topic-tracker = "0.3.8"
 ed25519-dalek = "3"
 futures-lite = "2.6.1"
+futures-util = "0.3"
 getrandom = { version = "0.3", features = ["std"] }
 hex = "0.4.3"
 iroh = { version = "1.5", default-features = false, features = ["tls-ring"] }
 iroh-gossip = { version = "0.103", default-features = false, features = ["net"] }
 kaishin = "0.7.5"
+n0-future = "0.3.2"
+nostr-sdk = "0.45.7"
 rusqlite = { version = "0.39", features = ["bundled"] }
 rustls = { version = "0.23.46", default-features = false, features = ["ring"] }
 serde = { version = "1", features = ["derive"] }

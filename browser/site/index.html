@@ -23,6 +23,8 @@
     #picker-error, #leave { color: var(--danger); }
     #verandas { list-style: none; padding: 0; } #verandas li { padding: .7rem 0; border-top: 1px solid var(--line); }
     #verandas strong { display: block; overflow-wrap: anywhere; } #verandas .actions { margin-top: .3rem; }
+    #verandas li[data-id="public"] { border: 1px solid var(--accent); border-radius: .75rem; padding: 1rem; }
+    #verandas li[data-id="public"] strong { font-size: 1.2rem; }
     section { border: 1px solid var(--line); border-radius: 1rem; padding: clamp(1rem, 4vw, 1.5rem); margin-bottom: 1rem; background: var(--panel); }
     h1, h2, p { margin: 0 0 .65rem; } h1 { font-size: 1.45rem; overflow-wrap: anywhere; } h2 { font-size: 1.05rem; }
     .kicker { font: 700 .8rem/1.5 monospace; letter-spacing: .12em; color: var(--accent); }
@@ -47,16 +49,23 @@
     <section id="picker" aria-labelledby="picker-title" hidden>
       <button id="close-picker" type="button" hidden>閉じる</button>
       <p class="kicker" lang="en">ENGAWA / VERANDAS</p>
-      <h1 id="picker-title" tabindex="-1">自分の縁側</h1>
+      <h1 id="picker-title" tabindex="-1">縁側を選ぶ</h1>
       <p id="picker-hint" class="muted"></p>
       <p id="picker-error" role="alert" hidden></p>
-      <ul id="verandas" aria-label="保存した縁側"></ul>
-      <p id="no-verandas" hidden>まだ保存した縁側はありません。招待リンクから参加するか、新しく作ってみましょう。</p>
-      <h2>友だちだけの縁側を作る</h2>
+      <ul id="verandas" aria-labelledby="picker-title">
+        <li data-id="public">
+          <strong id="public-title"></strong>
+          <small id="public-meta">公開 · 誰でも参加できます</small>
+          <p id="public-discovery-note" class="muted">参加すると、参加者を見つけるための一時的な接続先を公開リレーで知らせます。参加中であることは他の人やリレーの運営者から見えます。部屋名や発言はこのリレーに送りません。</p>
+          <button type="button" class="primary" data-action="open" aria-describedby="public-discovery-note">みんなの縁側に参加する</button>
+        </li>
+      </ul>
+      <p id="no-verandas" class="muted" hidden>この端末に保存した招待制の縁側はありません。</p>
+      <h2>招待制の縁側を作る</h2>
       <form id="new-veranda" autocomplete="off">
         <label for="new-veranda-name">縁側の名前（96バイト以内）</label>
         <input id="new-veranda-name" maxlength="96" required spellcheck="false" placeholder="放課後の縁側">
-        <button class="primary" type="submit">作成して開く</button>
+        <button type="submit">作成して開く</button>
       </form>
       <p class="muted">作成すると招待情報と、この端末だけのホスト鍵を保存します。友だちを迎えるには、この端末で縁側を開いたままにしてください。</p>
       <p class="muted">保存した招待情報があれば次回も参加できます。共有端末での保存には注意してください。プライベートブラウズの終了やサイトデータの消去で失われます。</p>
