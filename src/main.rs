@@ -1,4 +1,6 @@
+mod cli_peer;
 mod config;
+mod history;
 mod lobby_wire;
 mod model;
 mod network;
@@ -40,12 +42,25 @@ struct Cli {
     /// Local profile directory. Use separate directories for independent peers.
     #[arg(long, global = true, env = "ENGAWA_DATA_DIR")]
     data_dir: Option<PathBuf>,
+    /// Select public explicitly, or require a configured private veranda.
+    #[arg(long, global = true, value_enum)]
+    veranda: Option<VerandaSelection>,
     #[command(subcommand)]
     command: Option<Command>,
 }
 
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum VerandaSelection {
+    Public,
+    Private,
+}
+
 #[derive(Subcommand)]
 enum Command {
+    /// Run the foreground session used by rooms/read/send/watch. Ctrl-C stops it.
+    Peer,
+    #[command(flatten)]
+    Chat(cli_peer::Chat),
     /// Open the dashboard in the default browser (also the default command).
     Web,
     /// Manage a friends-only veranda.
@@ -77,10 +92,16 @@ enum VerandaCommand {
     },
 }
 
-struct RequestJob {
-    op: String,
-    data: Value,
-    reply: oneshot::Sender<Result<Value>>,
+enum RequestJob {
+    Editor {
+        op: String,
+        data: Value,
+        reply: oneshot::Sender<Result<Value>>,
+    },
+    Peer {
+        op: cli_peer::Operation,
+        reply: oneshot::Sender<Result<cli_peer::Reply>>,
+    },
 }
 
 #[derive(Clone)]
@@ -138,7 +159,7 @@ async fn ask(api: Api, op: String, data: Value) -> Result<Value, ApiError> {
         )
     };
     api.jobs
-        .send(RequestJob { op, data, reply })
+        .send(RequestJob::Editor { op, data, reply })
         .await
         .map_err(|_| stopped())?;
     result
@@ -156,7 +177,10 @@ async fn action(
     Path(op): Path<String>,
     Json(data): Json<Value>,
 ) -> Result<StatusCode, ApiError> {
-    if !matches!(op.as_str(), "rooms" | "join" | "leave" | "send" | "retract") {
+    if !matches!(
+        op.as_str(),
+        "rooms" | "join" | "leave" | "send" | "retract" | "rename" | "close"
+    ) {
         return Err((StatusCode::NOT_FOUND, api.language.text("Unknown action.", "不明な操作です。").into()));
     }
     ask(api, op, data).await?;
@@ -184,6 +208,21 @@ fn invite_base(value: &str) -> Result<String> {
     Ok(url.into())
 }
 
+fn enqueue_background(pending: &mut VecDeque<network::Cmd>, batch: Vec<network::Cmd>) {
+    use network::Cmd;
+    for cmd in batch {
+        // A history burst can drop packets, not the subscription change that stops stale presence.
+        if matches!(cmd, Cmd::Update(_) | Cmd::Leave) {
+            if matches!(pending.back(), Some(Cmd::Update(_))) {
+                pending.pop_back();
+            }
+        } else if pending.len() >= 2048 {
+            continue;
+        }
+        pending.push_back(cmd);
+    }
+}
+
 async fn worker(
     mut model: model::Model,
     invite_base: String,
@@ -204,17 +243,34 @@ async fn worker(
                 Err(_) => { online = false; pending.clear(); }
             },
             event = events.recv(), if failure.is_none() => match event {
-                Some(event) => if let Ok(batch) = model.event(event) {
-                    // Peer-triggered history replies are best effort under load.
-                    if online && pending.len() + batch.len() <= 2048 { pending.extend(batch); }
+                Some(event) => if let Ok(batch) = model.event(event) && online {
+                    enqueue_background(&mut pending, batch);
                 },
-                None => { online = false; pending.clear(); failure = Some(model.language.text("P2P disconnected; restart engawa to reconnect.", "P2P 接続が切れました。engawa を再起動してください。")); }
+                None => {
+                    online = false;
+                    pending.clear();
+                    model.close_watches();
+                    failure = Some(model.language.text("P2P disconnected; restart engawa to reconnect.", "P2P 接続が切れました。engawa を再起動してください。"));
+                }
             },
-            _ = ticks.tick() => if let Ok(batch) = model.tick()
-                && online && pending.len() + batch.len() <= 2048 { pending.extend(batch); },
+            _ = ticks.tick() => if let Ok(batch) = model.tick() && online {
+                enqueue_background(&mut pending, batch);
+            },
             job = jobs.recv() => {
                 let Some(job) = job else { break };
-                let result = if job.op == "state" {
+                let (op, data, reply) = match job {
+                    RequestJob::Editor { op, data, reply } => (op, data, reply),
+                    RequestJob::Peer { op, reply } => {
+                        let result = if !online || commands.is_closed() || pending.len() > 2048 {
+                            Err(anyhow::anyhow!("network unavailable or busy"))
+                        } else {
+                            model.peer_command(op, &mut pending).map_err(|e| config::Language::En.localize(e))
+                        };
+                        let _ = reply.send(result);
+                        continue;
+                    }
+                };
+                let result = if op == "state" {
                     let mut state = model.state();
                     state["invite_base"] = json!(invite_base);
                     if !online || commands.is_closed() {
@@ -223,12 +279,14 @@ async fn worker(
                     }
                     if let Some(error) = failure { state["status"] = json!(error); }
                     Ok(state)
+                } else if !online && matches!(op.as_str(), "rename" | "close") {
+                    model.action(&op, data).map(|_| Value::Null)
                 } else if !online || pending.len() > 2048 {
                     Err(anyhow::anyhow!(model.language.text("Network unavailable or busy.", "ネットワークが利用できないか混雑しています。")))
                 } else {
-                    model.action(&job.op, job.data).map(|batch| { pending.extend(batch); Value::Null })
+                    model.action(&op, data).map(|batch| { pending.extend(batch); Value::Null })
                 };
-                let _ = job.reply.send(result);
+                let _ = reply.send(result);
             }
         }
     }
@@ -275,7 +333,15 @@ async fn main() -> Result<()> {
         )
         .await;
     }
-    let config = config::Config::load(cli.config.as_deref())?;
+    let mut config = config::Config::load(cli.config.as_deref())?;
+    match cli.veranda {
+        Some(VerandaSelection::Public) => config.veranda = None,
+        Some(VerandaSelection::Private) => anyhow::ensure!(
+            config.veranda.is_some(),
+            "--veranda private requires a [veranda] configuration; refusing to use public"
+        ),
+        None => {}
+    }
     let invite_base = match std::env::var("ENGAWA_INVITE_BASE") {
         Ok(value) => invite_base(&value)?,
         Err(std::env::VarError::NotPresent) => invite_base(&config.invite_base)?,
@@ -288,6 +354,7 @@ async fn main() -> Result<()> {
             Some("ja") => config::Language::Ja,
             _ => anyhow::bail!("ENGAWA_LANGUAGE must be en or ja"),
         },
+        None if matches!(cli.command, Some(Command::Peer | Command::Chat(_))) => config::Language::En,
         None => config.language,
     };
     let dir = cli
@@ -302,29 +369,54 @@ async fn main() -> Result<()> {
         }
         None => (scope::Scope::Public, None),
     };
+    let (dir, session) = if matches!(cli.command, Some(Command::Peer | Command::Chat(_))) {
+        let chat_dir = dir.join("cli");
+        let profile = cli_peer::Profile::new(
+            &chat_dir,
+            &scope,
+            veranda_name.as_deref(),
+            config.identity.as_ref(),
+            &config.favorites,
+            config.history,
+        )?;
+        if let Some(Command::Chat(command)) = cli.command {
+            return profile.run(command).await;
+        }
+        (chat_dir, Some(profile.listen().await?))
+    } else {
+        (dir, None)
+    };
     let model = model::Model::open(
         &dir,
         config.favorites,
         scope.clone(),
         veranda_name,
         config.identity,
+        config.history,
         language,
     )?;
-    if config.auto_update && std::env::var_os("ENGAWA_NO_AUTOUPDATE").is_none() {
+    if session.is_none() && config.auto_update && std::env::var_os("ENGAWA_NO_AUTOUPDATE").is_none()
+    {
         kaishin::Checker::new("engawa", update).spawn_auto_update();
     }
-    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
-    let url = format!("http://{}", listener.local_addr()?);
-    let token = uuid::Uuid::new_v4().simple().to_string();
     let (jobs, requests) = mpsc::channel(32);
     let (commands, cmd_rx) = mpsc::channel(64);
     let (events, event_rx) = mpsc::channel(64);
     let network_task = tokio::spawn(async move {
         if let Err(e) = network::run(cmd_rx, events, scope, language).await {
-            eprintln!("engawa: network unavailable: {e:#}");
+            eprintln!("engawa: network unavailable: {:#}", config::Language::En.localize(e));
         }
     });
     let model_task = tokio::spawn(worker(model, invite_base, requests, commands, event_rx));
+    if let Some(session) = session {
+        session.serve(jobs).await?;
+        model_task.await?;
+        let _ = tokio::time::timeout(Duration::from_secs(2), network_task).await;
+        return Ok(());
+    }
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+    let url = format!("http://{}", listener.local_addr()?);
+    let token = uuid::Uuid::new_v4().simple().to_string();
     let api = Api {
         language,
         jobs,
@@ -372,8 +464,8 @@ async fn main() -> Result<()> {
         });
     } else {
         let address = format!("{url}/#token={token}");
-        if let Err(err) = webbrowser::open(&address) {
-            eprintln!("Could not launch browser ({err}); open this private session URL: {address}");
+        if webbrowser::open(&address).is_err() {
+            eprintln!("Could not launch the browser. Set a default browser or use the CLI.");
         }
         eprintln!("Engawa is listening at {url}. Ctrl-C to leave.");
     }

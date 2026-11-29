@@ -28,7 +28,7 @@ use tokio::{sync::mpsc, task::JoinSet, time};
 use crate::config::Language;
 use crate::lobby_wire::{
     HINT_TTL, InviteRelay, MAX_HINT_ROOMS, MAX_ROOM_PEERS, REFRESH, open_notice, room_topic,
-    signed_notice,
+    signed_metadata, signed_notice,
 };
 use crate::protocol::{MAX_ROOM_FRAME, Room, public_relay};
 use crate::public_lobby;
@@ -49,11 +49,14 @@ pub enum Cmd {
     Join(Room),
     Leave,
     Send(Vec<u8>),
+    Update(Room),
+    Metadata(Room),
 }
 
 #[derive(Debug)]
 pub enum Event {
     Lobby(Room, u64),
+    Metadata(Room),
     Room(String, Vec<u8>),
     Subscribed(String),
     InviteEndpoint(Option<(String, String)>),
@@ -315,7 +318,7 @@ pub async fn run(
                 None => break,
                 Some(Cmd::Leave) => room = None,
                 Some(Cmd::Join(meta)) => {
-                    ensure!(scope.accepts(&meta), "room does not belong to this veranda");
+                    ensure!(scope.accepts(&meta) && !meta.closed(), "room is closed or does not belong to this veranda");
                     let topic = room_topic(&meta.id).context("invalid room id")?;
                     ensure!(topic != lobby_id, "cannot open the veranda as a room");
                     if room.as_ref().is_some_and(|r| r.topic == topic) { continue; }
@@ -324,6 +327,17 @@ pub async fn run(
                     emit(&events, Event::Subscribed(meta.id.clone())).await?;
                     room = Some(Subscription { topic, room: meta, tx, rx });
                     announce(&scope, &lobby_tx, room.as_ref(), key, &mut seq).await?;
+                }
+                Some(Cmd::Update(meta)) => {
+                    if let Some(r) = &mut room && r.room.id == meta.id
+                        && scope.accepts(&meta) && !meta.closed() && meta.supersedes(&r.room) {
+                        r.room = meta;
+                        announce(&scope, &lobby_tx, room.as_ref(), key, &mut seq).await?;
+                    }
+                }
+                Some(Cmd::Metadata(meta)) => {
+                    seq += 1;
+                    lobby_tx.broadcast(signed_metadata(&scope, key, unix_seconds(), seq, &meta)?.into()).await?;
                 }
                 Some(Cmd::Send(payload)) => {
                     if let Some(r) = &room && !payload.is_empty() && payload.len() <= MAX_ROOM_FRAME {
@@ -336,8 +350,12 @@ pub async fn run(
             event = lobby_rx.next() => match event.context("veranda subscription closed")?? {
                 GossipEvent::Received(msg) => {
                     let now = unix_seconds();
-                    if let Some((peer, topic, meta, stamp)) = open_notice(&scope, &msg.content, now)
+                    if let Some((peer, topic, meta, stamp, live)) = open_notice(&scope, &msg.content, now)
                         && peer != me {
+                        if !live {
+                            emit(&events, Event::Metadata(meta)).await?;
+                            continue;
+                        }
                         hints.remember(topic, peer, stamp.min(now));
                         if let Some(r) = &room && r.topic == topic
                             && (!r.rx.is_joined() || (public
@@ -429,7 +447,8 @@ mod tests {
         let room = Room::new("本棚", false).unwrap();
         let key = SecretKey::generate();
         let wire = signed_notice(&Scope::Public, &key, 1000, 7, &room).unwrap();
-        let (peer, topic, _, stamp) = open_notice(&Scope::Public, &wire, 1119).unwrap();
+        let (peer, topic, _, stamp, live) = open_notice(&Scope::Public, &wire, 1119).unwrap();
+        assert!(live);
         hints.remember(topic, peer, stamp);
         assert_eq!(hints.peers(topic, 1120).next(), Some(key.public()));
         assert!(hints.peers(topic, 1121).next().is_none());

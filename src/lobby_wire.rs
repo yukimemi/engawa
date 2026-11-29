@@ -17,9 +17,17 @@ use crate::protocol::{Room, is_hex};
 use crate::scope::Scope;
 
 const NOTICE_TAG: &[u8] = b"engawa/notice/v1\0";
+const METADATA_TAG: &[u8; NOTICE_TAG.len()] = b"engawa/update/v1\0";
 // 0.2.1 accepts at most 512 bytes of room JSON in its directory.
 const MAX_NOTICE: usize = 512;
-const MAX_SIGNED_NOTICE: usize = NOTICE_TAG.len() + 16 + MAX_NOTICE + 32 + Signature::LENGTH;
+const ROOM_JSON: usize = br#"{"id":"","name":"","history":false}"#.len();
+const MAX_OWNER_JSON: usize =
+    br#","owner":{"key":"","revision":9007199254740991,"closed":false,"signature":""}"#.len()
+        + 64
+        + 128;
+const MAX_OWNED_NOTICE: usize = ROOM_JSON + 64 + 2 * 96 + MAX_OWNER_JSON;
+pub(crate) const MAX_SIGNED_NOTICE: usize =
+    NOTICE_TAG.len() + 16 + MAX_OWNED_NOTICE + 32 + Signature::LENGTH;
 pub(crate) const REFRESH: Duration = Duration::from_secs(20);
 pub(crate) const HINT_TTL: Duration = Duration::from_secs(120);
 pub(crate) const MAX_HINT_ROOMS: usize = 256;
@@ -65,16 +73,38 @@ pub(crate) fn signed_notice(
     sequence: u64,
     room: &Room,
 ) -> WireResult<Vec<u8>> {
+    ensure!(!room.closed(), crate::protocol::Validation::Closed);
     ensure!(scope.accepts(room), crate::protocol::Validation::WrongVeranda);
-    scope.seal_notice(notice_bytes(key, seconds, sequence, room))
+    scope.seal_notice(notice_bytes(NOTICE_TAG, key, seconds, sequence, room))
 }
 
-fn notice_bytes(key: &SecretKey, seconds: u64, sequence: u64, room: &Room) -> Vec<u8> {
+/// Relaying a creator-signed snapshot is not a claim that this endpoint hosts the room.
+pub(crate) fn signed_metadata(
+    scope: &Scope,
+    key: &SecretKey,
+    seconds: u64,
+    sequence: u64,
+    room: &Room,
+) -> WireResult<Vec<u8>> {
+    ensure!(
+        room.owner.is_some() && scope.accepts(room),
+        crate::protocol::Validation::Unsigned
+    );
+    scope.seal_notice(notice_bytes(METADATA_TAG, key, seconds, sequence, room))
+}
+
+fn notice_bytes(tag: &[u8], key: &SecretKey, seconds: u64, sequence: u64, room: &Room) -> Vec<u8> {
     // String escaping can double quotes/backslashes. Room names cannot contain control characters.
-    let max_json =
-        br#"{"id":"","name":"","history":false}"#.len() + room.id.len() + 2 * room.name.len();
-    let mut wire = Vec::with_capacity(NOTICE_TAG.len() + 16 + max_json + 32 + Signature::LENGTH);
-    wire.extend_from_slice(NOTICE_TAG);
+    let max_json = ROOM_JSON
+        + room.id.len()
+        + 2 * room.name.len()
+        + if room.owner.is_some() {
+            MAX_OWNER_JSON
+        } else {
+            0
+        };
+    let mut wire = Vec::with_capacity(tag.len() + 16 + max_json + 32 + Signature::LENGTH);
+    wire.extend_from_slice(tag);
     wire.extend_from_slice(&seconds.to_be_bytes());
     wire.extend_from_slice(&sequence.to_be_bytes());
     serde_json::to_writer(&mut wire, room).expect("room metadata serializes to a byte vector");
@@ -90,27 +120,38 @@ pub(crate) fn open_notice(
     scope: &Scope,
     wire: &[u8],
     now: u64,
-) -> Option<(EndpointId, TopicId, Room, u64)> {
+) -> Option<(EndpointId, TopicId, Room, u64, bool)> {
     let wire = scope.open_notice(wire, MAX_SIGNED_NOTICE)?;
     let (wire, sig) = wire.split_last_chunk::<{ Signature::LENGTH }>()?;
     let (signed, key) = wire.split_last_chunk::<32>()?;
-    let (stamp, rest) = signed.strip_prefix(NOTICE_TAG)?.split_first_chunk::<8>()?;
+    let (tag, body) = signed.split_at_checked(NOTICE_TAG.len())?;
+    let live = if tag == NOTICE_TAG {
+        true
+    } else if tag == METADATA_TAG {
+        false
+    } else {
+        return None;
+    };
+    let (stamp, rest) = body.split_first_chunk::<8>()?;
     let (_, payload) = rest.split_first_chunk::<8>()?;
     let stamp = u64::from_be_bytes(*stamp);
-    if payload.len() > MAX_NOTICE || now.abs_diff(stamp) > HINT_TTL.as_secs() {
+    if payload.len() > MAX_OWNED_NOTICE || now.abs_diff(stamp) > HINT_TTL.as_secs() {
         return None;
     }
     let peer = EndpointId::from_bytes(key).ok()?;
     peer.verify(signed, &Signature::from_bytes(sig)).ok()?;
     let room: Room = serde_json::from_slice(payload).ok()?;
-    if !scope.accepts(&room) {
+    if (room.owner.is_none() && (!live || payload.len() > MAX_NOTICE))
+        || (live && room.closed())
+        || !scope.accepts(&room)
+    {
         return None;
     }
     let topic = room_topic(&room.id)?;
     if topic == scope.lobby_topic() {
         return None;
     }
-    Some((peer, topic, room, stamp))
+    Some((peer, topic, room, stamp, live))
 }
 
 #[cfg(test)]
@@ -159,7 +200,8 @@ mod tests {
         let mut room = Room::new("本棚", false).unwrap();
         let scope = Scope::Public;
         let mut wire = signed_notice(&scope, &key, 1000, 7, &room).unwrap();
-        let (origin, topic, actual, stamp) = open_notice(&scope, &wire, 1100).unwrap();
+        let (origin, topic, actual, stamp, live) = open_notice(&scope, &wire, 1100).unwrap();
+        assert!(live);
         assert_eq!(origin, key.public());
         assert_eq!(Some(topic), room_topic(&room.id));
         assert_eq!(actual.id, room.id);
@@ -173,9 +215,23 @@ mod tests {
         wire[start..start + 32].copy_from_slice(SecretKey::generate().public().as_bytes());
         assert!(open_notice(&scope, &wire, 1000).is_none());
         room.history = true;
-        assert!(open_notice(&scope, &notice_bytes(&key, 1000, 8, &room), 1000).is_none());
+        assert!(
+            open_notice(
+                &scope,
+                &notice_bytes(NOTICE_TAG, &key, 1000, 8, &room),
+                1000
+            )
+            .is_none()
+        );
         room.name = "x".repeat(MAX_NOTICE);
-        assert!(open_notice(&scope, &notice_bytes(&key, 1000, 9, &room), 1000).is_none());
+        assert!(
+            open_notice(
+                &scope,
+                &notice_bytes(NOTICE_TAG, &key, 1000, 9, &room),
+                1000
+            )
+            .is_none()
+        );
     }
 
     #[test]
@@ -185,7 +241,8 @@ mod tests {
         let key = SecretKey::generate();
         let room = a.room("秘密の書斎", true).unwrap();
         let mut wire = signed_notice(&a, &key, 1000, 7, &room).unwrap();
-        let (peer, topic, actual, stamp) = open_notice(&a, &wire, 1100).unwrap();
+        let (peer, topic, actual, stamp, live) = open_notice(&a, &wire, 1100).unwrap();
+        assert!(live);
         assert_eq!(
             (peer, actual.id, stamp),
             (key.public(), room.id.clone(), 1000)
@@ -204,13 +261,14 @@ mod tests {
         wire[0] ^= 1;
         assert!(open_notice(&a, &wire, 1000).is_none());
 
-        let raw = notice_bytes(&key, 1000, 7, &room);
+        let raw = notice_bytes(NOTICE_TAG, &key, 1000, 7, &room);
         assert!(open_notice(&a, &raw, 1000).is_none());
         assert!(signed_notice(&Scope::Public, &key, 1000, 7, &room).is_err());
         assert!(open_notice(&Scope::Public, &raw, 1000).is_none());
         // Even an authorized sender cannot cause a foreign room to be joined.
         let wrong_room = a
             .seal_notice(notice_bytes(
+                NOTICE_TAG,
                 &key,
                 1000,
                 7,
@@ -218,5 +276,60 @@ mod tests {
             ))
             .unwrap();
         assert!(open_notice(&a, &wrong_room, 1000).is_none());
+    }
+
+    #[test]
+    fn managed_notices_check_two_authorities_and_distinguish_occupancy() -> WireResult<()> {
+        let member = SecretKey::generate();
+        let other_scope = Scope::from_key_hex(&"dc".repeat(32))?;
+        for scope in [Scope::Public, Scope::from_key_hex(&"ab".repeat(32))?] {
+            let name = "\"\\".repeat(48);
+            let (room, owner) = scope.create_room(&name, false)?;
+            let live = signed_notice(&scope, &member, 1000, 1, &room)?;
+            assert!(open_notice(&scope, &live, 1000).unwrap().4);
+            let close = scope.revise_room(&room, &owner, &name, true)?;
+            assert!(signed_notice(&scope, &member, 1000, 2, &close).is_err());
+            let disguised =
+                scope.seal_notice(notice_bytes(NOTICE_TAG, &member, 1000, 2, &close))?;
+            assert!(open_notice(&scope, &disguised, 1000).is_none());
+            let wire = signed_metadata(&scope, &member, 1000, 3, &close)?;
+            let (peer, _, received, _, live) = open_notice(&scope, &wire, 1000).unwrap();
+            assert_eq!(peer, member.public());
+            assert!(!live);
+            assert!(received.closed() && received.supersedes(&room));
+            assert!(open_notice(&other_scope, &wire, 1000).is_none());
+            assert!(open_notice(&scope, &wire, 1121).is_none());
+            assert!(
+                signed_metadata(&scope, &member, 1000, 4, &scope.room("legacy", true)?).is_err()
+            );
+            let mut forgery = close;
+            forgery.name = "forgery".into();
+            let wire = scope.seal_notice(notice_bytes(METADATA_TAG, &member, 1000, 5, &forgery))?;
+            assert!(open_notice(&scope, &wire, 1000).is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn managed_payload_bounds_include_json_escaping_and_private_envelope() -> WireResult<()> {
+        let member = SecretKey::generate();
+        let owner = ed25519_dalek::SigningKey::from_bytes(&[1; 32]);
+        for scope in [Scope::Public, Scope::from_key_hex(&"ab".repeat(32))?] {
+            let largest = Room::signed(
+                scope.lobby_topic().as_bytes(),
+                &owner,
+                &"\\".repeat(96),
+                false,
+                (1 << 53) - 2,
+                false,
+            )?;
+            assert_eq!(serde_json::to_vec(&largest)?.len(), MAX_OWNED_NOTICE);
+            let mut wire = signed_notice(&scope, &member, 1000, 1, &largest)?;
+            assert!(open_notice(&scope, &wire, 1000).is_some());
+            wire.push(0);
+            assert!(open_notice(&scope, &wire, 1000).is_none());
+            assert!(scope.seal_notice(vec![0; MAX_SIGNED_NOTICE + 1]).is_err());
+        }
+        Ok(())
     }
 }
