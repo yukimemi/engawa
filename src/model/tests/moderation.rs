@@ -287,9 +287,18 @@ fn live_sends_fail_before_broadcast_without_persisting_the_live_rate_ledger() ->
 
 #[test]
 fn live_withdrawals_survive_an_unreadable_policy_table() -> Result<()> {
+    withdrawals_survive_an_unreadable_policy_table(false)
+}
+
+#[test]
+fn retained_withdrawals_survive_an_unreadable_policy_table() -> Result<()> {
+    withdrawals_survive_an_unreadable_policy_table(true)
+}
+
+fn withdrawals_survive_an_unreadable_policy_table(history: bool) -> Result<()> {
     let dir = tempdir()?;
     let mut m = public_model(dir.path())?;
-    let room = enter(&mut m, "policy outage", false)?;
+    let room = enter(&mut m, "policy outage", history)?;
     let mut dispatch = DispatchPolicy::default();
     dispatch.permits(&m, &mut Cmd::Join(m.joined.as_ref().unwrap().room.clone()))?;
     let mut local = m.action("send", json!({"text":"local"}))?.pop().unwrap();
@@ -306,6 +315,7 @@ fn live_withdrawals_survive_an_unreadable_policy_table() -> Result<()> {
     let author = SigningKey::from_bytes(&[29; 32]);
     let mut remote = Record::new(&author, &room, now(), "remote")?;
     receive(&mut m, &room, remote.clone())?;
+    let remote_id = remote.id(&room);
     remote.erase(&author, &room)?;
 
     m.durable
@@ -314,6 +324,12 @@ fn live_withdrawals_survive_an_unreadable_policy_table() -> Result<()> {
     assert!(dispatch.permits(&m, &mut withdrawal)?);
     assert!(receive(&mut m, &room, Record::new(&author, &room, now(), "new")?).is_err());
     receive(&mut m, &room, remote)?;
+    let saved: bool = m.db(history).query_row(
+        "SELECT dead FROM records WHERE room=?1 AND id=?2",
+        params![room, remote_id],
+        |r| r.get(0),
+    )?;
+    assert!(saved);
     m.durable
         .execute_batch("ALTER TABLE unavailable_rules RENAME TO local_rules")?;
     assert_eq!(m.state()?["messages"], json!([]));

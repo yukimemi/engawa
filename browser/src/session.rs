@@ -109,6 +109,7 @@ impl Joined {
             return Ok((self.refresh_if_stale().await?, None));
         }
         let kept = merged.kept;
+        let withdrawal = record.dead() || merged.withdrawal.is_some();
         let send = outgoing && kept && self.sub.rx.is_joined();
         let mut result = if merged.base != self.transcript.revision
             || merged.floor.as_ref() > self.transcript.floor()
@@ -131,7 +132,7 @@ impl Joined {
                 "履歴の保持範囲外です。端末の時計を確認してください"
             )
         );
-        if result.1.is_some() && self.refresh_if_stale().await? {
+        if !withdrawal && result.1.is_some() && self.refresh_if_stale().await? {
             result.1 = self
                 .transcript
                 .refresh_wire(result.1.take().expect("pending wire"), crate::now())?;
