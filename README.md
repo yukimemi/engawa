@@ -59,11 +59,11 @@ The invitation's `#` fragment is consumed by the browser, not sent to the static
 
 ### Create or switch verandas on a phone
 
-Open [Engawa in your browser](https://yukimemi.github.io/engawa/) without an invitation. Give your new veranda a name and create it: the phone starts a private lobby, even if nobody else is there. Use its invitation control to send a link privately. No PC or native CLI is involved.
+Open [Engawa in your browser](https://yukimemi.github.io/engawa/) and choose **みんなの縁側** to meet other people. Everyone sees this same public veranda at the top, even in a fresh browser profile. It cannot be renamed or forgotten. Opening the picker alone does not connect you; you choose when to join. You can also create an invitation-only veranda on your phone.
 
 Tap the veranda name in the header to browse your saved verandas. Closing the picker or choosing the current veranda returns to the same screen: your chat stays connected, incoming posts continue to arrive, and unsent text stays in the composer. Opening the picker on a hosting phone does not stop friends from joining.
 
-Creating a veranda saves it; an invitation is saved only when you choose to save it after joining. Choosing a different veranda switches the connection. If this phone is hosting, Engawa asks before closing that host. Renaming changes only your local label. Forgetting a saved entry does not revoke invitations or erase other participants' history.
+Creating a private veranda saves it; another person's private invitation is saved only when you choose to save it after joining. Choosing a different veranda switches the connection. If this phone is hosting, Engawa asks before closing that host. Renaming changes only a private entry's local label. Forgetting it does not revoke invitations or erase other participants' history. Public invitations lead to the same built-in veranda, not a second saved entry.
 
 On the creating phone, keep the tab open while someone joins. A locked phone, a suspended tab, or switching to another veranda may make that invitation temporarily unreachable. Reopen the original entry in the same browser to host again with the same invitation. Hosting is limited to one tab per veranda. The membership key and a separate private hosting identity are kept in IndexedDB; clearing site data or forgetting the owned entry removes the hosting identity. An invitation grants membership, not a backup of the hosting identity. Use a trusted browser profile, not a shared device.
 
@@ -73,9 +73,11 @@ The desktop dashboard offers two links. **Invite to lobby** works even when the 
 
 An invitation shows the destination before it connects. A direct room invitation also shows the room name and history policy. Once inside, use the room-list control to leave just the room and stay on the veranda. Leaving a live-only room discards its in-memory conversation. Disconnecting from the veranda is a separate menu action.
 
-The phone runs its own iroh endpoint and signs its own posts; it never receives a native peer's local API token. Both link types carry a bootstrap endpoint and relay; private invitations also contain a veranda membership key. The inviter can be a PC or another phone. Keep it online for the initial connection. A direct room invite also needs a peer in that room. Opening the site without a link shows the local picker, not an internet-wide directory.
+The phone runs its own iroh endpoint and signs its own posts; it never receives a native peer's local API token. Both link types carry a bootstrap endpoint and relay; private invitations also contain a veranda membership key. Keep the inviter online for a link's initial connection. The permanent public entry, unlike a link, can start with zero other participants and discover arrivals.
 
 Room listings come from signed gossip announcements, not a central directory. To reach a participant on another relay, the mobile lobby can use iroh's public address lookup for an endpoint ID and relay address. Room names, policies, and chat messages are not published to that lookup service.
+
+For invitation-free discovery, the public browser entry and desktop's default public node use [Nostr ephemeral events](https://github.com/nostr-protocol/nips/blob/master/01.md) as a meeting point. Native peers also retain Mainline DHT discovery. The Nostr relays see public session endpoint IDs, iroh relay addresses, freshness timestamps, proofs, and normal connection metadata such as IP addresses. They do **not** carry the list of rooms, chat messages, history, private veranda names, or membership keys. Engawa rejects stale announcements; ephemeral delivery does not guarantee a third party never records them. Joining a private veranda does not use this meeting point. If discovery relays are unreachable, finding new peers may fail; existing invitations still work independently.
 
 In a retained room, the guest stores its room-specific signing key and recent signed posts in this browser's IndexedDB. Rejoining from the same browser profile and site restores the conversation, including the ability to withdraw your own saved posts. Clearing the site's data also clears those local copies and keys. Private browsing or browser storage eviction can remove them sooner. Live-only rooms never write their posts or keys to IndexedDB.
 

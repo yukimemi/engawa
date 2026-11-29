@@ -1,15 +1,17 @@
-import {listVerandas, getVeranda, saveJoined, saveOwned, renameVeranda, forgetVeranda} from './verandas.js';
+import {publicVeranda, listVerandas, getVeranda, saveJoined, saveOwned, renameVeranda, forgetVeranda} from './verandas.js';
 
 const $ = id => document.getElementById(id);
 const utf8 = new TextEncoder();
 const invalid = '招待リンクが正しくありません。招待した人から新しいリンクを受け取ってください。';
-const publicName = 'みんなの縁側';
 const storageError = 'このブラウザーの縁側一覧を読み書きできませんでした。サイトデータの保存を許可して、もう一度お試しください。';
 const lockError = 'このブラウザーでは安全にホストできません。Web Locks に対応したブラウザーで開いてください。';
 let runtime, invite, session, retryMode, revision = 0;
 let closing = Promise.resolve();
 let closeFailed = false;
 const dialog = $('picker-dialog');
+const publicRow = $('verandas').querySelector('[data-id="public"]');
+const publicButton = publicRow.querySelector('[data-action="open"]');
+$('public-title').textContent = publicVeranda.label;
 const pageKey = crypto.getRandomValues(new Uint32Array(2)).join('-');
 let viewUrl = location.href, routeRequest = 0;
 let pickerRevision = 0, pickerBusy = false, pendingClose;
@@ -62,8 +64,8 @@ function policy(history) {
 }
 
 function controls() {
-  const s = session, ready = !!s?.guest && s.connected;
-  const lobby = s ? s.mode === 'lobby' : invite?.data.kind === 'lobby';
+  const s = session, ready = !!s?.guest && s.ready;
+  const lobby = s ? s.mode === 'lobby' : invite?.data?.kind === 'lobby';
   const inRoom = !!s?.guest && (!lobby || !!s.room);
   const room = lobby ? s?.rooms.find(r => r.id === s.room) : invite?.data;
   const display = verandaName();
@@ -75,11 +77,12 @@ function controls() {
   label($('room-policy'), room ? policy(room.history) : '');
   $('session-tools').hidden = !s;
   $('host-note').hidden = !s || !invite?.hostSeed;
-  $('save-veranda').hidden = !(ready && (invite.external || invite.forgotten) && !invite.hostSeed);
+  $('save-veranda').hidden = !(ready && invite.id !== publicVeranda.id && (invite.external || invite.forgotten) && !invite.hostSeed);
   $('save-veranda').disabled = !!s?.saving || !!s?.saved;
   $('saving-note').hidden = $('save-veranda').hidden;
-  $('share-veranda').hidden = !ready;
-  if (!s) {
+  const route = shareRoute();
+  $('share-veranda').hidden = !route;
+  if (!route || (!$('manual-share').hidden && $('share-link').value !== inviteLink(route))) {
     $('manual-share').hidden = true;
     $('share-link').value = '';
   }
@@ -136,7 +139,7 @@ function stop() {
 }
 
 function verandaName() {
-  return invite?.label ?? invite?.data.veranda ?? publicName;
+  return invite?.label ?? invite?.data?.veranda ?? publicVeranda.label;
 }
 
 function confirmDisconnect() {
@@ -152,7 +155,7 @@ function setView(source, root = false) {
   invite = source;
   if (invite?.external) {
     const {veranda, name, history} = invite.data;
-    label($('invite-target'), `${veranda ?? publicName} / ${invite.direct ? '#' + name : '部屋一覧'}`);
+    label($('invite-target'), `${veranda ?? publicVeranda.label} / ${invite.direct ? '#' + name : '部屋一覧'}`);
     label($('policy'), invite.direct ? policy(history) : '履歴の有無は部屋ごとに異なります。部屋一覧で確認してから入室できます。');
     label($('visibility'), veranda ? '招待制です。部屋への招待でも縁側全体に入れます。招待リンクは転送できます。' : 'この縁側の部屋は公開です。');
   }
@@ -226,7 +229,7 @@ function hidePicker() {
   $('show-picker').setAttribute('aria-expanded', 'false');
   $('picker').hidden = true;
   $('close-picker').hidden = true;
-  $('verandas').replaceChildren();
+  $('verandas').replaceChildren(publicRow);
   $('no-verandas').hidden = true;
   if (pendingClose) { pendingClose(false); pendingClose = null; }
 }
@@ -257,16 +260,22 @@ async function refreshPicker(focus) {
   const current = ++pickerRevision;
   pickerBusy = false;
   pickerError();
-  label($('picker-hint'), '一覧を読み込んでいます…');
+  const currentPublic = invite?.id === publicVeranda.id;
+  if (currentPublic) publicRow.setAttribute('aria-current', 'true');
+  else publicRow.removeAttribute('aria-current');
+  label($('public-meta'), currentPublic ? '現在の縁側 · 公開' : '公開 · 誰でも参加できます');
+  label(publicButton, invite?.builtin && session ? '戻る' : 'みんなの縁側に参加する');
+  label($('picker-hint'), session ? '一覧を見ている間も接続は続きます。' : '招待リンクがなくても、公開の縁側に参加できます。');
   try {
     const entries = await listVerandas();
     if (current !== pickerRevision) return;
     const saved = entries.find(entry => entry.id === invite?.id);
     if (saved) { invite.label = saved.label; controls(); }
     else if (invite) entries.unshift({id: invite.id, label: verandaName(), unsaved: true});
-    $('verandas').replaceChildren();
+    $('verandas').replaceChildren(publicRow);
     let nextFocus;
     for (const entry of entries) {
+      if (entry.id === publicVeranda.id) continue;
       const row = document.createElement('li');
       row.dataset.id = entry.id;
       const selected = entry.id === invite?.id;
@@ -277,7 +286,7 @@ async function refreshPicker(focus) {
       const role = selected && session && invite.hostSeed ? 'この端末がホスト'
         : entry.owned ? 'ホスト鍵を保存済み' : '参加先';
       meta.textContent = [selected && '現在の縁側', role, entry.unsaved && '未保存',
-        entry.id === 'public' ? '公開' : '招待制'].filter(Boolean).join(' · ');
+        '招待制'].filter(Boolean).join(' · ');
       const actions = document.createElement('div');
       actions.className = 'actions';
       for (const [action, text] of [['open', selected ? '戻る' : '開く'], ['rename', '名前を変更'], ['forget', '忘れる']]) {
@@ -291,11 +300,10 @@ async function refreshPicker(focus) {
       row.append(title, meta, actions);
       $('verandas').append(row);
     }
-    $('no-verandas').hidden = !!entries.length;
-    label($('picker-hint'), session ? '一覧を見ている間も接続は続きます。' : 'この端末に保存した縁側を選んでください。');
-    if (focus && document.activeElement === document.body) (nextFocus ?? (dialog.open ? $('close-picker') : $('new-veranda-name'))).focus();
+    $('no-verandas').hidden = entries.length > 1;
+    if (focus && document.activeElement === document.body) (nextFocus ?? (dialog.open ? $('close-picker') : publicButton)).focus();
   } catch {
-    if (current === pickerRevision) { label($('picker-hint'), ''); pickerError(storageError); }
+    if (current === pickerRevision) pickerError(storageError + ' 公開の縁側には保存せずに参加できます。');
   }
 }
 
@@ -355,6 +363,8 @@ async function openLocal({id, newName}) {
     if (newName) {
       const created = JSON.parse(module.new_veranda(newName));
       source = localInvite(module, {...created, label: newName, owned: true}, created.id);
+    } else if (id === publicVeranda.id) {
+      source = {module, id, label: publicVeranda.label, builtin: true};
     } else {
       const record = await getVeranda(id).catch(() => { throw new Error(storageError); });
       if (current !== pickerRevision) return;
@@ -383,7 +393,7 @@ async function openLocal({id, newName}) {
     release?.();
     if (current === pickerRevision) {
       pickerBusy = false;
-      label($('picker-hint'), session ? '一覧を見ている間も接続は続きます。' : 'この端末に保存した縁側を選んでください。');
+      label($('picker-hint'), session ? '一覧を見ている間も接続は続きます。' : '招待リンクがなくても、公開の縁側に参加できます。');
     }
   }
 }
@@ -457,6 +467,7 @@ function holdHostLock(peer) {
 async function startSession(s, source, update) {
   const {module, lobby, direct, hostSeed} = source;
   const signal = s.controller.signal;
+  if (source.builtin) return module.join_public(update, signal);
   if (!hostSeed) return s.mode === 'lobby' ? module.join_lobby(lobby, update, signal) : module.join(direct, update, signal);
   s.release ??= await holdHostLock(source.route.peer);
   if (signal.aborted) throw new Error('接続を中止しました。');
@@ -470,9 +481,9 @@ async function connect(mode, release) {
   error();
   const source = invite;
   const isLobby = mode === 'lobby';
-  const s = {mode, room: null, rooms: [], controller: new AbortController(), connected: false, busy: false, guest: null, start: null, release};
+  const s = {mode, room: null, rooms: [], controller: new AbortController(), connected: false, ready: false, busy: false, guest: null, start: null, release};
   session = s;
-  label($('status'), source.hostSeed ? 'この端末でロビーを開いています…' : isLobby ? 'ロビーに接続中 · 招待した人がこの縁側を開いている必要があります。' : '接続中 · 招待した人が部屋を開いているか確認してください。');
+  label($('status'), source.builtin ? '公開の縁側を開いて参加者を探しています…' : source.hostSeed ? 'この端末でロビーを開いています…' : isLobby ? 'ロビーに接続中 · 招待した人がこの縁側を開いている必要があります。' : '接続中 · 招待した人が部屋を開いているか確認してください。');
   controls();
   try {
     await closing;
@@ -482,6 +493,8 @@ async function connect(mode, release) {
       if (session !== s) return;
       const snapshot = JSON.parse(data);
       s.connected = snapshot.connected;
+      s.ready = source.builtin ? snapshot.ready : snapshot.connected;
+      s.publicInvite = snapshot.publicInvite;
       if (isLobby) {
         if (s.room !== snapshot.room) $('draft').value = '';
         s.room = snapshot.room;
@@ -500,14 +513,14 @@ async function connect(mode, release) {
     if (session !== s) return;
     retryMode = mode;
     stop();
-    label($('status'), source.hostSeed ? 'この端末でロビーを開けませんでした。' : isLobby ? 'ロビーに接続できませんでした。招待した人がオンラインか確認して、接続し直してください。' : '接続できませんでした。招待した人が部屋にいるか確認し、接続し直してください。');
+    label($('status'), source.builtin ? '公開の縁側を開けませんでした。接続し直してください。' : source.hostSeed ? 'この端末でロビーを開けませんでした。' : isLobby ? 'ロビーに接続できませんでした。招待した人がオンラインか確認して、接続し直してください。' : '接続できませんでした。招待した人が部屋にいるか確認し、接続し直してください。');
     error(String(e));
   }
 }
 
 async function mutate(action, accepted, needsConnection = true) {
   const s = session;
-  if (!s?.guest || (needsConnection && !s.connected) || s.busy) return;
+  if (!s?.guest || (needsConnection && !s.ready) || s.busy) return;
   s.busy = true; error(); controls();
   try {
     await action(s);
@@ -519,6 +532,11 @@ async function mutate(action, accepted, needsConnection = true) {
   }
 }
 
+publicButton.onclick = () => {
+  if (pickerBusy || pendingClose) return;
+  if (invite?.builtin && session) dismissPicker();
+  else openLocal({id: publicVeranda.id});
+};
 $('show-picker').onclick = () => openPicker(true);
 $('close-picker').onclick = () => dismissPicker();
 dialog.addEventListener('cancel', event => { event.preventDefault(); dismissPicker(); });
@@ -532,10 +550,10 @@ $('new-veranda').onsubmit = e => {
 };
 $('save-veranda').onclick = async () => {
   const s = session, source = invite;
-  if (!s?.guest || !s.connected || source.hostSeed || s.saving || s.saved) return;
+  if (!s?.guest || !s.connected || source.id === publicVeranda.id || source.hostSeed || s.saving || s.saved) return;
   s.saving = true; error(); controls();
   try {
-    await saveJoined(source.id, source.data.veranda ?? publicName, source.route);
+    await saveJoined(source.id, source.data.veranda, source.route);
     if (session !== s) return;
     s.saved = true;
     source.forgotten = false;
@@ -546,17 +564,27 @@ $('save-veranda').onclick = async () => {
     if (session === s) { s.saving = false; controls(); }
   }
 };
+function shareRoute() {
+  if (!session?.guest || !session.ready) return null;
+  return invite.builtin ? session.publicInvite : invite.route;
+}
+
+function inviteLink(route) {
+  return cleanBase() + '#' + new URLSearchParams(route);
+}
+
 $('share-veranda').onclick = async () => {
   const s = session;
-  if (!s?.guest || !s.connected) return;
-  const link = cleanBase() + '#' + new URLSearchParams(invite.route);
+  const route = shareRoute();
+  if (!route) return;
+  const link = inviteLink(route);
   $('share-link').value = link;
   $('manual-share').hidden = false;
   try {
     await navigator.clipboard.writeText(link);
-    if (session === s && s.connected) label($('veranda-notice'), 'ロビーの招待リンクをコピーしました。信頼できる相手に渡してください。');
+    if (session === s && $('share-link').value === link) label($('veranda-notice'), 'ロビーの招待リンクをコピーしました。信頼できる相手に渡してください。');
   } catch {
-    if (session !== s || !s.connected) return;
+    if (session !== s || $('share-link').value !== link) return;
     if (!dialog.open) { $('share-link').focus(); $('share-link').select(); }
     label($('veranda-notice'), '下の招待リンクを長押しするか、選択してコピーしてください。');
   }
