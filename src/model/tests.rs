@@ -377,9 +377,7 @@ fn retained_posts_are_trimmed_by_time_then_id_without_evicting_withdrawals() -> 
         m.event(Event::Room(room.clone(), Packet::Item(post).encode()?))?;
     }
     let mut watch = m.peer_command(
-        crate::cli_peer::Operation::Watch {
-            room: room.clone(),
-        },
+        crate::cli_peer::Operation::Watch { room: room.clone() },
         &mut VecDeque::new(),
     )?;
     let events = watch.events.as_mut().unwrap();
