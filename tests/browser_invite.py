@@ -37,9 +37,16 @@ def stop_node(node):
         node.stdout.close()
 
 
+def disconnect(page):
+    page.locator('#session-menu > summary').click()
+    page.locator('#leave').click()
+    expect(page.locator('#picker')).to_be_visible()
+    assert not urlsplit(page.url).fragment
+
+
 def check_retention(writer, reader, lobby_url):
     def reconnect(page):
-        page.locator('#leave').click()
+        disconnect(page)
         page.goto('about:blank')  # Drop the Wasm instance; keep only the browser profile.
         page.goto(lobby_url)
         page.locator('#join').click()
@@ -84,8 +91,10 @@ def check_retention(writer, reader, lobby_url):
     reader.locator('#back-to-lobby').click()
 
 
-def check_lobby(engine, host, guest, lobby_url, desktop_room):
-    guest.locator('#open-lobby').click()
+def check_lobby(engine, host, guest, room_url, lobby_url, desktop_room):
+    back = guest.locator('#back-to-lobby')
+    expect(back).to_have_text('← 部屋一覧')
+    back.click()
     expect(guest.locator('#directory')).to_be_visible(timeout=60000)
     guest.locator('#rooms button').filter(has_text=desktop_room).click(timeout=60000)
     expect(guest.locator('#messages')).to_contain_text('Before the phone joined', timeout=60000)
@@ -94,8 +103,9 @@ def check_lobby(engine, host, guest, lobby_url, desktop_room):
 
     other = engine.new_page(viewport={'width': 390, 'height': 844}, is_mobile=True, has_touch=True)
     try:
-        other.goto(lobby_url)
-        other.locator('#join').click()
+        other.goto(room_url)
+        expect(other.locator('#invite-target')).to_contain_text(desktop_room)
+        other.locator('#open-lobby').click()
         expect(other.locator('#directory')).to_be_visible(timeout=60000)
         check_retention(guest, other, lobby_url)
         # Create the room on a phone: its advertised endpoint is not the inviting PC.
@@ -120,7 +130,7 @@ def check_lobby(engine, host, guest, lobby_url, desktop_room):
         guest.locator('#back-to-lobby').click()
         expect(guest.locator('#directory')).to_be_visible()
         expect(guest.locator('#messages li')).to_have_count(0)
-        guest.locator('#leave').click()
+        disconnect(guest)
     finally:
         other.close()
 
@@ -189,8 +199,6 @@ def smoke(binary, relay, base=None, private=False):
         stack.callback(engine.close)
         host = engine.new_page()
         guest = engine.new_page(viewport={'width': 390, 'height': 844}, is_mobile=True, has_touch=True)
-        guest.on('pageerror', lambda err: print('Guest script error:', err, flush=True))
-        guest.on('console', lambda msg: print('Guest:', msg.text, flush=True) if msg.type == 'error' else None)
         guest.set_default_timeout(60000)
         requests = []
         guest.on('request', lambda req: requests.append(req.url))
@@ -221,28 +229,32 @@ def smoke(binary, relay, base=None, private=False):
         if private:
             check_private_invite(engine, invite, lobby_url, key, veranda)
         guest.goto(invite)
-        expect(guest.locator('#room-name')).to_contain_text(name, timeout=30000)
+        target = guest.locator('#invite-target')
+        expect(target).to_be_visible(timeout=30000)
+        expect(target).to_contain_text(name)
+        policy = guest.locator('#policy')
+        expect(policy).to_be_visible()
+        expect(policy).to_contain_text('履歴あり')
+        expect(guest.locator('#visibility')).to_contain_text('招待制' if private else '公開')
+        expect(guest.locator('#join')).to_be_enabled()
+        expect(guest.locator('#directory')).to_be_hidden()
+        expect(guest.locator('#chat')).to_be_hidden()
         guest.locator('#join').click()
-        try:
-            expect(guest.locator('#messages')).to_contain_text('Before the phone joined', timeout=60000)
-            guest.locator('#draft').fill('こんにちは from the phone')
-            guest.locator('#send').click()
-            remote = host.locator('#messages li').filter(has_text='こんにちは from the phone')
-            expect(remote).to_be_visible(timeout=20000)
-            expect(remote.locator('.retract')).to_be_hidden()
-            host.locator('#draft').fill('Hello from the desktop')
-            host.locator('#compose button').click()
-            expect(guest.locator('#messages')).to_contain_text('Hello from the desktop', timeout=20000)
-            guest.locator('#messages li').filter(has_text='こんにちは from the phone').locator('.retract').click()
-            expect(remote).to_have_count(0, timeout=20000)
-            guest.locator('#leave').click()
-            check_lobby(engine, host, guest, lobby_url, name)
-            assert not any(urlsplit(url).netloc == urlsplit(session['url']).netloc for url in requests)
-            if private:
-                assert all(key not in u.split('#')[0] for u in requests)
-        except Exception:
-            print('Guest page:', guest.locator('body').inner_text(), flush=True)
-            raise
+        expect(guest.locator('#messages')).to_contain_text('Before the phone joined', timeout=60000)
+        guest.locator('#draft').fill('こんにちは from the phone')
+        guest.locator('#send').click()
+        remote = host.locator('#messages li').filter(has_text='こんにちは from the phone')
+        expect(remote).to_be_visible(timeout=20000)
+        expect(remote.locator('.retract')).to_be_hidden()
+        host.locator('#draft').fill('Hello from the desktop')
+        host.locator('#compose button').click()
+        expect(guest.locator('#messages')).to_contain_text('Hello from the desktop', timeout=20000)
+        guest.locator('#messages li').filter(has_text='こんにちは from the phone').locator('.retract').click()
+        expect(remote).to_have_count(0, timeout=20000)
+        check_lobby(engine, host, guest, invite, lobby_url, name)
+        assert not any(urlsplit(url).netloc == urlsplit(session['url']).netloc for url in requests)
+        if private:
+            assert all(key not in u.split('#')[0] for u in requests)
     print('PASS: mobile lobby, solo posts after reload, offline histories merge once, withdrawal survives restart, live-only isolation, cross-peer chat')
 
 

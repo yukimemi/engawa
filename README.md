@@ -61,7 +61,9 @@ The invitation's `#` fragment is consumed by the browser, not sent to the static
 
 Open [Engawa in your browser](https://yukimemi.github.io/engawa/) without an invitation. Give your new veranda a name and create it: the phone starts a private lobby, even if nobody else is there. Use its invitation control to send a link privately. No PC or native CLI is involved.
 
-The picker lists verandas saved in this browser. Creating one saves it; following someone else's invite does not save the membership unless you choose to. Open another entry to switch, rename an entry for yourself, or forget it locally. Same-name verandas with different keys remain separate. Forgetting a veranda does not revoke anyone's invitation or erase their history.
+Tap the veranda name in the header to browse your saved verandas. Closing the picker or choosing the current veranda returns to the same screen: your chat stays connected, incoming posts continue to arrive, and unsent text stays in the composer. Opening the picker on a hosting phone does not stop friends from joining.
+
+Creating a veranda saves it; an invitation is saved only when you choose to save it after joining. Choosing a different veranda switches the connection. If this phone is hosting, Engawa asks before closing that host. Renaming changes only your local label. Forgetting a saved entry does not revoke invitations or erase other participants' history.
 
 On the creating phone, keep the tab open while someone joins. A locked phone, a suspended tab, or switching to another veranda may make that invitation temporarily unreachable. Reopen the original entry in the same browser to host again with the same invitation. Hosting is limited to one tab per veranda. The membership key and a separate private hosting identity are kept in IndexedDB; clearing site data or forgetting the owned entry removes the hosting identity. An invitation grants membership, not a backup of the hosting identity. Use a trusted browser profile, not a shared device.
 
@@ -69,7 +71,7 @@ On the creating phone, keep the tab open while someone joins. A locked phone, a 
 
 The desktop dashboard offers two links. **Invite to lobby** works even when the desktop has not joined a room. **Invite to room** opens one particular room. Share the link from the dashboard, not the address bar. No CLI, VPN, or shared Wi-Fi is required on the phone.
 
-Open a lobby invitation and tap to connect. The phone joins the invited veranda through the inviting peer and lists built-in rooms and recently announced rooms. Choose a room after checking its history policy, or create one. Return to the lobby to switch rooms without a page reload. This does not move anyone on the desktop. From a direct room invitation, you can also choose the lobby instead.
+An invitation shows the destination before it connects. A direct room invitation also shows the room name and history policy. Once inside, use the room-list control to leave just the room and stay on the veranda. Leaving a live-only room discards its in-memory conversation. Disconnecting from the veranda is a separate menu action.
 
 The phone runs its own iroh endpoint and signs its own posts; it never receives a native peer's local API token. Both link types carry a bootstrap endpoint and relay; private invitations also contain a veranda membership key. The inviter can be a PC or another phone. Keep it online for the initial connection. A direct room invite also needs a peer in that room. Opening the site without a link shows the local picker, not an internet-wide directory.
 

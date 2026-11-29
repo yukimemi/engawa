@@ -47,6 +47,11 @@ pub fn validate_lobby_invite(json: &str) -> Result<(), JsError> {
 }
 
 #[wasm_bindgen]
+pub fn validate_owned_lobby(json: &str, host_seed_hex: &str) -> Result<(), JsError> {
+    Bootstrap::owned(json, host_seed_hex).map(drop).map_err(js)
+}
+
+#[wasm_bindgen]
 pub fn new_veranda(name: &str) -> Result<String, JsError> {
     invite::new_veranda(name).map_err(js)
 }
