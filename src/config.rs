@@ -7,6 +7,30 @@ use teravars::{Engine, discover_config_files, load_merged, system_context};
 use crate::protocol::{Room, valid_handle};
 use crate::scope::Scope;
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Language {
+    #[default]
+    En,
+    Ja,
+}
+
+impl Language {
+    pub(crate) fn text<'a>(self, en: &'a str, ja: &'a str) -> &'a str {
+        match self {
+            Self::En => en,
+            Self::Ja => ja,
+        }
+    }
+
+    pub(crate) fn localize(self, error: anyhow::Error) -> anyhow::Error {
+        match error.downcast_ref::<crate::protocol::Validation>() {
+            Some(validation) => anyhow::anyhow!(validation.text(self == Self::Ja)),
+            None => error,
+        }
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Veranda {
@@ -25,7 +49,10 @@ impl Veranda {
 
     pub(crate) fn into_scope(self) -> Result<(Scope, String)> {
         Self::validate_name(&self.name)?;
-        Ok((Scope::from_key_hex(&self.key)?, self.name))
+        Ok((
+            Scope::from_key_hex(&self.key).map_err(|e| Language::En.localize(e))?,
+            self.name,
+        ))
     }
 
     pub(crate) fn generate(name: String) -> Result<String> {
@@ -56,11 +83,13 @@ pub(crate) struct Identity {
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct Config {
+    pub language: Language,
     pub auto_update: bool,
     pub data_dir: Option<PathBuf>,
     pub invite_base: String,
     pub veranda: Option<Veranda>,
     pub identity: Option<Identity>,
+    pub history: crate::history::History,
     #[serde(deserialize_with = "favorites")]
     pub favorites: Vec<Room>,
 }
@@ -68,11 +97,13 @@ pub(crate) struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            language: Language::default(),
             auto_update: true,
             data_dir: None,
             invite_base: "https://yukimemi.github.io/engawa/".into(),
             veranda: None,
             identity: None,
+            history: Default::default(),
             favorites: Vec::new(),
         }
     }
@@ -142,6 +173,10 @@ impl Config {
                 base.display()
             )
         })?;
+        ensure!(
+            cfg.history.valid(),
+            "history.days must be 7–365 and history.posts must be 200–5000"
+        );
         if let Some(identity) = &cfg.identity {
             ensure!(
                 valid_handle(&identity.name),
@@ -166,6 +201,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn language_defaults_to_english_and_requires_a_supported_code() -> Result<()> {
+        assert_eq!(Config::default().language, Language::En);
+        for (value, expected) in [("en", Language::En), ("ja", Language::Ja)] {
+            let cfg: Config = toml::from_str(&format!("language = '{value}'"))?;
+            assert_eq!(cfg.language, expected);
+        }
+        assert!(toml::from_str::<Config>("language = 'jp'").is_err());
+        Ok(())
+    }
+
+    #[test]
     fn includes_templates_and_overlays_use_consistent_room_identity() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let dir = tmp.path();
@@ -185,6 +231,35 @@ mod tests {
         let base = Config::load(Some(&dir.join("config.toml")))?;
         assert_eq!(base.data_dir.unwrap(), dir.join("old"));
         assert!(base.auto_update);
+        Ok(())
+    }
+
+    #[test]
+    fn history_limits_are_local_and_bounded() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("config.toml");
+        for (settings, days, posts) in [
+            ("", 7, 200),
+            ("days=30", 30, 200),
+            ("posts=1000", 7, 1000),
+            ("days=365\nposts=5000", 365, 5000),
+        ] {
+            std::fs::write(&path, format!("[history]\n{settings}"))?;
+            let history = Config::load(Some(&path))?.history;
+            assert_eq!((history.days, history.posts), (days, posts));
+        }
+        for invalid in [
+            "days=6",
+            "days=366",
+            "posts=199",
+            "posts=5001",
+            "days=7.5",
+            "posts=-1",
+            "day=8",
+        ] {
+            std::fs::write(&path, format!("[history]\n{invalid}"))?;
+            assert!(Config::load(Some(&path)).is_err());
+        }
         Ok(())
     }
 

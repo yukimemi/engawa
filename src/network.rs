@@ -25,9 +25,10 @@ use iroh_gossip::{
 };
 use tokio::{sync::mpsc, task::JoinSet, time};
 
+use crate::config::Language;
 use crate::lobby_wire::{
     HINT_TTL, InviteRelay, MAX_HINT_ROOMS, MAX_ROOM_PEERS, REFRESH, open_notice, room_topic,
-    signed_notice,
+    signed_metadata, signed_notice,
 };
 use crate::protocol::{MAX_ROOM_FRAME, Room, public_relay};
 use crate::public_lobby;
@@ -48,11 +49,14 @@ pub enum Cmd {
     Join(Room),
     Leave,
     Send(Vec<u8>),
+    Update(Room),
+    Metadata(Room),
 }
 
 #[derive(Debug)]
 pub enum Event {
     Lobby(Room, u64),
+    Metadata(Room),
     Room(String, Vec<u8>),
     Subscribed(String),
     InviteEndpoint(Option<(String, String)>),
@@ -128,7 +132,7 @@ async fn announce(
 }
 
 fn explicit_peer(value: &str) -> Result<Option<EndpointAddr>> {
-    if value.is_empty() {
+    if value.is_empty() || value == "loopback" {
         return Ok(None);
     }
     let (id, addr) = value
@@ -162,6 +166,7 @@ pub async fn run(
     mut cmd: mpsc::Receiver<Cmd>,
     events: mpsc::Sender<Event>,
     scope: Scope,
+    language: Language,
 ) -> Result<()> {
     let local = env::var_os("ENGAWA_PEER");
     let relay = env::var_os("ENGAWA_INVITE_RELAY");
@@ -241,11 +246,18 @@ pub async fn run(
     let mut relay_status = endpoint.home_relay_status().stream();
     let mut public_events = std::pin::pin!(public_lobby::events(&endpoint, public_routes));
     let mut available = None;
-    let lobby_label = if matches!(scope, Scope::Public) {
-        "公開ロビー"
-    } else {
-        "非公開ロビー"
+    let public_status = |joined, available| match language {
+        Language::En => public_lobby::status_pair(joined, available).0,
+        Language::Ja => public_lobby::status(joined, available),
     };
+    let private_search = language.text(
+        "Looking for peers on the private veranda.",
+        "非公開の縁側で参加者を探しています。",
+    );
+    let relay_connecting = language.text(
+        "Connecting to the invitation relay.",
+        "招待用リレーに接続中",
+    );
     let status = if local.is_some() {
         let addr = endpoint
             .bound_sockets()
@@ -254,11 +266,11 @@ pub async fn run(
             .context("missing loopback socket")?;
         format!("local peer {me}@{addr}")
     } else if !discover {
-        "招待用リレーに接続中".into()
+        relay_connecting.into()
     } else if public {
-        public_lobby::status(false, None).into()
+        public_status(false, None).into()
     } else {
-        format!("{lobby_label}のピアを探索中")
+        private_search.into()
     };
     emit(&events, Event::Status(status)).await?;
     let mut room: Option<Subscription> = None;
@@ -276,18 +288,18 @@ pub async fn run(
                 }
                 public_lobby::Event::Available(value) => {
                     available = Some(value);
-                    emit(&events, Event::Status(public_lobby::status(lobby_rx.is_joined(), available).into())).await?;
+                    emit(&events, Event::Status(public_status(lobby_rx.is_joined(), available).into())).await?;
                 }
             },
             Some(result) = discovery.join_next(), if !discovery.is_empty() => {
-                match result.context("lobby discovery task stopped").and_then(|r| r) {
+                match result.context("veranda discovery task stopped").and_then(|r| r) {
                     Ok(topic) => tracker = Some(topic),
                     Err(e) => {
-                        eprintln!("engawa: lobby unavailable: {e:#}");
+                        eprintln!("engawa: veranda unavailable: {e:#}");
                         let status = if public {
-                            "DHT探索を利用できません（公開ピア探索と招待で参加できます）".into()
+                            language.text("DHT discovery is unavailable. Public peer discovery and invitations are still available.", "DHT探索を利用できません（公開ピア探索と招待で参加できます）").into()
                         } else {
-                            format!("{lobby_label}に接続できません（招待で参加できます）")
+                            language.text("Cannot connect to the private veranda. You can still join by invitation.", "非公開の縁側に接続できません（招待で参加できます）").into()
                         };
                         emit(&events, Event::Status(status)).await?;
                     }
@@ -299,11 +311,11 @@ pub async fn run(
                     .find(|r| r.is_connected() && public_relay(r.url()))
                     .map(|r| (me.to_string(), r.url().to_string()));
                 if let Some(err) = statuses.iter().find_map(|r| r.last_error()) && addr.is_none() {
-                    let status = format!("招待用リレーに接続できません: {err:#}");
-                    eprintln!("engawa: {status}");
+                    let status = format!("{}: {err:#}", language.text("Cannot connect to the invitation relay", "招待用リレーに接続できません"));
+                    eprintln!("engawa: invitation relay unavailable: {err:#}");
                     emit(&events, Event::Status(status)).await?;
                 } else if !discover {
-                    let status = if addr.is_some() { "招待用リレーに接続" } else { "招待用リレーに接続中" };
+                    let status = if addr.is_some() { language.text("Connected to the invitation relay.", "招待用リレーに接続") } else { relay_connecting };
                     emit(&events, Event::Status(status.into())).await?;
                 }
                 emit(&events, Event::InviteEndpoint(addr)).await?;
@@ -312,15 +324,26 @@ pub async fn run(
                 None => break,
                 Some(Cmd::Leave) => room = None,
                 Some(Cmd::Join(meta)) => {
-                    ensure!(scope.accepts(&meta), "部屋はこの縁側に属していません");
+                    ensure!(scope.accepts(&meta) && !meta.closed(), "room is closed or does not belong to this veranda");
                     let topic = room_topic(&meta.id).context("invalid room id")?;
-                    ensure!(topic != lobby_id, "ロビーは部屋として開けません");
+                    ensure!(topic != lobby_id, "cannot open the veranda as a room");
                     if room.as_ref().is_some_and(|r| r.topic == topic) { continue; }
                     let opts = JoinOptions::with_bootstrap(hints.peers(topic, unix_seconds())).with_subscription_capacity(256);
                     let (tx, rx) = gossip.subscribe_with_opts(topic, opts).await?.split();
                     emit(&events, Event::Subscribed(meta.id.clone())).await?;
                     room = Some(Subscription { topic, room: meta, tx, rx });
                     announce(&scope, &lobby_tx, room.as_ref(), key, &mut seq).await?;
+                }
+                Some(Cmd::Update(meta)) => {
+                    if let Some(r) = &mut room && r.room.id == meta.id
+                        && scope.accepts(&meta) && !meta.closed() && meta.supersedes(&r.room) {
+                        r.room = meta;
+                        announce(&scope, &lobby_tx, room.as_ref(), key, &mut seq).await?;
+                    }
+                }
+                Some(Cmd::Metadata(meta)) => {
+                    seq += 1;
+                    lobby_tx.broadcast(signed_metadata(&scope, key, unix_seconds(), seq, &meta)?.into()).await?;
                 }
                 Some(Cmd::Send(payload)) => {
                     if let Some(r) = &room && !payload.is_empty() && payload.len() <= MAX_ROOM_FRAME {
@@ -330,11 +353,15 @@ pub async fn run(
                     }
                 }
             },
-            event = lobby_rx.next() => match event.context("lobby subscription closed")?? {
+            event = lobby_rx.next() => match event.context("veranda subscription closed")?? {
                 GossipEvent::Received(msg) => {
                     let now = unix_seconds();
-                    if let Some((peer, topic, meta, stamp)) = open_notice(&scope, &msg.content, now)
+                    if let Some((peer, topic, meta, stamp, live)) = open_notice(&scope, &msg.content, now)
                         && peer != me {
+                        if !live {
+                            emit(&events, Event::Metadata(meta)).await?;
+                            continue;
+                        }
                         hints.remember(topic, peer, stamp.min(now));
                         if let Some(r) = &room && r.topic == topic
                             && (!r.rx.is_joined() || (public
@@ -348,13 +375,13 @@ pub async fn run(
                 GossipEvent::NeighborUp(_) => {
                     announce(&scope, &lobby_tx, room.as_ref(), key, &mut seq).await?;
                     if public {
-                        emit(&events, Event::Status(public_lobby::status(true, available).into())).await?;
+                        emit(&events, Event::Status(public_status(true, available).into())).await?;
                     } else if discover {
-                        emit(&events, Event::Status(format!("{lobby_label}に接続"))).await?;
+                        emit(&events, Event::Status(language.text("Connected to the private veranda.", "非公開の縁側に接続しました").into())).await?;
                     }
                 }
                 GossipEvent::NeighborDown(_) if discover && !lobby_rx.is_joined() => {
-                    let status = if public { public_lobby::status(false, available).into() } else { format!("{lobby_label}のピアを探索中") };
+                    let status = if public { public_status(false, available) } else { private_search }.into();
                     emit(&events, Event::Status(status)).await?;
                 }
                 _ => {}
@@ -426,7 +453,8 @@ mod tests {
         let room = Room::new("本棚", false).unwrap();
         let key = SecretKey::generate();
         let wire = signed_notice(&Scope::Public, &key, 1000, 7, &room).unwrap();
-        let (peer, topic, _, stamp) = open_notice(&Scope::Public, &wire, 1119).unwrap();
+        let (peer, topic, _, stamp, live) = open_notice(&Scope::Public, &wire, 1119).unwrap();
+        assert!(live);
         hints.remember(topic, peer, stamp);
         assert_eq!(hints.peers(topic, 1120).next(), Some(key.public()));
         assert!(hints.peers(topic, 1121).next().is_none());

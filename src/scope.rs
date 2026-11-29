@@ -4,6 +4,7 @@ use std::{borrow::Cow, fmt, sync::Arc};
 
 use anyhow::{Result, ensure};
 use chacha20poly1305::{AeadInOut, KeyInit, XChaCha20Poly1305};
+use ed25519_dalek::SigningKey;
 use iroh::EndpointId;
 use iroh_gossip::TopicId;
 
@@ -93,10 +94,7 @@ impl PrivateScope {
 
 impl Scope {
     pub(crate) fn from_key_hex(key: &str) -> Result<Self> {
-        ensure!(
-            is_hex(key, 64),
-            "縁側の鍵は64桁の小文字の16進数で指定してください"
-        );
+        ensure!(is_hex(key, 64), crate::protocol::Validation::Key);
         let mut root = [0; 32];
         hex::decode_to_slice(key, &mut root)?;
         let lobby = TopicId::from_bytes(blake3::derive_key("engawa/v2/private-lobby", &root));
@@ -148,13 +146,54 @@ impl Scope {
                 id: p.room_id(name, history)?.to_hex().to_string(),
                 name: name.to_owned(),
                 history,
+                owner: None,
             }),
         }
     }
 
+    pub(crate) fn create_room(&self, name: &str, history: bool) -> Result<(Room, SigningKey)> {
+        let mut seed = [0; 32];
+        getrandom::fill(&mut seed)?;
+        let key = SigningKey::from_bytes(&seed);
+        let room = Room::signed(self.lobby_topic().as_bytes(), &key, name, history, 1, false)?;
+        Ok((room, key))
+    }
+
+    pub(crate) fn revise_room(
+        &self,
+        current: &Room,
+        key: &SigningKey,
+        name: &str,
+        closed: bool,
+    ) -> Result<Room> {
+        let owner = current
+            .owner
+            .as_ref()
+            .ok_or(crate::protocol::Validation::Unmanaged)?;
+        let lobby = self.lobby_topic();
+        ensure!(
+            !owner.closed
+                && current.owned_by(key)
+                && current.verified_owner(lobby.as_bytes(), owner),
+            crate::protocol::Validation::Immutable
+        );
+        Room::signed(
+            lobby.as_bytes(),
+            key,
+            name,
+            current.history,
+            owner.revision + 1,
+            closed,
+        )
+    }
+
     pub(crate) fn accepts(&self, room: &Room) -> bool {
+        if let Some(owner) = &room.owner {
+            return room.verified_owner(self.lobby_topic().as_bytes(), owner);
+        }
         match self {
-            Self::Public => room.consistent(),
+            Self::Public => Room::identity(&room.name, room.history)
+                .is_ok_and(|hash| hash.to_hex().as_str() == room.id),
             Self::Private(p) => p
                 .room_id(&room.name, room.history)
                 .is_ok_and(|id| id.to_hex().as_str() == room.id),
@@ -162,6 +201,10 @@ impl Scope {
     }
 
     pub(crate) fn seal_notice(&self, notice: Vec<u8>) -> Result<Vec<u8>> {
+        ensure!(
+            !notice.is_empty() && notice.len() <= crate::lobby_wire::MAX_SIGNED_NOTICE,
+            crate::protocol::Validation::NoticeLength
+        );
         match self {
             Self::Public => Ok(notice),
             Self::Private(p) => p.seal(p.lobby, notice),
@@ -184,11 +227,11 @@ impl Scope {
     ) -> Result<Vec<u8>> {
         ensure!(
             topic != self.lobby_topic(),
-            "ロビーには部屋のパケットを送信できません"
+            crate::protocol::Validation::RoomPacket
         );
         ensure!(
             !payload.is_empty() && payload.len() <= MAX_ROOM_FRAME,
-            "部屋のパケットの長さが不正です"
+            crate::protocol::Validation::RoomLength
         );
         match self {
             Self::Public => {
@@ -308,6 +351,100 @@ mod tests {
                 assert!(a.open_room(topic, &bad).is_none());
             }
         }
+    }
+
+    #[test]
+    fn owned_rooms_cannot_be_claimed_or_transplanted() -> Result<()> {
+        let private = Scope::from_key_hex(&"ab".repeat(32))?;
+        let elsewhere = Scope::from_key_hex(&"bc".repeat(32))?;
+        for scope in [&Scope::Public, &private] {
+            let legacy = scope.room("雑談", true)?;
+            let (room, key) = scope.create_room(&legacy.name, legacy.history)?;
+            let (same_name, impostor) = scope.create_room(&legacy.name, legacy.history)?;
+            assert_ne!(room.id, legacy.id);
+            assert_ne!(room.id, same_name.id);
+            assert!(scope.accepts(&room));
+            assert!(room.owned_by(&key));
+            assert!(!room.owned_by(&impostor));
+            assert!(!legacy.owned_by(&key));
+            assert!(!elsewhere.accepts(&room));
+            assert!(
+                elsewhere
+                    .revise_room(&room, &key, "別の部屋", false)
+                    .is_err()
+            );
+            assert!(scope.revise_room(&legacy, &key, "乗っ取り", false).is_err());
+            assert!(
+                scope
+                    .revise_room(&room, &impostor, &room.name, true)
+                    .is_err()
+            );
+            let mut claim = same_name.clone();
+            claim.id.clone_from(&legacy.id);
+            assert!(!scope.accepts(&claim));
+            claim.id.clone_from(&room.id);
+            assert!(!scope.accepts(&claim));
+            let mut stripped = room.clone();
+            stripped.owner = None;
+            assert!(!scope.accepts(&stripped));
+            let wire = serde_json::to_value(&room)?;
+            for (field, value) in [
+                ("/name", serde_json::json!("改名")),
+                ("/history", serde_json::json!(false)),
+                ("/owner/closed", serde_json::json!(true)),
+                ("/owner/revision", serde_json::json!(2)),
+                (
+                    "/owner/key",
+                    serde_json::json!(hex::encode(impostor.verifying_key().to_bytes())),
+                ),
+                ("/owner/signature", serde_json::json!("00".repeat(64))),
+            ] {
+                let mut forged = wire.clone();
+                *forged.pointer_mut(field).unwrap() = value;
+                assert!(!scope.accepts(&serde_json::from_value(forged)?), "{field}");
+            }
+            assert!(!wire.to_string().contains(&hex::encode(key.to_bytes())));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn durable_signed_order_keeps_history_and_close_beats_open_forks() -> Result<()> {
+        let scope = Scope::Public;
+        let (room, key) = scope.create_room("before", true)?;
+        let renamed = scope.revise_room(&room, &key, "after", false)?;
+        let newer = scope.revise_room(&renamed, &key, "last", false)?;
+        let closed = scope.revise_room(&room, &key, &room.name, true)?;
+        assert_eq!(renamed.id, room.id);
+        assert_eq!(renamed.history, room.history);
+        let record = Record::new(&SigningKey::from_bytes(&[1; 32]), &room.id, 100, "stored")?;
+        assert!(record.verified(&renamed.id, 0, 100));
+        let stored: Room = serde_json::from_slice(&serde_json::to_vec(&closed)?)?;
+        assert!(scope.accepts(&stored));
+        assert!(renamed.supersedes(&room));
+        assert!(!room.supersedes(&renamed));
+        assert!(!renamed.supersedes(&renamed));
+        assert!(stored.supersedes(&renamed));
+        assert!(stored.supersedes(&newer));
+        assert!(!newer.supersedes(&stored));
+        assert!(!stored.supersedes(&stored));
+        assert!(!stored.supersedes(&scope.create_room(&room.name, true)?.0));
+        assert!(scope.revise_room(&stored, &key, "reopen", false).is_err());
+        let last_open = Room::signed(
+            scope.lobby_topic().as_bytes(),
+            &key,
+            "last",
+            true,
+            (1 << 53) - 2,
+            false,
+        )?;
+        assert!(
+            scope
+                .revise_room(&last_open, &key, "beyond", false)
+                .is_err()
+        );
+        assert!(scope.accepts(&scope.revise_room(&last_open, &key, "last", true)?));
+        Ok(())
     }
 
     #[test]

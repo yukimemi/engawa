@@ -1,11 +1,11 @@
 <!doctype html>
-<html lang="ja">
+<html lang="{{en|ja}}">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="referrer" content="no-referrer">
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'">
-  <title>engawa — 縁側</title>
+  <title>engawa — {{Veranda|縁側}}</title>
   <link rel="icon" href="/assets/icon.svg" type="image/svg+xml" sizes="any">
   <style>
     :root { color-scheme: light dark; --paper: #f8f6ef; --panel: #fffdf7; --ink: #292f27; --muted: #515f54; --line: #cbd0c4; --accent: #315d46; --wash: #e6eee2; --on-accent: #fff; --danger: #993b35; font: 100%/1.6 system-ui, sans-serif; }
@@ -22,57 +22,61 @@
   </style>
 </head>
 <body>
-  <header><img src="/assets/logo.svg" width="165" height="44" alt="Engawa"><span id="veranda-name" dir="auto">縁側</span><span id="status" role="status">接続中…</span></header>
+  <header><img src="/assets/logo.svg" width="165" height="44" alt="Engawa"><span id="veranda-name" dir="auto">{{Veranda|縁側}}</span><span id="status" role="status">{{Connecting…|接続中…}}</span></header>
   <main>
-    <aside class="panel" aria-label="ロビー">
-      <p class="kicker" lang="en">LOBBY</p><h2 id="directory-title">部屋一覧</h2>
-      <p class="muted">履歴の設定を見て、入る部屋を選んでください。</p>
-      <ul id="rooms" class="rooms"></ul><p id="no-rooms" class="muted">部屋を探しています。</p>
-      <details><summary>部屋を作る</summary>
-        <form id="create" autocomplete="off"><label for="name">部屋の名前</label><input id="name" required spellcheck="false">
-          <label for="policy">履歴（作成後は変更できません）</label>
-          <select id="policy"><option value="off">その場だけ · 履歴なし</option><option value="on">あとから読める · 直近7日・最大200件</option></select>
-          <button class="primary" type="submit">作成して入室</button>
+    <aside class="panel" aria-label="{{Veranda|縁側}}">
+      <p class="kicker">{{VERANDA|縁側}}</p><h2 id="directory-title">{{Rooms|部屋一覧}}</h2>
+      <p class="muted">{{Check the history policy, then choose a room.|履歴の設定を見て、入る部屋を選んでください。}}</p>
+      <ul id="rooms" class="rooms"></ul><p id="no-rooms" class="muted">{{Looking for rooms.|部屋を探しています。}}</p>
+      <details><summary>{{Create a room|部屋を作る}}</summary>
+        <form id="create" autocomplete="off"><label for="name">{{Room name|部屋の名前}}</label><input id="name" required spellcheck="false">
+          <label for="policy">{{History (cannot be changed after creation)|履歴（作成後は変更できません）}}</label>
+          <select id="policy"><option value="off">{{Live only · no history sync|その場だけ · 履歴同期なし}}</option><option value="on">{{History · sync up to 200 messages from the last 7 days|履歴あり · 直近7日・最大200件を同期}}</option></select>
+          <button class="primary" type="submit">{{Create and join|作成して入室}}</button>
         </form>
       </details>
-      <details id="lobby-invite-details"><summary>ロビーに招待する</summary>
-        <p>この PC で engawa を起動したまま、スマートフォンにリンクを送ってください。相手は自分で部屋を選べます。この PC で同じ部屋に入る必要はありません。</p>
-        <p class="invite-warning" hidden>受け取った人は、この縁側全体への招待を転送できます。信頼できる相手にだけ送ってください。</p>
-        <p id="lobby-invite-unavailable" class="muted">接続先を確認中です。ロビーの招待リンクはまだ使えません。</p>
+      <details id="lobby-invite-details"><summary>{{Invite someone to the veranda|縁側に招待する}}</summary>
+        <p>{{Leave engawa running on this computer and send the link to someone’s phone. They can choose a room without you joining it.|この PC で engawa を起動したまま、スマートフォンにリンクを送ってください。相手は自分で部屋を選べます。この PC で同じ部屋に入る必要はありません。}}</p>
+        <p class="invite-warning" hidden>{{Anyone with the link can share access to this entire veranda. Send it only to people you trust.|受け取った人は、この縁側全体への招待を転送できます。信頼できる相手にだけ送ってください。}}</p>
+        <p id="lobby-invite-unavailable" class="muted">{{Checking the connection. The veranda invitation link is not ready yet.|接続先を確認中です。縁側の招待リンクはまだ使えません。}}</p>
         <div id="lobby-invite-controls" hidden>
-          <label for="lobby-invite-url">ロビーへのリンク</label><input id="lobby-invite-url" type="text" inputmode="url" readonly dir="ltr" spellcheck="false">
-          <button type="button" id="lobby-invite-copy">コピー</button>
-          <button type="button" id="lobby-invite-share" hidden>共有…</button>
+          <label for="lobby-invite-url">{{Veranda link|縁側へのリンク}}</label><input id="lobby-invite-url" type="text" inputmode="url" readonly dir="ltr" spellcheck="false">
+          <button type="button" id="lobby-invite-copy">{{Copy|コピー}}</button>
+          <button type="button" id="lobby-invite-share" hidden>{{Share…|共有…}}</button>
         </div>
         <p id="lobby-invite-feedback" role="status"></p>
       </details>
     </aside>
     <div>
       <p id="error" role="alert" hidden></p>
-      <section id="welcome" class="panel welcome"><p class="kicker" lang="en">ENGAWA / LOBBY</p><h1 id="welcome-title">作業の合間に、縁側へ。</h1><p>部屋を選ぶと、そこに居合わせた人と話せます。</p><p class="muted">誰もいないときは、あなたが最初のひとりです。</p></section>
+      <section id="welcome" class="panel welcome"><p class="kicker">{{ENGAWA / VERANDA|ENGAWA / 縁側}}</p><h1 id="welcome-title">{{Take a break on the veranda.|作業の合間に、縁側へ。}}</h1><p>{{Choose a room to chat with the people there.|部屋を選ぶと、そこに居合わせた人と話せます。}}</p><p class="muted">{{If no one is around, you are the first to arrive.|誰もいないときは、あなたが最初のひとりです。}}</p></section>
       <section id="chat" class="panel" hidden aria-labelledby="title">
-        <div class="room-head"><div><p class="kicker" lang="en">ENGAWA / ROOM</p><h1 id="title"></h1></div><button id="leave" type="button">退室</button></div>
+        <div class="room-head"><div><p class="kicker">{{ENGAWA / ROOM|ENGAWA / 部屋}}</p><h1 id="title"></h1></div><button id="leave" type="button">{{Leave room|退室}}</button></div>
         <p id="description" class="muted"></p>
-        <details><summary>この部屋に招待する</summary>
-          <p>この PC で部屋を開いたまま、相手のスマートフォンにリンクを送ってください。相手はブラウザーから参加できます。</p>
-          <p class="invite-warning" hidden>この部屋だけの招待ではありません。リンクを知る人は縁側全体に入れて、さらに転送もできます。</p>
-          <p id="invite-unavailable" class="muted">接続先を確認中です。招待リンクはまだ使えません。</p>
+        <details id="management" hidden><summary>{{Manage this room|作成した部屋を管理する}}</summary>
+          <form id="rename"><label for="new-name">{{New room name|新しい部屋名}}</label><input id="new-name" required spellcheck="false"><button type="submit">{{Rename room|名前を変更}}</button></form>
+          <button type="button" id="close-room">{{Close room|部屋を閉じる}}</button>
+        </details>
+        <details><summary>{{Invite someone to this room|この部屋に招待する}}</summary>
+          <p>{{Keep this room open on your computer and send the link to someone’s phone. They can join from their browser.|この PC で部屋を開いたまま、相手のスマートフォンにリンクを送ってください。相手はブラウザーから参加できます。}}</p>
+          <p class="invite-warning" hidden>{{This link is not limited to this room. Anyone with it can enter the entire veranda and forward the invitation.|この部屋だけの招待ではありません。リンクを知る人は縁側全体に入れて、さらに転送もできます。}}</p>
+          <p id="invite-unavailable" class="muted">{{Checking the connection. The invitation link is not ready yet.|接続先を確認中です。招待リンクはまだ使えません。}}</p>
           <div id="invite-controls" hidden>
-            <label for="invite-link">参加者用のリンク</label><input id="invite-link" type="text" inputmode="url" readonly dir="ltr" spellcheck="false">
-            <button type="button" id="invite-copy">コピー</button>
-            <button type="button" id="invite-share" hidden>共有…</button>
+            <label for="invite-link">{{Room invitation link|参加者用のリンク}}</label><input id="invite-link" type="text" inputmode="url" readonly dir="ltr" spellcheck="false">
+            <button type="button" id="invite-copy">{{Copy|コピー}}</button>
+            <button type="button" id="invite-share" hidden>{{Share…|共有…}}</button>
           </div>
           <p id="invite-feedback" role="status"></p>
         </details>
-        <h2>この端末に届いた発言</h2>
-        <ol id="messages" class="messages" aria-label="発言一覧" tabindex="0"></ol><p id="no-messages" class="muted">まだ発言は届いていません。</p>
-        <form id="compose" autocomplete="off"><label for="draft">発言を書く</label><textarea id="draft" rows="3" required spellcheck="false"></textarea>
-          <div class="send-row"><small>Ctrl / ⌘ + Enter でも送信</small><button class="primary" type="submit">送信</button></div>
+        <h2>{{Messages received on this device|この端末に届いた発言}}</h2>
+        <ol id="messages" class="messages" aria-label="{{Messages|発言一覧}}" tabindex="0"></ol><p id="no-messages" class="muted">{{No messages received yet.|まだ発言は届いていません。}}</p>
+        <form id="compose" autocomplete="off"><label for="draft">{{Write a message|発言を書く}}</label><textarea id="draft" rows="3" required spellcheck="false"></textarea>
+          <div class="send-row"><small>{{Ctrl / ⌘ + Enter to send|Ctrl / ⌘ + Enter でも送信}}</small><button class="primary" type="submit">{{Send|送信}}</button></div>
         </form>
       </section>
     </div>
   </main>
-  <footer><span id="visibility"></span> その場だけの部屋や取り消した発言でも、相手のコピーやスクリーンショットまでは消せません。</footer>
+  <footer><span id="visibility"></span> {{Live-only rooms and retractions cannot erase other people’s copies or screenshots.|その場だけの部屋や取り消した発言でも、相手のコピーやスクリーンショットまでは消せません。}}</footer>
   <script>
     'use strict';
     let token = new URLSearchParams(location.hash.slice(1)).get('token');
@@ -82,7 +86,7 @@
     } catch { /* The fragment still works when browser storage is disabled. */ }
     history.replaceState(null, '', location.pathname + location.search);
     const $ = id => document.getElementById(id);
-    const policy = saved => saved ? 'あとから読める · 直近7日・最大200件' : 'その場だけ · 履歴なし';
+    const policy = saved => saved ? '{{History · sync up to 200 messages from the last 7 days|履歴あり · 直近7日・最大200件を同期}}' : '{{Live only · no history sync|その場だけ · 履歴同期なし}}';
     const label = (node, value) => { if (node.textContent !== value) node.textContent = value; };
     let room = null, reading = false, writing = false, version = 0, synced = false;
     function error(message) { label($('error'), message); $('error').hidden = !message; }
@@ -90,8 +94,8 @@
       if (!i || typeof i.peer !== 'string' || !/^[a-f0-9]{64}$/.test(i.peer)) return '';
       const privateInvite = typeof state.veranda === 'string' && state.veranda.length > 0;
       if (privateInvite) {
-        if (i.v !== 2 || i.veranda !== state.veranda || typeof i.key !== 'string' || !/^[a-f0-9]{64}$/.test(i.key)) return '';
-      } else if (i.v !== 1 || 'veranda' in i || 'key' in i) return '';
+        if (![2, 4].includes(i.v) || i.veranda !== state.veranda || typeof i.key !== 'string' || !/^[a-f0-9]{64}$/.test(i.key)) return '';
+      } else if (![1, 3].includes(i.v) || 'veranda' in i || 'key' in i) return '';
       try {
         const relay = new URL(i.relay);
         if (relay.protocol !== 'https:' || relay.username || relay.password || relay.search || relay.hash) return '';
@@ -108,7 +112,12 @@
       const i = state.invite;
       if (!current || !i || i.room !== current.id || i.name !== current.name ||
           i.history !== current.history || typeof i.history !== 'boolean' || !/^[a-f0-9]{64}$/.test(i.room)) return '';
-      return inviteUrl(state, i, {room: i.room, name: i.name, history: i.history ? '1' : '0'});
+      const fields = {room: i.room, name: i.name, history: i.history ? '1' : '0'};
+      if (current.managed) {
+        if (![3, 4].includes(i.v) || !i.owner || i.owner.closed !== false) return '';
+        fields.owner = JSON.stringify(i.owner);
+      } else if (i.v > 2 || 'owner' in i) return '';
+      return inviteUrl(state, i, fields);
     }
     function inviteControls(prefix, inputId, title) {
       const input = $(inputId), feedback = $(prefix + '-feedback'), share = $(prefix + '-share');
@@ -121,16 +130,16 @@
           input.focus(); input.select(); input.setSelectionRange(0, link.length);
           let copied = false;
           try { copied = document.execCommand('copy'); } catch {}
-          if (!copied) { label(feedback, 'リンクを選択しました。長押しまたは Ctrl / ⌘ + C でコピーしてください。'); return; }
+          if (!copied) { label(feedback, '{{The link is selected. Press and hold or use Ctrl / ⌘ + C to copy it.|リンクを選択しました。長押しまたは Ctrl / ⌘ + C でコピーしてください。}}'); return; }
         }
-        if (input.value === link) label(feedback, '招待リンクをコピーしました。');
+        if (input.value === link) label(feedback, '{{Invitation link copied.|招待リンクをコピーしました。}}');
       };
       share.hidden = typeof navigator.share !== 'function';
       share.onclick = async () => {
         const link = input.value;
         if (!link) return;
         try { await navigator.share({title: title() + ' — engawa', url: link}); }
-        catch (e) { if (e.name !== 'AbortError' && input.value === link) label(feedback, '共有できませんでした。「コピー」を使ってください。'); }
+        catch (e) { if (e.name !== 'AbortError' && input.value === link) label(feedback, '{{Could not share the link. Use Copy instead.|共有できませんでした。「コピー」を使ってください。}}'); }
       };
       return link => {
         if (input.value !== link) { input.value = link; label(feedback, ''); }
@@ -174,34 +183,40 @@
     }
     function messageRow(id) {
       const li = document.createElement('li'), owner = document.createElement('small'), button = document.createElement('button');
-      button.type = 'button'; button.className = 'retract'; button.textContent = '取り消す'; button.onclick = () => act('retract', {id});
-      const text = document.createElement('p'); text.dir = 'auto'; li.append(owner, button, text); return li;
+      button.type = 'button'; button.className = 'retract'; button.textContent = '{{Retract|取り消す}}'; button.onclick = () => act('retract', {id});
+      const badge = document.createElement('span'); badge.className = 'muted'; badge.textContent = ' · {{You|自分}}';
+      owner.dir = 'auto';
+      const text = document.createElement('p'); text.dir = 'auto'; li.append(owner, badge, button, text); return li;
     }
     function render(state) {
       const changed = room !== state.room;
       if (changed) $('draft').value = '';
       room = state.room;
       label($('status'), state.status);
-      label($('veranda-name'), state.veranda ?? 'みんなの縁側');
-      label($('welcome-title'), state.veranda ?? '作業の合間に、縁側へ。');
-      label($('directory-title'), state.veranda ? 'うちの縁側の部屋' : '公開の部屋');
-      label($('visibility'), state.veranda ? 'この縁側は招待制です。' : 'みんなの縁側の部屋は公開です。');
+      label($('veranda-name'), state.veranda ?? '{{Public veranda|みんなの縁側}}');
+      label($('welcome-title'), state.veranda ?? '{{Take a break on the veranda.|作業の合間に、縁側へ。}}');
+      label($('directory-title'), state.veranda ? '{{Rooms on this veranda|うちの縁側の部屋}}' : '{{Public rooms|公開の部屋}}');
+      label($('visibility'), state.veranda ? '{{This veranda is invitation-only.|この縁側は招待制です。}}' : '{{Rooms on the public veranda are public.|みんなの縁側の部屋は公開です。}}');
       for (const note of document.querySelectorAll('.invite-warning')) note.hidden = !state.veranda;
       reconcile($('rooms'), state.rooms, roomRow, (li, r) => {
         const b = li.firstElementChild;
-        label(b.children[0], '#' + r.name); label(b.children[1], policy(r.history) + (r.active ? ' · 最近活動あり' : ''));
+        label(b.children[0], '#' + r.name); label(b.children[1], policy(r.history) + (r.active ? '{{ · recently active| · 最近活動あり}}' : ''));
         b.setAttribute('aria-current', String(room === r.id));
       });
-      $('no-rooms').hidden = !!state.rooms.length; label($('no-rooms'), 'まだ部屋は見つかっていません。新しく作ることもできます。');
+      $('no-rooms').hidden = !!state.rooms.length; label($('no-rooms'), '{{No rooms found yet. You can create a room.|まだ部屋は見つかっていません。新しく作ることもできます。}}');
       const current = state.rooms.find(r => r.id === room);
+      $('management').hidden = !current?.owned;
+      if (changed) { $('management').open = false; $('new-name').value = ''; }
       $('welcome').hidden = room !== null; $('chat').hidden = room === null;
       setInvite(roomInviteUrl(state, current));
       setLobbyInvite(state.lobby_invite?.kind === 'lobby' ? inviteUrl(state, state.lobby_invite, {kind: 'lobby'}) : '');
-      label($('title'), current ? '#' + current.name : '現在の部屋');
-      label($('description'), current ? policy(current.history) + (current.history ? '。履歴を持つ参加者と接続すると同期します。' : '。入室中の発言のみ表示します。') : '');
+      label($('title'), current ? '#' + current.name : '{{Current room|現在の部屋}}');
+      label($('description'), current ? policy(current.history) + (current.history
+        ? `{{. This device keeps up to ${state.history.posts} received messages per room for ${state.history.days} days. Messages older than 7 days cannot be retracted.|。この端末は受信した発言を部屋ごとに直近${state.history.days}日・最大${state.history.posts}件保存します。7日を過ぎた発言は取り消せません。}}`
+        : '{{. Received messages stay in memory until shutdown (the last 16 rooms, up to 200 messages per room from the last 7 days). Messages sent while you were away are not synced.|。入室中に受け取った発言だけを、終了までメモリに保持します（最近の16部屋、各部屋は直近7日・最大200件）。退室中の発言は補完されません。}}') : '');
       const list = $('messages'), atEnd = list.scrollHeight - list.scrollTop - list.clientHeight < 6;
       reconcile(list, state.messages, messageRow, (li, m) => {
-        label(li.children[0], m.author); li.children[1].hidden = !m.mine; label(li.children[2], m.text);
+        label(li.children[0], m.author); li.children[1].hidden = !m.mine; li.children[2].hidden = !m.retractable; label(li.children[3], m.text);
       });
       $('no-messages').hidden = !!state.messages.length;
       if (changed || atEnd) list.scrollTop = list.scrollHeight;
@@ -210,12 +225,12 @@
       if (!token || reading || writing) return;
       const start = version; reading = true;
       try { const state = await api('state'); if (start === version) { render(state); synced = true; } }
-      catch { if (start === version) { synced = false; setInvite(''); setLobbyInvite(''); label($('status'), '接続できません。engawa が起動中か確認してください。'); } }
+      catch { if (start === version) { synced = false; setInvite(''); setLobbyInvite(''); label($('status'), '{{Cannot connect. Check that engawa is running.|接続できません。engawa が起動中か確認してください。}}'); } }
       finally { reading = false; if (start !== version && !writing) refresh(); }
     }
     async function act(op, body, accepted) {
       if (!token || writing || !synced) return;
-      if (['join', 'leave', 'rooms'].includes(op)) setInvite('');
+      if (['join', 'leave', 'rooms', 'rename', 'close'].includes(op)) setInvite('');
       writing = true; synced = false; version++; error('');
       try { await api(op, body); if (accepted) accepted(); }
       catch (e) { error(e.message); }
@@ -223,13 +238,18 @@
     }
     $('create').onsubmit = e => { e.preventDefault(); const name = $('name').value.trim(); if (name) act('rooms', {name, history: $('policy').value === 'on'}, () => { $('create').reset(); $('create').closest('details').open = false; }); };
     $('leave').onclick = () => act('leave', {});
+    $('rename').onsubmit = e => { e.preventDefault(); if (room) act('rename', {id: room, name: $('new-name').value}, () => $('rename').reset()); };
+    $('close-room').onclick = () => {
+      const id = room;
+      if (id && confirm(`{{Close |}}${$('title').textContent}{{? This cannot be undone. Other peers will learn about the closure when they connect. Messages already received are not erased.| を閉じますか？ 元に戻せません。接続した相手に順次伝わりますが、受信済みの発言は消えません。}}`)) act('close', {id});
+    };
     $('compose').onsubmit = e => { e.preventDefault(); const text = $('draft').value; if (room && text.trim()) act('send', {text}, () => { if ($('draft').value === text) $('draft').value = ''; }); };
     document.addEventListener('visibilitychange', () => {
       if (!document.hidden && token) { synced = false; version++; setInvite(''); setLobbyInvite(''); refresh(); }
     });
     $('draft').onkeydown = e => { if (!e.isComposing && e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); $('compose').requestSubmit(); } };
     if (token) { refresh(); setInterval(refresh, 1500); }
-    else { label($('status'), '認証情報がありません'); error('ターミナルから engawa web で開き直してください。'); }
+    else { label($('status'), '{{Missing session token|認証情報がありません}}'); error('{{Reopen the dashboard by running engawa web in your terminal.|ターミナルから engawa web で開き直してください。}}'); }
   </script>
 </body>
 </html>

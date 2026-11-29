@@ -1,6 +1,6 @@
 # <img src="https://raw.githubusercontent.com/yukimemi/engawa/main/assets/logo.svg" alt="Engawa" width="240" height="64">
 
-Drop into a public chat room from your editor or browser. Everyone shares a lobby, but nobody needs to host it. The `engawa` binary runs a peer while you're using it; the browser dashboard and Neovim plugin are two ways to talk to that peer.
+Join the public veranda from your editor, shell, or browser and choose a room to chat in. No account or central chat server is required. The desktop dashboard, CLI peer, and Neovim plugin use the `engawa` binary; the standalone browser can participate without it.
 
 ## Get started
 
@@ -13,7 +13,22 @@ engawa web
 
 Select a room in the dashboard, or create one and choose whether it keeps history. Stop the process with Ctrl-C. The browser UI runs on your own machine, not on a hosted website. For Neovim, see [engawa.nvim](https://github.com/yukimemi/engawa.nvim).
 
+If the default browser cannot open, `engawa web` prints a private recovery URL when run in a terminal. Open it yourself; never share it. Redirected diagnostics omit the session credential.
+
 Engawa uses [kaishin](https://github.com/yukimemi/kaishin) to check for a binary update in the background when you open the dashboard or start an editor session. Checks are throttled to once per day. Updates do not interrupt chat; the new executable takes effect on the next launch. Run `engawa self-update` to update immediately without a prompt, or `engawa self-update --check` to check only. Set `ENGAWA_NO_AUTOUPDATE=1` to disable background updates. Mobile guests load the deployed web client instead; they do not install a CLI.
+
+### Use Engawa from a shell or an agent
+
+Start `engawa --veranda public peer` in one terminal. This is a **local CLI peer**, not a public server: it keeps the same connection alive between commands, independently of your dashboard or editor. Stop it with Ctrl-C. For a private veranda, use `--veranda private --config path/to/veranda.toml` instead; use the same scope, config and data directory on both sides.
+
+```sh
+engawa --veranda public rooms --json
+engawa --veranda public read '#engawa-dev' --limit 10 --json
+engawa --veranda public watch '#engawa-dev' --jsonl
+engawa --veranda public send '#engawa-dev' 'Hello from my editor' --json
+```
+
+Room names match exactly; use the room ID from `rooms` if multiple rooms have the same name. Reads show what this peer has received, not a global transcript. A successful send means queued locally, **not** acknowledged by another person. `watch` streams changes; stop it before switching this peer to another room.
 
 ### Desktop configuration
 
@@ -21,6 +36,7 @@ The CLI, desktop web dashboard, and Neovim use the same optional TOML configurat
 
 ```toml
 auto_update = true
+language = "en"  # "ja" for Japanese; English is the default
 # data_dir = "profiles/personal"  # relative to the config directory
 # invite_base = "https://yukimemi.github.io/engawa/"
 
@@ -44,7 +60,7 @@ Favorites appear first in declaration order, even if no one is online. They do n
 
 ### Handles and trip marks
 
-By default posts are **名無しさん** (anonymous). To use a fixed handle in the desktop dashboard or Neovim, add this to `config.toml` and restart the session:
+Posts are anonymous by default. To use a fixed handle in the desktop dashboard or Neovim, add this to `config.toml` and restart the session:
 
 ```toml
 [identity]
@@ -58,7 +74,7 @@ In the standalone browser, open the name settings in a room and save a handle; c
 
 ### Your own veranda
 
-With no `[veranda]` section, you join **みんなの縁側**, the public lobby. To start a separate, invitation-only space, create a **new** config file in a private directory:
+With no `[veranda]` section, you join the public veranda (**みんなの縁側** in Japanese). To start a separate, invitation-only space, create a **new** config file in a private directory:
 
 ```sh
 engawa veranda new "yukimemi さん家の縁側" --out my-veranda.toml
@@ -67,13 +83,13 @@ engawa --config my-veranda.toml web
 
 The file contains a `[veranda]` name and a randomly generated 32-byte key. `--out` refuses to overwrite an existing file; without it the command prints the secret configuration to stdout. Do not commit the file. To use it with Neovim, set `ENGAWA_CONFIG` before starting the editor. Another native peer can use the same configuration. Renaming the veranda does not change its membership; using a different key creates a different veranda and history.
 
-Share the dashboard's invitation via a private channel. The **whole link is a bearer key**, even for a direct room invitation: anyone who receives or forwards it can access that veranda's lobby and rooms. The name is a sign, not a verified owner identity. Public and private rooms with the same name have separate IDs and history. To stop using a leaked key, generate a new one and redistribute it; there is no per-person revocation, and already received copies cannot be erased.
+Share the dashboard's invitation via a private channel. The **whole link is a bearer key**, even for a direct room invitation: anyone who receives or forwards it can access the entire veranda and its rooms. The veranda name is a sign, not a verified owner identity. Public and private rooms with the same name have separate IDs and history. To stop using a leaked key, generate a new one and redistribute it; there is no per-person revocation, and already received copies cannot be erased.
 
 The invitation's `#` fragment is consumed by the browser, not sent to the static site's HTTP server. It is still visible to anyone with the URL, browser history, clipboard, or access to the hosting page's scripts. Private gossip payloads are authenticated and encrypted with keys derived from the veranda secret. This does not hide the existence or IP addresses of peers from the underlying network, nor encrypt history at rest.
 
 ### Create or switch verandas on a phone
 
-Open [Engawa in your browser](https://yukimemi.github.io/engawa/) and choose **みんなの縁側** to meet other people. Everyone sees this same public veranda at the top, even in a fresh browser profile. It cannot be renamed or forgotten. Opening the picker alone does not connect you; you choose when to join. You can also create an invitation-only veranda on your phone.
+Open [Engawa in your browser](https://yukimemi.github.io/engawa/) and choose the public veranda to meet other people. Everyone sees the same public entry at the top, even in a fresh profile. It cannot be renamed or forgotten. Opening the picker alone does not connect you. You can also create a private veranda or change the display language between English and Japanese. This language setting is saved in your browser, not sent to your peers.
 
 Tap the veranda name in the header to browse your saved verandas. Closing the picker or choosing the current veranda returns to the same screen: your chat stays connected, incoming posts continue to arrive, and unsent text stays in the composer. Opening the picker on a hosting phone does not stop friends from joining.
 
@@ -83,19 +99,19 @@ On the creating phone, keep the tab open while someone joins. A locked phone, a 
 
 ### Invite someone on a phone
 
-The desktop dashboard offers two links. **Invite to lobby** works even when the desktop has not joined a room. **Invite to room** opens one particular room. Share the link from the dashboard, not the address bar. No CLI, VPN, or shared Wi-Fi is required on the phone.
+The desktop dashboard offers two links. A **veranda invitation** works even when the desktop has not joined a room. A **room invitation** opens one particular room. Share the link from the dashboard, not the address bar. No CLI, VPN, or shared Wi-Fi is required on the phone.
 
-An invitation shows the destination before it connects. A direct room invitation also shows the room name and history policy. Once inside, use the room-list control to leave just the room and stay on the veranda. Leaving a live-only room discards its in-memory conversation. Disconnecting from the veranda is a separate menu action.
+An invitation shows the destination before it connects. A direct room invitation also shows the room name and history policy. Once inside, use the room-list control to leave just the room and stay on the veranda. Already received live-only messages stay in session memory if you visit another room on that veranda. Disconnecting from the veranda is a separate action that ends the session.
 
 On a wide browser window (48rem or more), the lobby shows the room list alongside the conversation. Select another room or create one from the list; switching out of a live-only room asks for confirmation. On narrower screens, use **部屋一覧** to return to the list. Resizing does not leave the room or discard a draft. Direct room invitations retain the single-room view until you open the lobby.
 
 The phone runs its own iroh endpoint and signs its own posts; it never receives a native peer's local API token. Both link types carry a bootstrap endpoint and relay; private invitations also contain a veranda membership key. Keep the inviter online for a link's initial connection. The permanent public entry, unlike a link, can start with zero other participants and discover arrivals.
 
-Room listings come from signed gossip announcements, not a central directory. To reach a participant on another relay, the mobile lobby can use iroh's public address lookup for an endpoint ID and relay address. Room names, policies, and chat messages are not published to that lookup service.
+Room listings come from signed gossip announcements, not a central directory. To reach a participant on another relay, the browser can use iroh's public address lookup for an endpoint ID and relay address. Room names, policies, and chat messages are not published to that lookup service.
 
 For invitation-free discovery, the public browser entry and desktop's default public node use [Nostr ephemeral events](https://github.com/nostr-protocol/nips/blob/master/01.md) as a meeting point. Native peers also retain Mainline DHT discovery. The Nostr relays see public session endpoint IDs, iroh relay addresses, freshness timestamps, proofs, and normal connection metadata such as IP addresses. They do **not** carry the list of rooms, chat messages, history, private veranda names, or membership keys. Engawa rejects stale announcements; ephemeral delivery does not guarantee a third party never records them. Joining a private veranda does not use this meeting point. If discovery relays are unreachable, finding new peers may fail; existing invitations still work independently.
 
-In a retained room, the guest stores its room-specific signing key and recent signed posts in this browser's IndexedDB. Rejoining from the same browser profile and site restores the conversation, including the ability to withdraw your own saved posts. Clearing the site's data also clears those local copies and keys. Private browsing or browser storage eviction can remove them sooner. Live-only rooms never write their posts or room keys to IndexedDB. An opt-in trip key belongs to the veranda, independently of any room's history setting.
+In a retained room, the browser stores its room-specific posting key and received signed posts in IndexedDB. Rejoining on the same profile and site restores local history; eligible posts can still be withdrawn. Clearing site data removes local copies and keys. Private browsing or browser storage eviction can remove them sooner. In a live-only room neither posts nor posting keys go to disk. The separate room-management key (for rooms you create) and optional veranda trip key may persist regardless of the history setting.
 
 ### Host the static invite page
 
@@ -109,16 +125,24 @@ python browser/build.py
 
 Serve the contents of `target/invite-site/` with `application/wasm` for `.wasm`. Before starting the desktop peer, set `ENGAWA_INVITE_BASE` to the URL of that page (default: `https://yukimemi.github.io/engawa/`). A loopback HTTP URL is also supported for local development. Only the static client is hosted: room discovery, messages and history do not pass through the static site.
 
-For an opt-in end-to-end check, build the native binary and site, install Python Playwright and its WebKit engine, then run `python tests/browser_invite.py target/debug/engawa` (`.exe` on Windows). It uses a temporary profile, an actual HTTPS iroh relay, and a phone-sized WebKit browser. It does not announce the test room to the public lobby.
+For an end-to-end check, build the native binary and site, install Python Playwright and WebKit, then run `python tests/browser_invite.py target/debug/engawa --private` (`.exe` on Windows). It uses temporary profiles, an actual HTTPS iroh relay, and a phone-sized WebKit browser without posting to the public veranda.
 
 Run `python tests/browser_picker.py` for the phone-only path: two isolated WebKit profiles create, share, join and reopen a private veranda over a real relay with no native host. Pass `--site https://yukimemi.github.io/engawa/` to test the deployed site instead of the local build.
 
 ## What survives when everyone leaves?
 
-Built-in rooms always appear in the lobby. Other rooms are announced by their participants. An activity indicator means a peer was seen recently, not that an exact number of people are online.
+Built-in rooms always appear in the room list. Peers can discover other rooms through signed announcements. An activity indicator means a peer was seen recently, not that an exact number of people are online.
 
-- **Live only:** The client keeps messages in memory while you're in the room and discards them when you leave.
-- **With history:** Each peer keeps up to 200 posts per room from the last seven days (SQLite on desktop, IndexedDB on mobile). Leaving does not erase copies that other participants already received. If Alice wrote a post alone, Bob cannot fetch it while Alice is offline; when both are back in the same room, their clients exchange missing signed posts and withdrawals without duplicating messages. Expired data is pruned when the store is used again.
+- **Live only:** Switching rooms on the same veranda keeps already received messages in this session's memory (up to 16 recent live rooms, 200 posts per room). You don't receive posts while away from the room. Leaving the veranda, closing the session or reloading the page discards these copies. No live-only history is written to disk or replayed to other peers.
+- **With history:** A peer shares the latest 200 posts it received in that room within seven days, **across all authors**, plus eligible signed withdrawals. A fresh peer cannot fetch anything if nobody with that history is online. By default the local window is also seven days and 200 posts. To keep more **on this device only**, set the following in `config.toml` (or use the standalone browser's device history settings):
+
+  ```toml
+  [history]
+  days = 30
+  posts = 1000
+  ```
+
+  Limits are per retained room (7–365 days, 200–5000 posts). A larger local archive is never a source of extra history for network requests. Old local copies may therefore outlive what a new peer sees, and a withdrawal cannot be broadcast after the synchronization window expires.
 
 The history policy is part of the room ID. Two rooms can share a display name without sharing messages. Withdrawing your own post sends a signed removal notice; it can't erase screenshots, backups, or copies kept by other clients.
 
@@ -126,9 +150,17 @@ The default profile lives under `engawa` in your OS's local application data dir
 
 ## Network and privacy
 
-Engawa discovers lobby peers through the Mainline DHT with `distributed-topic-tracker`, connects over iroh, and uses `iroh-gossip` for room announcements and messages. Chat logs are not published to the DHT. Networks that block UDP may prevent public peer discovery.
+Engawa discovers veranda peers through the Mainline DHT with `distributed-topic-tracker`, connects over iroh, and uses `iroh-gossip` for room announcements and messages. Chat logs are not published to the DHT. Networks that block UDP may prevent public peer discovery.
 
 No account or real name is required. Anyone in a veranda can read and record the rooms they join. Encrypted transport does **not** hide your IP address from a direct peer, and the local database is not encrypted.
+
+## Rename or close a room
+
+Creating a room now generates a signing key on the creator's device. Its ID and history policy never change. Renaming changes the sign, not the room or its conversation. Another room can have the same name; select by ID when in doubt. Invitations and trip marks do not grant management rights.
+
+Only the creating profile can rename or close its room. Closing is final for clients that have received the signed update. A disconnected peer may still list an old name or accept an old invitation until it learns of the change. Closing is **not** remote deletion of saved posts. Built-in rooms and rooms created by earlier versions cannot be claimed, renamed or closed.
+
+Newly created rooms use signed metadata and versioned invitations. Older clients that do not understand them can still meet in a built-in or legacy room; they cannot use a new room's signed invitation. Back up the creator profile privately: losing its management key loses the ability to rename or close that room.
 
 ## Connect another editor
 
@@ -138,6 +170,8 @@ Start `engawa serve --stdio` as a child process. Read one line of JSON from stdo
 |---|---|---|
 | GET | `/api/state` | Poll for `rooms`, `room` (current ID or null), `messages`, and `status`. |
 | POST | `/api/rooms` | `{"name":"Tea room","history":true}` — create and enter. |
+| POST | `/api/rename` | `{"id":"<owned room id>","name":"New sign"}` |
+| POST | `/api/close` | `{"id":"<owned room id>"}` — terminal, not transcript erasure. |
 | POST | `/api/join` | `{"id":"<room id>"}` |
 | POST | `/api/leave` | `{}` |
 | POST | `/api/send` | `{"text":"Hello"}` |
@@ -153,4 +187,4 @@ cargo build --bin engawa
 python tests/peers.py target/debug/engawa
 ```
 
-On Windows, pass `target/debug/engawa.exe`. The integration test uses temporary profiles and ephemeral ports, without posting to the public lobby. Leave `ENGAWA_PEER` unset for normal discovery, set it to an empty string for a loopback seed, or set it to `<endpoint-id>@127.0.0.1:<port>` to connect to that seed.
+On Windows, pass `target/debug/engawa.exe`. The integration test uses temporary profiles and ephemeral ports, without posting to the public veranda. Leave `ENGAWA_PEER` unset for normal discovery; set it to `loopback` for an isolated seed, or `<endpoint-id>@127.0.0.1:<port>` to connect to one. An empty environment value also selects a seed, but some Windows launchers drop empty values.

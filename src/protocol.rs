@@ -21,6 +21,83 @@ pub(crate) const DEFAULTS: [(&str, &str, bool); 3] = [
     ("質問", "questions", true),
 ];
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Validation {
+    RoomName,
+    Handle,
+    Text,
+    Withdrawal,
+    Frame,
+    Key,
+    RoomPacket,
+    RoomLength,
+    WrongVeranda,
+    Closed,
+    Revision,
+    Unmanaged,
+    Immutable,
+    NoticeLength,
+    Unsigned,
+}
+
+impl Validation {
+    pub(crate) fn text(self, japanese: bool) -> &'static str {
+        let (en, ja) = match self {
+            Self::RoomName => (
+                "Enter a nonblank room name of at most 96 UTF-8 bytes without control characters.",
+                "部屋名は空白だけにせず、96バイト以内で入力してください",
+            ),
+            Self::Handle => ("Invalid posting name.", "コテハンに使えない名前です"),
+            Self::Text => (
+                "Enter a nonblank message of at most 1024 UTF-8 bytes.",
+                "本文は空白だけにせず、1024バイト以内で入力してください",
+            ),
+            Self::Withdrawal => (
+                "You can only retract your own messages.",
+                "自分の発言だけ取り消せます",
+            ),
+            Self::Frame => ("The packet is too large.", "パケットが大きすぎます"),
+            Self::Key => (
+                "Use 64 lowercase hexadecimal digits for the veranda key.",
+                "縁側の鍵は64桁の小文字の16進数で指定してください",
+            ),
+            Self::RoomPacket => (
+                "Cannot send a room packet to the veranda.",
+                "縁側に部屋のパケットは送信できません",
+            ),
+            Self::RoomLength => (
+                "Invalid room packet length.",
+                "部屋のパケットの長さが不正です",
+            ),
+            Self::WrongVeranda => (
+                "This room does not belong to this veranda.",
+                "部屋はこの縁側に属していません",
+            ),
+            Self::Closed => ("This room is closed.", "閉じた部屋には参加できません"),
+            Self::Revision => ("Invalid room revision.", "部屋の版番号が不正です"),
+            Self::Unmanaged => (
+                "Rooms without a creator cannot be changed.",
+                "作成者のない部屋は変更できません",
+            ),
+            Self::Immutable => ("This room cannot be changed.", "この部屋は変更できません"),
+            Self::NoticeLength => ("Invalid room metadata length.", "部屋情報の長さが不正です"),
+            Self::Unsigned => (
+                "Invalid signed room metadata for this veranda.",
+                "この縁側の署名済み部屋情報ではありません",
+            ),
+        };
+        if japanese { ja } else { en }
+    }
+}
+
+impl std::fmt::Display for Validation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.text(true))
+    }
+}
+
+impl std::error::Error for Validation {}
+
 pub(crate) fn public_relay(url: &url::Url) -> bool {
     let Some(domain) = url.domain() else {
         return false;
@@ -85,18 +162,34 @@ pub(crate) struct Room {
     pub id: String,
     pub name: String,
     pub history: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<RoomOwner>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RoomOwner {
+    pub key: String,
+    pub revision: u64,
+    pub closed: bool,
+    pub signature: String,
 }
 
 impl Room {
-    pub(crate) fn identity(name: &str, history: bool) -> Result<blake3::Hash> {
+    fn validate_name(name: &str) -> Result<()> {
         ensure!(
             !name.is_empty()
                 && name.len() <= 96
                 && name.trim() == name
                 && !name.starts_with('#')
                 && !name.chars().any(char::is_control),
-            "部屋名は空白だけにせず、96バイト以内で入力してください"
+            Validation::RoomName
         );
+        Ok(())
+    }
+
+    pub(crate) fn identity(name: &str, history: bool) -> Result<blake3::Hash> {
+        Self::validate_name(name)?;
         let builtin = DEFAULTS
             .iter()
             .find(|(n, _, h)| *n == name && *h == history);
@@ -112,11 +205,107 @@ impl Room {
             id: Self::identity(name, history)?.to_hex().to_string(),
             name: name.into(),
             history,
+            owner: None,
         })
     }
 
-    pub(crate) fn consistent(&self) -> bool {
-        Self::identity(&self.name, self.history).is_ok_and(|hash| hash.to_hex().as_str() == self.id)
+    // The topic commits to the scope, immutable history policy and creator's public key.
+    // Signing this topic authenticates all three without putting a veranda capability on wire.
+    fn managed_id(lobby: &[u8; 32], history: bool, key: &str) -> blake3::Hash {
+        digest(
+            "engawa/v1/owned-room-topic",
+            &[lobby, &[u8::from(history)], key.as_bytes()],
+        )
+    }
+
+    fn metadata(id: &str, name: &str, revision: u64, closed: bool) -> blake3::Hash {
+        digest(
+            "engawa/v1/owned-room-metadata",
+            &[
+                id.as_bytes(),
+                name.as_bytes(),
+                &revision.to_be_bytes(),
+                &[u8::from(closed)],
+            ],
+        )
+    }
+
+    fn valid_revision(revision: u64, closed: bool) -> bool {
+        // Direct invitations pass through JSON.parse; reserve the last exact integer for close.
+        const MAX: u64 = (1 << 53) - 1;
+        if closed {
+            (2..=MAX).contains(&revision)
+        } else {
+            (1..MAX).contains(&revision)
+        }
+    }
+
+    pub(crate) fn signed(
+        lobby: &[u8; 32],
+        key: &SigningKey,
+        name: &str,
+        history: bool,
+        revision: u64,
+        closed: bool,
+    ) -> Result<Self> {
+        Self::validate_name(name)?;
+        ensure!(Self::valid_revision(revision, closed), Validation::Revision);
+        let public = hex::encode(key.verifying_key().to_bytes());
+        let id = Self::managed_id(lobby, history, &public)
+            .to_hex()
+            .to_string();
+        let message = Self::metadata(&id, name, revision, closed);
+        Ok(Self {
+            id,
+            name: name.to_owned(),
+            history,
+            owner: Some(RoomOwner {
+                key: public,
+                revision,
+                closed,
+                signature: hex::encode(key.sign(message.as_bytes()).to_bytes()),
+            }),
+        })
+    }
+
+    pub(crate) fn verified_owner(&self, lobby: &[u8; 32], owner: &RoomOwner) -> bool {
+        Self::valid_revision(owner.revision, owner.closed)
+            && Self::validate_name(&self.name).is_ok()
+            && is_hex(&owner.key, 64)
+            && Self::managed_id(lobby, self.history, &owner.key)
+                .to_hex()
+                .as_str()
+                == self.id
+            && verify_signature(
+                &owner.key,
+                &owner.signature,
+                Self::metadata(&self.id, &self.name, owner.revision, owner.closed),
+            )
+    }
+
+    pub(crate) fn closed(&self) -> bool {
+        self.owner.as_ref().is_some_and(|owner| owner.closed)
+    }
+
+    pub(crate) fn owned_by(&self, key: &SigningKey) -> bool {
+        self.owner.as_ref().is_some_and(|owner| {
+            let mut bytes = [0; 32];
+            hex::decode_to_slice(&owner.key, &mut bytes).is_ok()
+                && bytes == key.verifying_key().to_bytes()
+        })
+    }
+
+    /// Compare already scope-authenticated snapshots. A signed close wins even if an
+    /// older backup of the same owner key produced a conflicting branch of revisions.
+    pub(crate) fn supersedes(&self, current: &Self) -> bool {
+        match (&self.owner, &current.owner) {
+            (Some(next), Some(old)) => {
+                self.id == current.id
+                    && !old.closed
+                    && (next.closed || next.revision > old.revision)
+            }
+            _ => false,
+        }
     }
 }
 
@@ -260,7 +449,7 @@ impl Record {
         name: &str,
         trip: Option<&SigningKey>,
     ) -> Result<Self> {
-        ensure!(valid_handle(name), "コテハンに使えない名前です");
+        ensure!(valid_handle(name), Validation::Handle);
         Self::post(key, room, stamp, text, Some((name, trip)))
     }
 
@@ -271,10 +460,7 @@ impl Record {
         text: &str,
         identity: Option<(&str, Option<&SigningKey>)>,
     ) -> Result<Self> {
-        ensure!(
-            valid_text(text),
-            "本文は空白だけにせず、1024バイト以内で入力してください"
-        );
+        ensure!(valid_text(text), Validation::Text);
         let mut nonce = [0u8; 16];
         getrandom::fill(&mut nonce)?;
         let nonce = hex::encode(nonce);
@@ -347,7 +533,7 @@ impl Record {
     pub(crate) fn erase(&mut self, key: &SigningKey, room: &str) -> Result<()> {
         ensure!(
             self.author == hex::encode(key.verifying_key().to_bytes()) && !self.dead(),
-            "このセッションの発言だけ取り消せます"
+            Validation::Withdrawal
         );
         let proof = digest("engawa/v1/withdraw", &[self.id(room).as_bytes()]);
         self.body = Body::Withdrawal {
@@ -420,7 +606,7 @@ pub(crate) enum Packet {
 impl Packet {
     pub(crate) fn encode(&self) -> Result<Vec<u8>> {
         let bytes = serde_json::to_vec(self)?;
-        ensure!(bytes.len() <= FRAME, "パケットが大きすぎます");
+        ensure!(bytes.len() <= FRAME, Validation::Frame);
         Ok(bytes)
     }
 }

@@ -11,6 +11,7 @@ def verify(site):
         pages = [browser.new_page(viewport={'width': 390, 'height': 844}, is_mobile=True, has_touch=True) for _ in range(2)]
         for page in pages:
             page.goto(site)
+            page.locator('#language').select_option('ja')
             public = page.locator('#verandas > li[data-id=public]')
             expect(public).to_have_count(1)
             expect(public.locator('button')).to_have_count(1)
@@ -24,7 +25,7 @@ def verify(site):
             for page in pages:
                 print(page.locator('#status').inner_text(), page.locator('#error').inner_text(), flush=True)
             raise
-    print('PASS: two fresh browsers joined the shared public lobby without any invitation; no room or chat was published')
+    print('PASS: two fresh browsers joined the public veranda without any invitation; no room or chat was published')
 
 
 if __name__ == '__main__':

@@ -1,3 +1,5 @@
+import {msg, UiError} from './language.js';
+
 // Keep picker metadata separate: listing or renaming a veranda never reads its keys.
 export const publicVeranda = Object.freeze({id: 'public', label: 'みんなの縁側', owned: false});
 
@@ -9,7 +11,7 @@ function openDirectory() {
     let blocked = false;
     request.onblocked = () => {
       blocked = true;
-      reject(new Error('他のタブを閉じてから、縁側一覧を開き直してください。'));
+      reject(new UiError(msg('blockedDirectory')));
     };
     request.onerror = () => reject(request.error);
     request.onupgradeneeded = () => {
@@ -37,7 +39,7 @@ async function transact(stores, mode, work) {
     const tx = db.transaction(stores, mode);
     let value;
     tx.oncomplete = () => resolve(value);
-    tx.onabort = () => reject(tx.error || new Error('縁側一覧を変更できませんでした。'));
+    tx.onabort = () => reject(tx.error || new UiError(msg('writeDirectory')));
     work(tx, result => { value = result; });
   });
 }
@@ -63,7 +65,7 @@ export function getVeranda(id) {
 }
 
 export function saveOwned(id, label, invite, hostSeed) {
-  if (id === publicVeranda.id || invite.v === 1) return Promise.reject(new Error('公開の縁側にはホスト鍵を保存できません。'));
+  if (id === publicVeranda.id || invite.v === 1) return Promise.reject(new UiError(msg('publicHostKey')));
   return transact(['list', 'routes'], 'readwrite', tx => {
     tx.objectStore('list').add({id, label, owned: true});
     tx.objectStore('routes').add({invite, hostSeed}, id);
@@ -85,7 +87,7 @@ export function saveJoined(id, label, invite) {
 }
 
 export function renameVeranda(id, label) {
-  if (id === publicVeranda.id) return Promise.reject(new Error('公開の縁側の名前は変更できません。'));
+  if (id === publicVeranda.id) return Promise.reject(new UiError(msg('publicRename')));
   return transact(['list'], 'readwrite', tx => {
     const list = tx.objectStore('list');
     const q = list.get(id);
@@ -94,7 +96,7 @@ export function renameVeranda(id, label) {
 }
 
 export function forgetVeranda(id) {
-  if (id === publicVeranda.id) return Promise.reject(new Error('公開の縁側は一覧から削除できません。'));
+  if (id === publicVeranda.id) return Promise.reject(new UiError(msg('publicForget')));
   return transact(['list', 'routes'], 'readwrite', tx => {
     tx.objectStore('list').delete(id);
     tx.objectStore('routes').delete(id);

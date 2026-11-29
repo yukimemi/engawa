@@ -1,3 +1,5 @@
+use crate::tr;
+
 use std::collections::BTreeMap;
 
 use anyhow::{Context, Result};
@@ -47,7 +49,42 @@ impl Directory {
     }
 
     pub fn room(&self, topic: TopicId) -> Result<&Room> {
-        Ok(&self.rooms.get(&topic).context("部屋が見つかりません")?.room)
+        Ok(&self
+            .rooms
+            .get(&topic)
+            .with_context(|| tr("Room not found", "部屋が見つかりません"))?
+            .room)
+    }
+
+    pub fn metadata(&mut self, topic: TopicId, room: &Room, pinned: bool) -> bool {
+        if room.closed() {
+            self.hints.remove(&topic);
+            return self.rooms.remove(&topic).is_some();
+        }
+        if let Some(listing) = self.rooms.get_mut(&topic) {
+            listing.pinned |= pinned;
+            if listing.room.name == room.name && listing.room.owner == room.owner {
+                return false;
+            }
+            listing.room.clone_from(room);
+            return true;
+        }
+        if !pinned || self.rooms.len() >= ROOMS {
+            return false;
+        }
+        self.rooms.insert(
+            topic,
+            Listing {
+                room: room.clone(),
+                pinned: true,
+                seen: None,
+            },
+        );
+        true
+    }
+
+    pub fn has_space(&self) -> bool {
+        self.rooms.len() < ROOMS || self.rooms.values().any(|l| !l.pinned)
     }
 
     pub fn select(&mut self, topic: TopicId, room: &Room, now: u64) -> Result<()> {
@@ -58,7 +95,7 @@ impl Directory {
                 .filter(|(_, l)| !l.pinned)
                 .min_by_key(|(_, l)| l.seen)
                 .map(|(id, _)| *id)
-                .context("部屋の登録上限に達しました")?;
+                .with_context(|| tr("The room directory is full", "部屋の登録上限に達しました"))?;
             self.rooms.remove(&oldest);
             self.hints.remove(&oldest);
         }

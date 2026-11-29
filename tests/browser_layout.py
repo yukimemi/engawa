@@ -29,6 +29,9 @@ def run():
         loc('#new-veranda button[type=submit]').click()
         directory, chat, prompt = map(loc, ('#directory', '#chat', '#room-prompt'))
         expect(prompt).to_be_visible()
+        expect(prompt.get_by_role('heading')).to_have_text('Choose a room')
+        loc('#language').select_option('ja')
+        expect(prompt.get_by_role('heading')).to_have_text('部屋を選んでください')
         expect(chat).to_be_hidden()
 
         def side_by_side(right):
@@ -97,6 +100,19 @@ def run():
         loc('#create button').click()
         expect(loc('#room-name')).to_have_text('#New layout room')
         expect(room('New layout room')).to_have_attribute('aria-current', 'true')
+        loc('#share-room').click()
+        invited = browser.new_page(viewport={'width': 1280, 'height': 800})
+        try:
+            invited.goto(loc('#room-link').input_value())
+            invited.locator('#join').click()
+            expect(invited.locator('#room-name')).to_have_text('#New layout room', timeout=60000)
+            expect(invited.locator('#directory')).to_be_hidden()
+            expect(invited.locator('#back-to-lobby')).to_have_text('← Rooms')
+            invited.locator('#back-to-lobby').click()
+            expect(invited.locator('#room-prompt')).to_be_visible()
+            expect(invited.locator('#directory')).to_be_visible()
+        finally:
+            invited.close()
         page.set_viewport_size({'width': 390, 'height': 844})
         expect(directory).to_be_hidden()
         expect(loc('#back-to-lobby')).to_have_text('← 部屋一覧')

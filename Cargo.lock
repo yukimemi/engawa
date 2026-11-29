@@ -1301,7 +1301,7 @@ dependencies = [
 
 [[package]]
 name = "engawa-chat"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -1322,6 +1322,7 @@ dependencies = [
  "n0-future",
  "nostr-sdk",
  "rusqlite",
+ "rustix",
  "rustls",
  "serde",
  "serde_json",
@@ -1332,6 +1333,7 @@ dependencies = [
  "url",
  "uuid",
  "webbrowser",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

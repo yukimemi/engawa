@@ -1,9 +1,12 @@
+use crate::tr;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, ensure};
 use ed25519_dalek::SigningKey;
 use serde::{Serialize, Serializer};
 
+use crate::history::History;
 use crate::protocol::{Body, PAGE, POSTS, Packet, Record, Room, SKEW, WEEK, is_hex};
 
 struct Entry {
@@ -32,6 +35,9 @@ pub struct Transcript {
     key: SigningKey,
     author: String,
     since: i64,
+    history: History,
+    pub revision: u64,
+    clock: i64,
     entries: BTreeMap<String, Entry>,
     posts: BTreeSet<Position>,
     receipts: BTreeSet<Position>,
@@ -47,6 +53,9 @@ impl Transcript {
             author: hex::encode(key.verifying_key().to_bytes()),
             key,
             since,
+            history: History::default(),
+            revision: 0,
+            clock: since,
             entries: BTreeMap::new(),
             posts: BTreeSet::new(),
             receipts: BTreeSet::new(),
@@ -57,12 +66,30 @@ impl Transcript {
 
     pub fn restore(room: Room, now: i64, stored: crate::storage::Stored) -> Self {
         let mut transcript = Self::new(room, now, SigningKey::from_bytes(&stored.key));
+        transcript.history = stored.history;
+        transcript.revision = stored.revision;
         transcript.floor = stored.floor;
         // Signature and room binding were verified by storage. The tab may have
         // been suspended since the read started, so check the display window again.
         for record in stored.records {
-            if record.stamp > now - WEEK && record.stamp <= now + SKEW {
-                transcript.apply(record);
+            let age = if record.dead() {
+                WEEK
+            } else {
+                transcript.history.age_ms()
+            };
+            if record.stamp > now - age && record.stamp <= now + SKEW {
+                let id = record.id(&transcript.room.id);
+                // The floor itself identifies a known evicted receipt. Older, unrelated
+                // bodies already committed on this device can still be read.
+                if !record.dead()
+                    && transcript
+                        .floor
+                        .as_ref()
+                        .is_some_and(|(stamp, key)| *stamp == record.stamp && *key == id)
+                {
+                    continue;
+                }
+                transcript.insert(id, record);
             }
         }
         transcript
@@ -72,12 +99,13 @@ impl Transcript {
         &self.room
     }
 
-    pub fn leave(&mut self) {
-        if !self.retained() {
-            for (_, id) in std::mem::take(&mut self.posts) {
-                self.entries.remove(&id);
-            }
-        }
+    pub fn history(&self) -> History {
+        self.history
+    }
+
+    pub fn update_room(&mut self, room: &Room) {
+        debug_assert_eq!(self.room.id, room.id);
+        self.room.clone_from(room);
     }
 
     pub fn resume(&mut self, now: i64) {
@@ -108,11 +136,11 @@ impl Transcript {
         let record = self
             .entries
             .get(id)
-            .context("発言が見つかりません")?
+            .with_context(|| tr("Post not found", "発言が見つかりません"))?
             .record();
         ensure!(
             record.stamp > now - WEEK && !record.dead(),
-            "発言が見つかりません"
+            tr("Post not found", "発言が見つかりません")
         );
         let mut withdrawal = record.clone();
         withdrawal.erase(&self.key, &self.room.id)?;
@@ -125,6 +153,10 @@ impl Transcript {
             .as_ref()
             .is_none_or(|(stamp, key)| (record.stamp, &id) > (*stamp, key))
             .then_some(id)
+    }
+
+    pub fn floor(&self) -> Option<&Position> {
+        self.floor.as_ref()
     }
 
     fn advance_floor(&mut self, floor: Option<Position>) -> bool {
@@ -151,9 +183,12 @@ impl Transcript {
         &mut self,
         record: Record,
         merged: crate::storage::Merge,
+        now: i64,
         broadcast: bool,
     ) -> Result<(bool, Option<Vec<u8>>)> {
-        let changed = self.advance_floor(merged.floor);
+        self.history = merged.history;
+        self.revision = merged.revision;
+        let changed = self.expire(now) | self.advance_floor(merged.floor);
         let record = match merged.withdrawal {
             Some(receipt) => receipt,
             None if merged.kept => record,
@@ -167,17 +202,14 @@ impl Transcript {
                 return Ok((changed || removed, None));
             }
         };
-        let Some(id) = self.above_floor_id(&record) else {
-            return Ok((changed, None));
-        };
-        let packet = Packet::Item(record);
-        let wire = (broadcast && merged.kept)
-            .then(|| packet.encode())
-            .transpose()?;
-        let Packet::Item(record) = packet else {
-            unreachable!()
-        };
-        Ok((self.insert(id, record) || changed, wire))
+        let id = record.id(&self.room.id);
+        let allowed = broadcast && merged.kept && record.stamp > now - WEEK;
+        if !allowed {
+            return Ok((self.insert(id, record) || changed, None));
+        }
+        let visible = self.insert(id.clone(), record);
+        let wire = self.current_wire(&id, now)?;
+        Ok((visible || changed, wire))
     }
 
     fn insert(&mut self, id: String, record: Record) -> bool {
@@ -202,11 +234,11 @@ impl Transcript {
                 label,
             },
         );
-        if self.posts.len() > POSTS {
+        if self.posts.len() > self.history.posts {
             let (_, oldest) = self.posts.pop_first().unwrap();
             self.entries.remove(&oldest);
         }
-        if self.receipts.len() > POSTS {
+        if self.receipts.len() > self.history.posts {
             let floor = self.receipts.pop_first().unwrap();
             self.entries.remove(&floor.1);
             return self.advance_floor(Some(floor)) || visible;
@@ -216,22 +248,78 @@ impl Transcript {
 
     pub fn expire(&mut self, now: i64) -> bool {
         let before = self.posts.len();
-        for positions in [&mut self.posts, &mut self.receipts] {
-            while positions.first().is_some_and(|p| p.0 <= now - WEEK) {
+        let old_clock = std::mem::replace(&mut self.clock, now);
+        for (positions, age) in [
+            (&mut self.posts, self.history.age_ms()),
+            (&mut self.receipts, WEEK),
+        ] {
+            while positions.first().is_some_and(|p| p.0 <= now - age)
+                || positions.len() > self.history.posts
+            {
                 let (_, expired) = positions.pop_first().unwrap();
                 self.entries.remove(&expired);
             }
         }
         before != self.posts.len()
+            || (self.history.age_ms() > WEEK
+                && now > old_clock
+                && self
+                    .posts
+                    .range((old_clock - WEEK + 1, String::new())..(now - WEEK + 1, String::new()))
+                    .any(|(_, id)| self.entries[id].record().author == self.author))
+    }
+
+    fn in_sync(positions: &BTreeSet<Position>, now: i64) -> impl Iterator<Item = &Position> {
+        positions
+            .range((now - WEEK + 1, String::new())..(now + SKEW + 1, String::new()))
+            .rev()
+    }
+
+    fn post_cutoff(&self, now: i64) -> Option<&Position> {
+        if self.posts.len() > POSTS {
+            Self::in_sync(&self.posts, now).nth(POSTS - 1)
+        } else {
+            None
+        }
+    }
+
+    fn reply(
+        &self,
+        id: &str,
+        dead: bool,
+        cutoff: Option<&Position>,
+        now: i64,
+    ) -> Result<Option<Vec<u8>>> {
+        let Some(entry) = self.entries.get(id) else {
+            return Ok(None);
+        };
+        let record = entry.record();
+        let eligible = record.stamp > now - WEEK
+            && record.stamp <= now + SKEW
+            && (record.dead()
+                || (!dead
+                    && cutoff
+                        .is_none_or(|(stamp, key)| (record.stamp, id) >= (*stamp, key.as_str()))));
+        eligible.then(|| entry.packet.encode()).transpose()
+    }
+
+    pub fn current_wire(&self, id: &str, now: i64) -> Result<Option<Vec<u8>>> {
+        self.reply(id, false, self.post_cutoff(now), now)
     }
 
     pub fn inventory(&mut self, now: i64) -> Result<Vec<Vec<u8>>> {
+        if !self.retained() {
+            return Ok(Vec::new());
+        }
         self.expire(now);
         self.last_offer = Some(now);
         let mut replies = Vec::new();
         let mut page = Vec::with_capacity(PAGE);
-        for (id, entry) in &self.entries {
-            page.push((id.clone(), entry.record().dead()));
+        for (_, id) in Self::in_sync(&self.posts, now)
+            .take(POSTS)
+            .chain(Self::in_sync(&self.receipts, now))
+        {
+            page.push((id.clone(), self.entries[id].record().dead()));
             if page.len() == PAGE {
                 replies.push(Packet::Offer(std::mem::take(&mut page)).encode()?);
             }
@@ -246,7 +334,7 @@ impl Transcript {
         let mut replies = Vec::new();
         match packet {
             Packet::Item(record) => {
-                let oldest = if self.retained() {
+                let oldest = if self.retained() || record.dead() {
                     now - WEEK
                 } else {
                     (self.since - SKEW).max(now - WEEK)
@@ -273,11 +361,10 @@ impl Transcript {
             Packet::Need(mut keys) if self.retained() && valid_page(&keys) => {
                 keys.sort_unstable();
                 keys.dedup_by(|a, b| a.0 == b.0);
+                let cutoff = self.post_cutoff(now);
                 for (id, dead) in keys {
-                    if let Some(entry) = self.entries.get(&id)
-                        && (!dead || entry.record().dead())
-                    {
-                        replies.push(entry.packet.encode()?);
+                    if let Some(wire) = self.reply(&id, dead, cutoff, now)? {
+                        replies.push(wire);
                     }
                 }
             }
@@ -296,11 +383,14 @@ impl Serialize for Messages<'_> {
             id: &'a str,
             text: &'a str,
             mine: bool,
+            retractable: bool,
             author: &'a str,
+            anonymous: bool,
         }
         let Some(t) = self.0 else {
             return serializer.collect_seq(std::iter::empty::<Message>());
         };
+        let anonymous = tr("Anonymous", "名無しさん");
         serializer.collect_seq(t.posts.iter().map(|(_, id)| {
             let entry = &t.entries[id];
             let record = entry.record();
@@ -311,7 +401,9 @@ impl Serialize for Messages<'_> {
                 id,
                 text,
                 mine: record.author == t.author,
-                author: entry.label.as_deref().unwrap_or("名無しさん"),
+                retractable: record.author == t.author && record.stamp > t.clock - WEEK,
+                anonymous: entry.label.is_none(),
+                author: entry.label.as_deref().unwrap_or(anonymous),
             }
         }))
     }
