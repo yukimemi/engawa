@@ -286,6 +286,41 @@ fn live_sends_fail_before_broadcast_without_persisting_the_live_rate_ledger() ->
 }
 
 #[test]
+fn live_withdrawals_survive_an_unreadable_policy_table() -> Result<()> {
+    let dir = tempdir()?;
+    let mut m = public_model(dir.path())?;
+    let room = enter(&mut m, "policy outage", false)?;
+    let mut dispatch = DispatchPolicy::default();
+    dispatch.permits(&m, &mut Cmd::Join(m.joined.as_ref().unwrap().room.clone()))?;
+    let mut local = m.action("send", json!({"text":"local"}))?.pop().unwrap();
+    let Cmd::Send(bytes) = &local else {
+        unreachable!()
+    };
+    let Packet::Item(post) = serde_json::from_slice(bytes)? else {
+        unreachable!()
+    };
+    let mut withdrawal = m
+        .action("retract", json!({"id":post.id(&room)}))?
+        .pop()
+        .unwrap();
+    let author = SigningKey::from_bytes(&[29; 32]);
+    let mut remote = Record::new(&author, &room, now(), "remote")?;
+    receive(&mut m, &room, remote.clone())?;
+    remote.erase(&author, &room)?;
+
+    m.durable
+        .execute_batch("ALTER TABLE local_rules RENAME TO unavailable_rules")?;
+    assert!(dispatch.permits(&m, &mut local).is_err());
+    assert!(dispatch.permits(&m, &mut withdrawal)?);
+    assert!(receive(&mut m, &room, Record::new(&author, &room, now(), "new")?).is_err());
+    receive(&mut m, &room, remote)?;
+    m.durable
+        .execute_batch("ALTER TABLE unavailable_rules RENAME TO local_rules")?;
+    assert_eq!(m.state()?["messages"], json!([]));
+    Ok(())
+}
+
+#[test]
 fn migration_keeps_old_archive_filterable_and_counts_preexisting_verified_bodies() -> Result<()> {
     let dir = tempdir()?;
     let room = Room::new("migrated", true)?;

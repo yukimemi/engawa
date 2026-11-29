@@ -507,7 +507,10 @@ impl Session {
                 room: room.map(|r| r.transcript.room().id.as_str()),
                 rooms: Rooms(&p.directory, self.current()),
             }),
-            messages: Messages(room.map(|r| &r.transcript)),
+            messages: Messages(
+                room.filter(|r| !r.snapshot_stale || !r.transcript.retained())
+                    .map(|r| &r.transcript),
+            ),
             moderation: room.map(|r| &r.transcript.moderation.rules),
             archive: room
                 .filter(|r| r.transcript.retained())
