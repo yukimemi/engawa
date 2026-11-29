@@ -23,6 +23,7 @@ fn now() -> i64 {
 struct Listing {
     room: Room,
     pinned: bool,
+    favorite: bool,
     seen: Option<i64>,
 }
 
@@ -90,6 +91,7 @@ pub struct Model {
     volatile: Connection,
     session: [u8; 32],
     listings: BTreeMap<String, Listing>,
+    favorites: Vec<String>,
     joined: Option<Joined>,
     invite_endpoint: Option<(String, String)>,
     status: String,
@@ -97,7 +99,7 @@ pub struct Model {
 }
 
 impl Model {
-    pub fn open(dir: &Path) -> Result<Self> {
+    pub fn open(dir: &Path, favorites: Vec<Room>) -> Result<Self> {
         std::fs::create_dir_all(dir)?;
         let db = Connection::open(dir.join("history.sqlite3"))?;
         setup(&db)?;
@@ -122,10 +124,28 @@ impl Model {
                 Listing {
                     room,
                     pinned: true,
+                    favorite: false,
                     seen: None,
                 },
             );
         }
+        let mut favorite_ids = Vec::with_capacity(favorites.len());
+        for room in favorites {
+            let listing = listings.entry(room.id.clone()).or_insert_with(|| Listing {
+                room,
+                pinned: true,
+                seen: None,
+                favorite: false,
+            });
+            if !listing.favorite {
+                favorite_ids.push(listing.room.id.clone());
+                listing.favorite = true;
+            }
+        }
+        ensure!(
+            listings.len() <= ROOMS,
+            "too many configured favorite rooms"
+        );
         {
             let mut rows =
                 db.prepare("SELECT id,name FROM rooms ORDER BY touched DESC LIMIT ?1")?;
@@ -137,12 +157,16 @@ impl Model {
                 })
             })? {
                 let room = row?;
-                if room.consistent() {
+                if listings.len() >= ROOMS {
+                    break;
+                }
+                if room.consistent() && !listings.contains_key(&room.id) {
                     listings.insert(
                         room.id.clone(),
                         Listing {
                             room,
                             pinned: true,
+                            favorite: false,
                             seen: None,
                         },
                     );
@@ -155,6 +179,7 @@ impl Model {
             volatile,
             session,
             listings,
+            favorites: favorite_ids,
             joined: None,
             invite_endpoint: None,
             status: "ロビーで参加者を探しています".into(),
@@ -165,7 +190,8 @@ impl Model {
     pub fn state(&self) -> Value {
         let time = now();
         let current = self.joined.as_ref().map(|j| &j.room.id);
-        let rooms: Vec<_> = self.listings.values().map(|r| json!({
+        let favorites = self.favorites.iter().map(|id| &self.listings[id]);
+        let rooms: Vec<_> = favorites.chain(self.listings.values().filter(|r| !r.favorite)).map(|r| json!({
             "id": r.room.id, "name": r.room.name, "history": r.room.history,
             "active": Some(&r.room.id) == current || r.seen.is_some_and(|s| s > time - PRESENCE)
         })).collect();
@@ -287,6 +313,7 @@ impl Model {
             .or_insert_with(|| Listing {
                 room: room.clone(),
                 pinned: false,
+                favorite: false,
                 seen: None,
             });
         listing.pinned |= room.history;
@@ -489,6 +516,7 @@ impl Model {
                         Listing {
                             room,
                             pinned: false,
+                            favorite: false,
                             seen: Some(seen),
                         },
                     );

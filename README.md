@@ -15,6 +15,33 @@ Select a room in the dashboard, or create one and choose whether it keeps histor
 
 Engawa uses [kaishin](https://github.com/yukimemi/kaishin) to check for a binary update in the background when you open the dashboard or start an editor session. Checks are throttled to once per day. Updates do not interrupt chat; the new executable takes effect on the next launch. Run `engawa self-update` to update immediately without a prompt, or `engawa self-update --check` to check only. Set `ENGAWA_NO_AUTOUPDATE=1` to disable background updates. Mobile guests load the deployed web client instead; they do not install a CLI.
 
+### Desktop configuration
+
+The CLI, desktop web dashboard, and Neovim use the same optional TOML configuration. Place `config.toml` in `$XDG_CONFIG_HOME/engawa` if that variable is an absolute path. Otherwise the default is `%APPDATA%/engawa` on Windows, `~/Library/Application Support/engawa` on macOS, or `~/.config/engawa` on Linux. Engawa never searches the current project for a config. Without a file, existing defaults apply.
+
+```toml
+auto_update = true
+# data_dir = "profiles/personal"  # relative to the config directory
+# invite_base = "https://yukimemi.github.io/engawa/"
+
+[vars]
+work_room = "Rust"
+
+[[favorites]]
+name = "{{ vars.work_room }}"
+history = true
+
+[[favorites]]
+name = "もくもく"
+history = false
+```
+
+Favorites appear first in declaration order, even if no one is online. They do not join or advertise a room. The same name with a different history policy is a separate room; duplicate favorites appear only once. Mobile guests do not receive the host's preferences.
+
+[`teravars`](https://github.com/yukimemi/teravars) loads `config.toml`, then alphabetical `config.*.toml` overlays, then `config.local.toml`. Standard template helpers, `[vars]`, and relative `include = ["common.toml"]` are supported; shell execution is not enabled. `engawa --config <file-or-directory> web` or `ENGAWA_CONFIG` selects a different config. An explicit file loads just that file and its includes.
+
+`--data-dir` takes precedence over `ENGAWA_DATA_DIR`, which takes precedence over `data_dir` in TOML. `ENGAWA_INVITE_BASE` overrides `invite_base`; setting `ENGAWA_NO_AUTOUPDATE` disables background updates regardless of `auto_update`. Explicit `self-update` is independent of the chat configuration.
+
 ### Invite someone on a phone
 
 The desktop dashboard offers two links. **Invite to lobby** works even when the desktop has not joined a room. **Invite to room** opens one particular room. Share the link from the dashboard, not the address bar. No CLI, VPN, or shared Wi-Fi is required on the phone.

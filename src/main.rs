@@ -1,3 +1,4 @@
+mod config;
 mod lobby_wire;
 mod model;
 mod network;
@@ -30,6 +31,9 @@ use tokio::sync::{mpsc, oneshot};
     about = "縁側 — peer-to-peer chat for your editor and browser"
 )]
 struct Cli {
+    /// Read this TOML file or directory instead of the user configuration.
+    #[arg(long, global = true, env = "ENGAWA_CONFIG")]
+    config: Option<PathBuf>,
     /// Local profile directory. Use separate directories for independent peers.
     #[arg(long, global = true, env = "ENGAWA_DATA_DIR")]
     data_dir: Option<PathBuf>,
@@ -124,7 +128,7 @@ async fn action(
 }
 
 fn invite_base(value: &str) -> Result<String> {
-    let url = url::Url::parse(value).context("invalid ENGAWA_INVITE_BASE URL")?;
+    let url = url::Url::parse(value).context("invalid invite_base (ENGAWA_INVITE_BASE)")?;
     let loopback = match url.host() {
         Some(url::Host::Domain(host)) => host == "localhost",
         Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
@@ -139,7 +143,7 @@ fn invite_base(value: &str) -> Result<String> {
             && url.port() != Some(0)
             && url.query().is_none()
             && url.fragment().is_none(),
-        "ENGAWA_INVITE_BASE requires a clean HTTPS URL (HTTP allowed only on loopback)"
+        "invite_base (ENGAWA_INVITE_BASE) requires a clean HTTPS URL (HTTP allowed only on loopback)"
     );
     Ok(url.into())
 }
@@ -212,21 +216,22 @@ async fn main() -> Result<()> {
         )
         .await;
     }
-    if std::env::var_os("ENGAWA_NO_AUTOUPDATE").is_none() {
-        kaishin::Checker::new("engawa", update).spawn_auto_update();
-    }
+    let config = config::Config::load(cli.config.as_deref())?;
     let invite_base = match std::env::var("ENGAWA_INVITE_BASE") {
         Ok(value) => invite_base(&value)?,
-        Err(std::env::VarError::NotPresent) => "https://yukimemi.github.io/engawa/".into(),
+        Err(std::env::VarError::NotPresent) => invite_base(&config.invite_base)?,
         Err(e) => return Err(e).context("invalid ENGAWA_INVITE_BASE"),
     };
     let stdio = matches!(cli.command, Some(Command::Serve { stdio: true }));
     let dir = cli
         .data_dir
+        .or(config.data_dir)
         .or_else(|| dirs::data_local_dir().map(|p| p.join("engawa")))
         .context("no profile directory; specify --data-dir")?;
-    std::fs::create_dir_all(&dir)?;
-    let model = model::Model::open(&dir)?;
+    let model = model::Model::open(&dir, config.favorites)?;
+    if config.auto_update && std::env::var_os("ENGAWA_NO_AUTOUPDATE").is_none() {
+        kaishin::Checker::new("engawa", update).spawn_auto_update();
+    }
     let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
     let url = format!("http://{}", listener.local_addr()?);
     let token = uuid::Uuid::new_v4().simple().to_string();

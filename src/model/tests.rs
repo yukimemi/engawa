@@ -18,7 +18,7 @@ fn sent(cmds: Vec<Cmd>) -> Vec<Vec<u8>> {
 #[test]
 fn invite_requires_a_connected_relay_and_the_current_subscription() -> Result<()> {
     let dir = tempdir()?;
-    let mut m = Model::open(dir.path())?;
+    let mut m = Model::open(dir.path(), vec![])?;
     let room = enter(&mut m, "本棚", false)?;
     assert!(m.state()["invite"].is_null());
     let peer = "01".repeat(32);
@@ -48,7 +48,7 @@ fn invite_requires_a_connected_relay_and_the_current_subscription() -> Result<()
 #[test]
 fn lobby_invite_needs_only_a_live_public_relay() -> Result<()> {
     let dir = tempdir()?;
-    let mut model = Model::open(dir.path())?;
+    let mut model = Model::open(dir.path(), vec![])?;
     assert!(model.state()["lobby_invite"].is_null());
     let peer = "01".repeat(32);
     let relay = "https://relay.example.org/";
@@ -73,7 +73,7 @@ async fn transport_failure_invalidates_even_an_already_issued_invite() -> Result
     use tokio::sync::{mpsc, oneshot};
 
     let dir = tempdir()?;
-    let mut model = Model::open(dir.path())?;
+    let mut model = Model::open(dir.path(), vec![])?;
     let id = enter(&mut model, "本棚", true)?;
     model.event(Event::Subscribed(id))?;
     model.event(Event::InviteEndpoint(Some((
@@ -150,7 +150,7 @@ fn invite_urls_never_embed_credentials_or_direct_peer_addresses() -> Result<()> 
 #[test]
 fn history_policy_is_part_of_immutable_advertised_identity() -> Result<()> {
     let dir = tempdir()?;
-    let mut m = Model::open(dir.path())?;
+    let mut m = Model::open(dir.path(), vec![])?;
     assert_eq!(m.state()["rooms"].as_array().unwrap().len(), 3);
     let r = Room::new("本棚", true)?;
     let ephemeral = Room::new("本棚", false)?;
@@ -163,7 +163,7 @@ fn history_policy_is_part_of_immutable_advertised_identity() -> Result<()> {
     assert_eq!(enter(&mut m, " #本棚 ", true)?, r.id);
     assert_eq!(enter(&mut m, "本棚", false)?, ephemeral.id);
     drop(m);
-    let mut offline = Model::open(dir.path())?;
+    let mut offline = Model::open(dir.path(), vec![])?;
     offline.action("join", json!({"id": r.id}))?;
     assert!(offline.action("join", json!({"id": ephemeral.id})).is_err());
     Ok(())
@@ -204,8 +204,8 @@ fn proofs_bind_room_body_author_and_original_expiry() -> Result<()> {
 fn withdrawal_precedes_post_and_survives_restart_and_replay() -> Result<()> {
     let da = tempdir()?;
     let db = tempdir()?;
-    let mut a = Model::open(da.path())?;
-    let mut b = Model::open(db.path())?;
+    let mut a = Model::open(da.path(), vec![])?;
+    let mut b = Model::open(db.path(), vec![])?;
     let room = enter(&mut a, "proof", true)?;
     enter(&mut b, "proof", true)?;
     let original = sent(a.action("send", json!({"text": "should-not-survive"}))?)
@@ -217,7 +217,7 @@ fn withdrawal_precedes_post_and_survives_restart_and_replay() -> Result<()> {
     b.event(Event::Room(room.clone(), original.clone()))?;
     assert_eq!(b.state()["messages"], json!([]));
     drop(b);
-    let mut b = Model::open(db.path())?;
+    let mut b = Model::open(db.path(), vec![])?;
     b.action("join", json!({"id": room}))?;
     b.event(Event::Room(room, original))?;
     assert_eq!(b.state()["messages"], json!([]));
@@ -233,7 +233,7 @@ fn withdrawal_precedes_post_and_survives_restart_and_replay() -> Result<()> {
 #[test]
 fn ephemeral_chat_never_writes_to_profile_or_sends_history() -> Result<()> {
     let dir = tempdir()?;
-    let mut m = Model::open(dir.path())?;
+    let mut m = Model::open(dir.path(), vec![])?;
     m.session = [12; 32];
     let id = enter(&mut m, "ephemeral-only", false)?;
     let cmds = m.action("send", json!({"text":"ram-only-marker"}))?;
@@ -270,8 +270,8 @@ fn ephemeral_chat_never_writes_to_profile_or_sends_history() -> Result<()> {
 fn sync_requests_only_missing_records_and_gives_withdrawals_precedence() -> Result<()> {
     let da = tempdir()?;
     let db = tempdir()?;
-    let mut a = Model::open(da.path())?;
-    let mut b = Model::open(db.path())?;
+    let mut a = Model::open(da.path(), vec![])?;
+    let mut b = Model::open(db.path(), vec![])?;
     let room = enter(&mut a, "sync", true)?;
     enter(&mut b, "sync", true)?;
     let known = sent(a.action("send", json!({"text":"known"}))?)
@@ -313,7 +313,7 @@ fn sync_requests_only_missing_records_and_gives_withdrawals_precedence() -> Resu
 #[test]
 fn retained_posts_are_trimmed_by_time_then_id_without_evicting_withdrawals() -> Result<()> {
     let dir = tempdir()?;
-    let mut m = Model::open(dir.path())?;
+    let mut m = Model::open(dir.path(), vec![])?;
     let room = enter(&mut m, "bounded", true)?;
     // Only this disposable fixture omits fsync; it exercises a full retention window.
     m.durable.execute_batch("PRAGMA synchronous=OFF")?;
