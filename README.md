@@ -147,6 +147,12 @@ Engawa discovers lobby peers through the Mainline DHT with `distributed-topic-tr
 
 No account or real name is required. Anyone in a veranda can read and record the rooms they join. Encrypted transport does **not** hide your IP address from a direct peer, and the local database is not encrypted.
 
+## Rename or close a room
+
+Creating a room now generates a signing key on the creator's device. Its ID and history policy never change. Renaming changes the sign, not the room or its conversation. Another room can have the same name; select by ID when in doubt. Invitations and trip marks do not grant management rights.
+
+Only the creating profile can rename or close its room. Closing is final for clients that have received the signed update. A disconnected peer may still list an old name or accept an old invitation until it learns of the change. Closing is **not** remote deletion of saved posts. Built-in rooms and rooms created by earlier versions cannot be claimed, renamed or closed.
+
 ## Connect another editor
 
 Start `engawa serve --stdio` as a child process. Read one line of JSON from stdout: `{"url":"http://127.0.0.1:<port>","token":"…"}`. Keep stdin open for the session; closing it stops the child. The API listens only on a randomly assigned loopback port. Send `Authorization: Bearer <token>` with each request.
@@ -155,6 +161,8 @@ Start `engawa serve --stdio` as a child process. Read one line of JSON from stdo
 |---|---|---|
 | GET | `/api/state` | Poll for `rooms`, `room` (current ID or null), `messages`, and `status`. |
 | POST | `/api/rooms` | `{"name":"Tea room","history":true}` — create and enter. |
+| POST | `/api/rename` | `{"id":"<owned room id>","name":"New sign"}` |
+| POST | `/api/close` | `{"id":"<owned room id>"}` — terminal, not transcript erasure. |
 | POST | `/api/join` | `{"id":"<room id>"}` |
 | POST | `/api/leave` | `{}` |
 | POST | `/api/send` | `{"text":"Hello"}` |

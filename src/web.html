@@ -53,6 +53,10 @@
       <section id="chat" class="panel" hidden aria-labelledby="title">
         <div class="room-head"><div><p class="kicker" lang="en">ENGAWA / ROOM</p><h1 id="title"></h1></div><button id="leave" type="button">退室</button></div>
         <p id="description" class="muted"></p>
+        <details id="management" hidden><summary>作成した部屋を管理する</summary>
+          <form id="rename"><label for="new-name">新しい部屋名</label><input id="new-name" required spellcheck="false"><button type="submit">名前を変更</button></form>
+          <button type="button" id="close-room">部屋を閉じる</button>
+        </details>
         <details><summary>この部屋に招待する</summary>
           <p>この PC で部屋を開いたまま、相手のスマートフォンにリンクを送ってください。相手はブラウザーから参加できます。</p>
           <p class="invite-warning" hidden>この部屋だけの招待ではありません。リンクを知る人は縁側全体に入れて、さらに転送もできます。</p>
@@ -90,8 +94,8 @@
       if (!i || typeof i.peer !== 'string' || !/^[a-f0-9]{64}$/.test(i.peer)) return '';
       const privateInvite = typeof state.veranda === 'string' && state.veranda.length > 0;
       if (privateInvite) {
-        if (i.v !== 2 || i.veranda !== state.veranda || typeof i.key !== 'string' || !/^[a-f0-9]{64}$/.test(i.key)) return '';
-      } else if (i.v !== 1 || 'veranda' in i || 'key' in i) return '';
+        if (![2, 4].includes(i.v) || i.veranda !== state.veranda || typeof i.key !== 'string' || !/^[a-f0-9]{64}$/.test(i.key)) return '';
+      } else if (![1, 3].includes(i.v) || 'veranda' in i || 'key' in i) return '';
       try {
         const relay = new URL(i.relay);
         if (relay.protocol !== 'https:' || relay.username || relay.password || relay.search || relay.hash) return '';
@@ -108,7 +112,12 @@
       const i = state.invite;
       if (!current || !i || i.room !== current.id || i.name !== current.name ||
           i.history !== current.history || typeof i.history !== 'boolean' || !/^[a-f0-9]{64}$/.test(i.room)) return '';
-      return inviteUrl(state, i, {room: i.room, name: i.name, history: i.history ? '1' : '0'});
+      const fields = {room: i.room, name: i.name, history: i.history ? '1' : '0'};
+      if (current.managed) {
+        if (![3, 4].includes(i.v) || !i.owner || i.owner.closed !== false) return '';
+        fields.owner = JSON.stringify(i.owner);
+      } else if (i.v > 2 || 'owner' in i) return '';
+      return inviteUrl(state, i, fields);
     }
     function inviteControls(prefix, inputId, title) {
       const input = $(inputId), feedback = $(prefix + '-feedback'), share = $(prefix + '-share');
@@ -194,6 +203,8 @@
       });
       $('no-rooms').hidden = !!state.rooms.length; label($('no-rooms'), 'まだ部屋は見つかっていません。新しく作ることもできます。');
       const current = state.rooms.find(r => r.id === room);
+      $('management').hidden = !current?.owned;
+      if (changed) { $('management').open = false; $('new-name').value = ''; }
       $('welcome').hidden = room !== null; $('chat').hidden = room === null;
       setInvite(roomInviteUrl(state, current));
       setLobbyInvite(state.lobby_invite?.kind === 'lobby' ? inviteUrl(state, state.lobby_invite, {kind: 'lobby'}) : '');
@@ -217,7 +228,7 @@
     }
     async function act(op, body, accepted) {
       if (!token || writing || !synced) return;
-      if (['join', 'leave', 'rooms'].includes(op)) setInvite('');
+      if (['join', 'leave', 'rooms', 'rename', 'close'].includes(op)) setInvite('');
       writing = true; synced = false; version++; error('');
       try { await api(op, body); if (accepted) accepted(); }
       catch (e) { error(e.message); }
@@ -225,6 +236,11 @@
     }
     $('create').onsubmit = e => { e.preventDefault(); const name = $('name').value.trim(); if (name) act('rooms', {name, history: $('policy').value === 'on'}, () => { $('create').reset(); $('create').closest('details').open = false; }); };
     $('leave').onclick = () => act('leave', {});
+    $('rename').onsubmit = e => { e.preventDefault(); if (room) act('rename', {id: room, name: $('new-name').value}, () => $('rename').reset()); };
+    $('close-room').onclick = () => {
+      const id = room;
+      if (id && confirm($('title').textContent + ' を閉じますか？ 元に戻せません。接続した相手に順次伝わりますが、受信済みの発言は消えません。')) act('close', {id});
+    };
     $('compose').onsubmit = e => { e.preventDefault(); const text = $('draft').value; if (room && text.trim()) act('send', {text}, () => { if ($('draft').value === text) $('draft').value = ''; }); };
     document.addEventListener('visibilitychange', () => {
       if (!document.hidden && token) { synced = false; version++; setInvite(''); setLobbyInvite(''); refresh(); }

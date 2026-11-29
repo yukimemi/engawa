@@ -18,6 +18,8 @@ use crate::protocol::{
 };
 use crate::scope::Scope;
 
+mod lifecycle;
+
 fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -29,6 +31,7 @@ struct Listing {
     room: Room,
     pinned: bool,
     favorite: bool,
+    owned: bool,
     seen: Option<i64>,
 }
 
@@ -167,6 +170,8 @@ pub struct Model {
     watchers: Option<tokio::sync::broadcast::Sender<std::sync::Arc<Value>>>,
     status: String,
     version: i64,
+    lifecycle_cursor: String,
+    corrections_left: usize,
 }
 
 impl Model {
@@ -189,7 +194,7 @@ impl Model {
         std::fs::create_dir_all(dir)?;
         let path = dir.join("history.sqlite3");
         #[cfg(unix)]
-        if identity.as_ref().is_some_and(|identity| identity.trip) {
+        {
             use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
             // Protect both a new profile and an existing history file before storing a seed.
             std::fs::File::options()
@@ -205,6 +210,7 @@ impl Model {
         // Keep a flood of valid seven-day withdrawal receipts from filling the user's disk.
         db.execute_batch("PRAGMA max_page_count=65536;
             CREATE TABLE IF NOT EXISTS rooms(id TEXT PRIMARY KEY, name TEXT NOT NULL, touched INTEGER NOT NULL);")?;
+        lifecycle::setup(&db)?;
         let time = now();
         expire(&db, time, history)?;
         {
@@ -233,6 +239,7 @@ impl Model {
                     room,
                     pinned: true,
                     favorite: false,
+                    owned: false,
                     seen: None,
                 },
             );
@@ -245,6 +252,7 @@ impl Model {
                 pinned: true,
                 seen: None,
                 favorite: false,
+                owned: false,
             });
             if !listing.favorite {
                 favorite_ids.push(listing.room.id.clone());
@@ -255,6 +263,7 @@ impl Model {
             listings.len() <= ROOMS,
             "too many configured favorite rooms"
         );
+        lifecycle::restore(&scope, &db, &mut listings)?;
         {
             let mut rows =
                 db.prepare("SELECT id,name FROM rooms ORDER BY touched DESC LIMIT ?1")?;
@@ -263,6 +272,7 @@ impl Model {
                     id: r.get(0)?,
                     name: r.get(1)?,
                     history: true,
+                    owner: None,
                 })
             })? {
                 let room = row?;
@@ -275,6 +285,7 @@ impl Model {
                         Listing {
                             room,
                             pinned: true,
+                            owned: false,
                             favorite: false,
                             seen: None,
                         },
@@ -307,6 +318,8 @@ impl Model {
             watchers: None,
             status: "ロビーで参加者を探しています".into(),
             version,
+            lifecycle_cursor: String::new(),
+            corrections_left: lifecycle::BATCH,
         })
     }
 
@@ -315,6 +328,7 @@ impl Model {
         let favorites = self.favorites.iter().map(|id| &self.listings[id]);
         favorites.chain(self.listings.values().filter(|r| !r.favorite)).map(|r| json!({
             "id": r.room.id, "name": r.room.name, "history": r.room.history,
+            "managed": r.room.owner.is_some(), "owned": r.owned,
             "active": Some(&r.room.id) == current || r.seen.is_some_and(|s| s > time - PRESENCE)
         })).collect()
     }
@@ -360,6 +374,10 @@ impl Model {
             invite["room"] = j.room.id.as_str().into();
             invite["name"] = j.room.name.as_str().into();
             invite["history"] = j.room.history.into();
+            if let Some(owner) = &j.room.owner {
+                invite["v"] = (if self.veranda_name.is_some() { 4 } else { 3 }).into();
+                invite["owner"] = json!(owner);
+            }
             invite
         } else {
             Value::Null
@@ -427,6 +445,17 @@ impl Model {
     }
 
     fn join(&mut self, room: Room, time: i64) -> Result<Vec<Cmd>> {
+        let (room, owned) = if room.owner.is_some() {
+            let (latest, owned) = lifecycle::lookup(&self.durable, &room.id)?
+                .context("部屋の署名情報が見つかりません")?;
+            ensure!(
+                self.scope.accepts(&latest) && !latest.closed(),
+                "この部屋は閉じられました"
+            );
+            (latest, owned)
+        } else {
+            (room, false)
+        };
         if self.joined.as_ref().is_some_and(|j| j.room.id == room.id) {
             return Ok(vec![]);
         }
@@ -459,7 +488,12 @@ impl Model {
         };
         let room = &joined.room;
         if room.history {
-            self.durable.execute("INSERT INTO rooms(id,name,touched) VALUES(?1,?2,?3) ON CONFLICT(id) DO UPDATE SET touched=excluded.touched", params![room.id, room.name, time])?;
+            if room.owner.is_some() {
+                self.durable
+                    .execute("UPDATE managed_rooms SET visited=1 WHERE id=?1", [&room.id])?;
+            } else {
+                self.durable.execute("INSERT INTO rooms(id,name,touched) VALUES(?1,?2,?3) ON CONFLICT(id) DO UPDATE SET touched=excluded.touched", params![room.id, room.name, time])?;
+            }
             Self::refresh(&self.durable, &mut joined, time, self.history)?;
         } else {
             self.visit_live(&room.id)?;
@@ -474,9 +508,11 @@ impl Model {
                 room: room.clone(),
                 pinned: false,
                 favorite: false,
+                owned,
                 seen: None,
             });
-        listing.pinned |= room.history;
+        listing.room = room.clone();
+        listing.pinned |= room.history || owned;
         listing.seen = Some(time);
         self.joined = Some(joined);
         Ok(cmds)
@@ -485,13 +521,20 @@ impl Model {
     pub fn action(&mut self, op: &str, data: Value) -> Result<Vec<Cmd>> {
         let time = now();
         match op {
-            "rooms" => self.join(
-                self.scope.room(
-                    field(&data, "name")?.trim().trim_start_matches('#').trim(),
-                    data["history"]
-                        .as_bool()
-                        .context("履歴設定を選んでください")?,
-                )?,
+            "rooms" => self.create_room(
+                field(&data, "name")?.trim().trim_start_matches('#').trim(),
+                data["history"]
+                    .as_bool()
+                    .context("履歴設定を選んでください")?,
+                time,
+            ),
+            "rename" | "close" => self.revise_room(
+                field(&data, "id")?,
+                if op == "rename" {
+                    Some(field(&data, "name")?.trim().trim_start_matches('#').trim())
+                } else {
+                    None
+                },
                 time,
             ),
             "join" => self.join(
@@ -508,6 +551,14 @@ impl Model {
             }
             "send" | "retract" => {
                 let j = self.joined.as_ref().context("部屋に入ってください")?;
+                if j.room.owner.is_some() {
+                    let closed: bool = self.durable.query_row(
+                        "SELECT closed FROM managed_rooms WHERE id=?1",
+                        [&j.room.id],
+                        |r| r.get(0),
+                    )?;
+                    ensure!(!closed, "この部屋は閉じられました");
+                }
                 let record = if op == "send" {
                     let text = field(&data, "text")?;
                     match &self.identity {
@@ -562,7 +613,7 @@ impl Model {
             &mut self.volatile
         };
         let tx = db.transaction()?;
-        // Retain only a per-post withdrawal receipt, never the room signing key.
+        // Retain the per-post withdrawal receipt, not the session's message-signing key.
         let receipt = (j.room.history && !rec.dead() && rec.author == j.author).then(|| {
             let proof = digest("engawa/v1/withdraw", &[id.as_bytes()]);
             hex::encode(j.key.sign(proof.as_bytes()).to_bytes())
@@ -689,6 +740,9 @@ impl Model {
                 if seen <= time - PRESENCE || !self.scope.accepts(&room) {
                     return Ok(vec![]);
                 }
+                if room.owner.is_some() {
+                    return self.receive_managed(room, Some(seen), time);
+                }
                 if let Some(l) = self.listings.get_mut(&room.id) {
                     l.seen = l.seen.max(Some(seen));
                 } else if self.listings.len() < ROOMS {
@@ -698,9 +752,15 @@ impl Model {
                             room,
                             pinned: false,
                             favorite: false,
+                            owned: false,
                             seen: Some(seen),
                         },
                     );
+                }
+            }
+            Event::Metadata(room) => {
+                if room.owner.is_some() && self.scope.accepts(&room) {
+                    return self.receive_managed(room, None, time);
                 }
             }
             Event::Ready(id) => {
@@ -799,6 +859,16 @@ impl Model {
     pub fn tick(&mut self) -> Result<Vec<Cmd>> {
         let time = now();
         expire(&self.durable, time, self.history)?;
+        self.corrections_left = lifecycle::BATCH;
+        let mut updates = self.metadata_page()?;
+        let version = self
+            .durable
+            .query_row("PRAGMA data_version", [], |r| r.get(0))?;
+        let profile_changed = self.version != version;
+        if profile_changed {
+            self.refresh_managed(time, &mut updates)?;
+        }
+        self.version = version;
         let current = self.joined.as_ref().map(|j| &j.room.id);
         self.volatile
             .execute("DELETE FROM records WHERE stamp<=?1", [time - WEEK])?;
@@ -809,15 +879,11 @@ impl Model {
                 || self.live_rooms.iter().any(|r| r.id == *id)
         });
         let Some(j) = self.joined.as_mut() else {
-            return Ok(vec![]);
+            return Ok(updates);
         };
-        let version = self
-            .durable
-            .query_row("PRAGMA data_version", [], |r| r.get(0))?;
-        if j.room.history && self.version != version {
+        if j.room.history && profile_changed {
             Self::refresh(&self.durable, j, time, self.history)?;
         }
-        self.version = version;
         let age = if j.room.history {
             self.history.age_ms()
         } else {
@@ -826,7 +892,8 @@ impl Model {
         j.visible.retain(|v| v.stamp > time - age);
         // Reconcile again after dropped packets without continuously replaying chat bodies.
         let restart = j.last_offer.is_some_and(|s| s <= time - 60_000) && j.offer_after.is_none();
-        self.offers(time, restart)
+        updates.extend(self.offers(time, restart)?);
+        Ok(updates)
     }
 }
 

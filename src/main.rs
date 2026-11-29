@@ -160,7 +160,10 @@ async fn action(
     Path(op): Path<String>,
     Json(data): Json<Value>,
 ) -> Result<StatusCode, ApiError> {
-    if !matches!(op.as_str(), "rooms" | "join" | "leave" | "send" | "retract") {
+    if !matches!(
+        op.as_str(),
+        "rooms" | "join" | "leave" | "send" | "retract" | "rename" | "close"
+    ) {
         return Err((StatusCode::NOT_FOUND, "unknown action".into()));
     }
     ask(api, op, data).await?;
@@ -188,6 +191,21 @@ fn invite_base(value: &str) -> Result<String> {
     Ok(url.into())
 }
 
+fn enqueue_background(pending: &mut VecDeque<network::Cmd>, batch: Vec<network::Cmd>) {
+    use network::Cmd;
+    for cmd in batch {
+        // A history burst can drop packets, not the subscription change that stops stale presence.
+        if matches!(cmd, Cmd::Update(_) | Cmd::Leave) {
+            if matches!(pending.back(), Some(Cmd::Update(_))) {
+                pending.pop_back();
+            }
+        } else if pending.len() >= 2048 {
+            continue;
+        }
+        pending.push_back(cmd);
+    }
+}
+
 async fn worker(
     mut model: model::Model,
     invite_base: String,
@@ -208,9 +226,8 @@ async fn worker(
                 Err(_) => { online = false; pending.clear(); }
             },
             event = events.recv(), if failure.is_none() => match event {
-                Some(event) => if let Ok(batch) = model.event(event) {
-                    // Peer-triggered history replies are best effort under load.
-                    if online && pending.len() + batch.len() <= 2048 { pending.extend(batch); }
+                Some(event) => if let Ok(batch) = model.event(event) && online {
+                    enqueue_background(&mut pending, batch);
                 },
                 None => {
                     online = false;
@@ -219,8 +236,9 @@ async fn worker(
                     failure = Some("P2P disconnected; restart engawa to reconnect");
                 }
             },
-            _ = ticks.tick() => if let Ok(batch) = model.tick()
-                && online && pending.len() + batch.len() <= 2048 { pending.extend(batch); },
+            _ = ticks.tick() => if let Ok(batch) = model.tick() && online {
+                enqueue_background(&mut pending, batch);
+            },
             job = jobs.recv() => {
                 let Some(job) = job else { break };
                 let (op, data, reply) = match job {
@@ -244,6 +262,8 @@ async fn worker(
                     }
                     if let Some(error) = failure { state["status"] = json!(error); }
                     Ok(state)
+                } else if !online && matches!(job.op.as_str(), "rename" | "close") {
+                    model.action(&job.op, job.data).map(|_| Value::Null)
                 } else if !online || pending.len() > 2048 {
                     Err(anyhow::anyhow!("network unavailable or busy"))
                 } else {

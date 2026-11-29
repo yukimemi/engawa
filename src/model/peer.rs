@@ -76,9 +76,14 @@ impl Model {
         } else {
             POSTS
         };
+        let age = if joined.room.history {
+            self.history.age_ms()
+        } else {
+            WEEK
+        };
         let messages: Vec<_> = joined.visible[joined.visible.len().saturating_sub(limit)..]
             .iter()
-            .filter(|v| v.stamp > time - WEEK)
+            .filter(|v| v.stamp > time - age)
             .map(View::peer_json)
             .collect();
         let mut value = json!({"room":joined.room,"messages":messages,"complete":false});
@@ -105,6 +110,7 @@ mod tests {
             Scope::Public,
             None,
             None,
+            History::default(),
         )?;
         assert!(m.resolve("#雑談").is_err());
         assert!(m.resolve("質問 ").is_err());
@@ -132,7 +138,14 @@ mod tests {
     #[test]
     fn watch_snapshot_and_stream_pin_only_while_connected() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let mut m = Model::open(dir.path(), vec![], Scope::Public, None, None)?;
+        let mut m = Model::open(
+            dir.path(),
+            vec![],
+            Scope::Public,
+            None,
+            None,
+            History::default(),
+        )?;
         let mut q = VecDeque::new();
         let mut watch = m.peer_command(
             Operation::Watch {

@@ -57,6 +57,15 @@ def until(check, description):
     raise AssertionError(description)
 
 
+def denied(api, op, data):
+    try:
+        api(op, data)
+    except HTTPError as error:
+        assert error.code == 400
+    else:
+        raise AssertionError(f"accepted unauthorized or closed room action: {op}")
+
+
 def run(binary, root):
     with peer(binary, root / "alice") as alice:
         try:
@@ -73,10 +82,17 @@ def run(binary, root):
         with peer(binary, root / "bob", addr) as bob:
             until(lambda: any(r["id"] == room and r["history"] for r in bob()["rooms"]), "lobby advertisement")
             bob("join", {"id": room})
+            assert next(r for r in bob()["rooms"] if r["id"] == room)["owned"] is False
+            denied(bob, "rename", {"id": room, "name": "偽物"})
+            denied(bob, "close", {"id": room})
             question = until(lambda: next((m for m in bob()["messages"] if m["text"] == "先に書いた質問"), None), "late join history sync")
             assert question["mine"] is False
             bob("send", {"text": "返事"})
             until(lambda: any(m["text"] == "返事" and not m["mine"] for m in alice()["messages"]), "live chat")
+            alice("rename", {"id": room, "name": "新しい窓辺"})
+            until(lambda: any(r["id"] == room and r["name"] == "新しい窓辺" for r in bob()["rooms"]), "signed rename")
+            assert bob()["room"] == room
+            assert any(m["id"] == question["id"] for m in bob()["messages"])
             alice("retract", {"id": question["id"]})
             until(lambda: all(m["id"] != question["id"] for m in bob()["messages"]), "remote withdrawal")
             bob("leave", {})
@@ -92,12 +108,31 @@ def run(binary, root):
             assert ephemeral != room
             restored("send", {"text": "only here now"})
             restored("leave", {})
-            restored("rooms", {"name": "窓辺", "history": False})
+            restored("join", {"id": ephemeral})
             message, = restored()["messages"]
             assert message["text"] == "only here now" and message["retractable"]
         with peer(binary, root / "bob") as restarted:
-            restarted("rooms", {"name": "窓辺", "history": False})
+            restarted("join", {"id": ephemeral})
             assert restarted()["messages"] == []
+    with peer(binary, root / "alice") as owner:
+        addr = until(lambda: (s := owner()["status"]).startswith(prefix) and s[len(prefix):], "restarted owner address")
+        assert next(r for r in owner()["rooms"] if r["id"] == room)["owned"] is True
+        owner("close", {"id": room})
+        denied(owner, "join", {"id": room})
+        with peer(binary, root / "bob", addr) as returning:
+            until(lambda: all(r["id"] != room for r in returning()["rooms"]), "signed close for offline peer")
+            denied(returning, "join", {"id": room})
+            owner("rooms", {"name": "今だけ", "history": False})
+            live = owner()["room"]
+            until(lambda: any(r["id"] == live for r in returning()["rooms"]), "ephemeral discovery")
+            returning("join", {"id": live})
+            owner("close", {"id": live})
+            until(lambda: returning()["room"] is None, "close must end a compliant live session")
+            denied(returning, "join", {"id": live})
+    for profile in ("alice", "bob"):
+        with peer(binary, root / profile) as restarted:
+            assert all(r["id"] != room for r in restarted()["rooms"])
+            denied(restarted, "join", {"id": room})
 
 
 if __name__ == "__main__":
