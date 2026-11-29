@@ -2,7 +2,7 @@ use std::{collections::VecDeque, future::pending, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 use ed25519_dalek::SigningKey;
-use futures_lite::{StreamExt, stream};
+use futures_lite::StreamExt;
 use iroh::{
     Endpoint, EndpointId, RelayMode, RelayUrl, SecretKey, Watcher,
     address_lookup::{
@@ -24,7 +24,8 @@ use crate::{
     directory::{Directory, Rooms},
     history::LIVE_ROOMS,
     invite::{Bootstrap, Invite},
-    lobby_wire::{InviteRelay, REFRESH, open_notice, room_topic, signed_notice},
+    lobby_wire::{InviteRelay, REFRESH, open_notice, room_topic, signed_metadata, signed_notice},
+    management::Registry,
     notify, now,
     protocol::{FRAME, MAX_ROOM_FRAME, Packet, Record, Room},
     public_lobby,
@@ -148,6 +149,10 @@ pub struct Session {
     relay: Option<RelayUrl>,
     sequence: u64,
     scope: Scope,
+    management: Registry,
+    metadata_cursor: Option<TopicId>,
+    last_correction: Option<time::Instant>,
+    direct: bool,
     trip_key: Option<SigningKey>,
     lobby: Option<LobbyState>,
     room: Option<Joined>,
@@ -210,6 +215,19 @@ impl Session {
                 )
             }
         };
+        let mut management = Registry::load(&scope).await?;
+        let direct = match direct {
+            Some(room) if room.owner.is_some() => {
+                let topic = room_topic(&room.id).context("部屋IDが不正です")?;
+                let winner = management
+                    .merge(topic, &room, None)
+                    .await?
+                    .context("管理する部屋の上限に達しました")?;
+                ensure!(!winner.room.closed(), "この部屋は閉じられています");
+                Some(winner.room.clone())
+            }
+            other => other,
+        };
         let builder = builder.addr_filter(AddrFilter::relay_only());
         #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
         let builder = builder.clear_ip_transports();
@@ -233,25 +251,17 @@ impl Session {
             relay: None,
             sequence: 0,
             scope,
+            management,
+            metadata_cursor: None,
+            last_correction: None,
+            direct: direct.is_some(),
             trip_key: None,
             lobby: None,
             room: None,
             last_hello: time::Instant::now(),
             notice: None,
         };
-        if let Some(room) = direct {
-            session.enter(room).await?;
-            session
-                .room
-                .as_mut()
-                .expect("just entered")
-                .sub
-                .rx
-                .joined()
-                .await
-                .context("部屋のピアに接続できません")?;
-            session.hello().await?;
-        } else {
+        if direct.as_ref().is_none_or(|room| room.owner.is_some()) {
             let mut sub =
                 Subscription::new(&session.gossip, session.scope.lobby_topic(), seed, 128).await?;
             if seed.is_some() {
@@ -260,11 +270,42 @@ impl Session {
                     .await
                     .context("ロビーのピアに接続できません")?;
             }
+            let mut directory = Directory::new(&session.scope);
+            for (topic, entry) in session
+                .management
+                .entries
+                .iter()
+                .filter(|(_, e)| e.key.is_some())
+                .chain(
+                    session
+                        .management
+                        .entries
+                        .iter()
+                        .filter(|(_, e)| e.key.is_none() && e.visited),
+                )
+            {
+                directory.metadata(*topic, &entry.room, true);
+            }
             session.lobby = Some(LobbyState {
                 sub,
-                directory: Directory::new(&session.scope),
+                directory,
                 cache: VecDeque::new(),
             });
+        }
+        if let Some(room) = direct {
+            session.enter(room).await?;
+            if session.lobby.is_none() {
+                session
+                    .room
+                    .as_mut()
+                    .expect("just entered")
+                    .sub
+                    .rx
+                    .joined()
+                    .await
+                    .context("部屋のピアに接続できません")?;
+                session.hello().await?;
+            }
         }
         session.relay = live_relay(&ep.home_relay_status().get()).cloned();
         session.update(callback)?;
@@ -293,6 +334,12 @@ impl Session {
             status: &'a str,
             connected: bool,
             ready: bool,
+            #[serde(rename = "currentRoom")]
+            current_room: Option<&'a Room>,
+            #[serde(rename = "canManage")]
+            can_manage: bool,
+            endpoint: EndpointId,
+            relay: Option<&'a RelayUrl>,
             #[serde(rename = "publicInvite")]
             public_invite: Option<PublicInvite<'a>>,
             #[serde(flatten)]
@@ -305,6 +352,7 @@ impl Session {
         let public = self.public_routes.is_some();
         let relay = self.relay.as_ref();
         let connected = match (&self.lobby, self.seed) {
+            _ if self.direct => room_connected,
             (Some(_), None) if !public => relay.is_some(),
             (Some(lobby), _) => lobby.sub.rx.is_joined(),
             (None, _) => room_connected,
@@ -324,6 +372,13 @@ impl Session {
         };
         let snapshot = Snapshot {
             status: self.notice.as_deref().unwrap_or(status),
+            current_room: room.map(|r| r.transcript.room()),
+            can_manage: self
+                .current()
+                .and_then(|id| self.management.entries.get(&id))
+                .is_some_and(|e| e.key.is_some()),
+            endpoint: self.key.public(),
+            relay,
             connected,
             ready: if public { relay.is_some() } else { connected },
             public_invite: relay.filter(|_| public).map(|relay| PublicInvite {
@@ -345,15 +400,36 @@ impl Session {
     }
 
     fn peers(&self, topic: TopicId) -> Vec<EndpointId> {
-        if let Some(p) = &self.lobby {
-            p.directory.peers(topic, seconds()).collect()
-        } else {
-            self.seed.into_iter().collect()
+        let mut peers: Vec<_> = self
+            .lobby
+            .as_ref()
+            .into_iter()
+            .flat_map(|p| p.directory.peers(topic, seconds()))
+            .collect();
+        if self.direct
+            && let Some(seed) = self.seed
+            && !peers.contains(&seed)
+        {
+            peers.push(seed);
         }
+        peers
     }
 
     async fn enter(&mut self, room: Room) -> Result<bool> {
         let topic = room_topic(&room.id).context("部屋IDが不正です")?;
+        let room = if room.owner.is_some() {
+            self.management.reload(&room, room.history).await?;
+            self.apply_metadata(topic);
+            let entry = self
+                .management
+                .entries
+                .get(&topic)
+                .context("部屋の管理情報がありません")?;
+            ensure!(!entry.room.closed(), "この部屋は閉じられています");
+            entry.room.clone()
+        } else {
+            room
+        };
         ensure!(
             topic != self.scope.lobby_topic(),
             "ロビーは部屋として開けません"
@@ -375,6 +451,14 @@ impl Session {
         let mut cached = None;
         if let Some(p) = &mut self.lobby {
             p.directory.select(topic, &room, seconds())?;
+            if self
+                .management
+                .entries
+                .get(&topic)
+                .is_some_and(|entry| entry.key.is_some())
+            {
+                p.directory.metadata(topic, &room, true);
+            }
             if let Some(index) = p.cache.iter().position(|t| t.room().id == room.id) {
                 cached = p.cache.remove(index);
             }
@@ -389,6 +473,7 @@ impl Session {
             Transcript::restore(room, now(), stored)
         } else if let Some(mut t) = cached {
             t.resume(now());
+            t.update_room(&room);
             t
         } else {
             let secret = blake3::keyed_hash(&self.key.to_bytes(), room.id.as_bytes());
@@ -398,6 +483,70 @@ impl Session {
         self.notice = None;
         self.announce().await?;
         Ok(true)
+    }
+
+    fn apply_metadata(&mut self, topic: TopicId) -> bool {
+        let entry = self
+            .management
+            .entries
+            .get(&topic)
+            .expect("verified management entry");
+        let room = &entry.room;
+        let mut changed = false;
+        if let Some(lobby) = &mut self.lobby {
+            changed |= lobby
+                .directory
+                .metadata(topic, room, entry.key.is_some() || entry.visited);
+            if room.closed() {
+                lobby.cache.retain(|t| t.room().id != room.id);
+            }
+        }
+        if let Some(active) = &mut self.room
+            && active.sub.topic == topic
+        {
+            if room.closed() {
+                self.room = None;
+                self.notice = Some("作成者がこの部屋を閉じました".into());
+                changed = true;
+            } else if active.transcript.room().owner != room.owner {
+                active.transcript.update_room(room);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    async fn publish_metadata(&mut self, topic: TopicId) -> Result<()> {
+        if let Some(p) = &self.lobby {
+            let room = &self.management.entries[&topic].room;
+            self.sequence += 1;
+            let wire = signed_metadata(&self.scope, &self.key, seconds(), self.sequence, room)?;
+            p.sub.tx.broadcast(wire.into()).await?;
+        }
+        Ok(())
+    }
+
+    async fn publish_batch(&mut self) -> Result<()> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        // Only changes (including tombstones) need forwarding when the room is idle.
+        // The initial name of an unoccupied room is not a perpetual public announcement.
+        let cursor = self.metadata_cursor;
+        let entries = &self.management.entries;
+        let mut updates = entries
+            .range((cursor.map_or(Unbounded, Excluded), Unbounded))
+            .chain(
+                entries
+                    .iter()
+                    .take_while(|(id, _)| cursor.is_some_and(|end| **id <= end)),
+            )
+            .filter(|(_, entry)| entry.room.owner.as_ref().is_some_and(|o| o.revision > 1))
+            .map(|(id, _)| *id);
+        let batch: [_; 4] = std::array::from_fn(|_| updates.next());
+        for topic in batch.into_iter().flatten() {
+            self.publish_metadata(topic).await?;
+            self.metadata_cursor = Some(topic);
+        }
+        Ok(())
     }
 
     async fn announce(&mut self) -> Result<()> {
@@ -455,8 +604,54 @@ impl Session {
                 return self.enter(room).await;
             }
             Action::Create(name, history) => {
-                let room = self.scope.room(&name, history)?;
+                ensure!(
+                    self.lobby.as_ref().is_some_and(|p| p.directory.has_space()),
+                    "部屋の登録上限に達しました"
+                );
+                let (room, key) = self.scope.create_room(&name, history)?;
+                let topic = room_topic(&room.id).context("部屋IDが不正です")?;
+                self.management
+                    .merge(topic, &room, Some(&key))
+                    .await?
+                    .context("管理する部屋の上限に達しました")?;
+                self.apply_metadata(topic);
                 return self.enter(room).await;
+            }
+            Action::Manage(topic, name) => {
+                ensure!(
+                    self.current() == Some(topic),
+                    "管理する部屋に入室してください"
+                );
+                self.sync_active().await?;
+                let entry = self
+                    .management
+                    .entries
+                    .get(&topic)
+                    .context("この部屋は管理できません")?;
+                let key = entry
+                    .key
+                    .as_ref()
+                    .context("部屋の作成者だけが変更できます")?;
+                let room = self.scope.revise_room(
+                    &entry.room,
+                    key,
+                    name.as_deref().unwrap_or(&entry.room.name),
+                    name.is_none(),
+                )?;
+                let winner = self
+                    .management
+                    .merge(topic, &room, None)
+                    .await?
+                    .context("部屋の管理情報を保存できません")?;
+                let accepted = winner.room.owner == room.owner;
+                self.apply_metadata(topic);
+                ensure!(accepted, "別のタブで部屋が変更されました");
+                if self.publish_metadata(topic).await.is_err() || self.announce().await.is_err() {
+                    self.notice = Some(
+                        "変更はこの端末に保存しました。再接続時に他の参加者と同期します".into(),
+                    );
+                }
+                return Ok(true);
             }
             Action::Leave => {
                 if self.lobby.is_none() {
@@ -496,6 +691,7 @@ impl Session {
                 return Ok(false);
             }
             Action::Send { text, handle, trip } => {
+                self.sync_active().await?;
                 let key = if trip {
                     if self.trip_key.is_none() {
                         let veranda = self.scope.scope_id();
@@ -508,7 +704,10 @@ impl Session {
                 };
                 self.writable()?.post(&text, t, handle.as_deref(), key)?
             }
-            Action::Retract(id) => self.writable()?.retract(&id, t)?,
+            Action::Retract(id) => {
+                self.sync_active().await?;
+                self.writable()?.retract(&id, t)?
+            }
         };
         let r = self.room.as_mut().expect("writable room");
         if r.transcript.retained() {
@@ -537,10 +736,21 @@ impl Session {
             .apply(record))
     }
 
+    async fn sync_active(&mut self) -> Result<bool> {
+        if let Some(r) = &self.room
+            && r.transcript.room().owner.is_some()
+        {
+            let topic = r.sub.topic;
+            self.management.reload(r.transcript.room(), false).await?;
+            return Ok(self.apply_metadata(topic));
+        }
+        Ok(false)
+    }
+
     fn writable(&self) -> Result<&Transcript> {
         let r = self.room.as_ref().context("入室していません")?;
         ensure!(
-            self.lobby.is_some() || r.sub.rx.is_joined(),
+            !self.direct || r.sub.rx.is_joined(),
             "部屋に接続していません"
         );
         Ok(&r.transcript)
@@ -552,14 +762,42 @@ impl Session {
         match event {
             Event::Received(msg) => {
                 let t = seconds();
-                let Some((peer, topic, room, stamp)) = open_notice(&self.scope, &msg.content, t)
+                let Some((peer, topic, mut room, stamp, live)) =
+                    open_notice(&self.scope, &msg.content, t)
                 else {
                     return Ok(false);
                 };
                 if peer == self.key.public() || topic == p.sub.topic {
                     return Ok(false);
                 }
-                let changed = p.directory.observe(topic, room, peer, stamp, t);
+                let mut changed = false;
+                if room.owner.is_some() {
+                    if self.management.unavailable.is_some() {
+                        return Ok(false);
+                    }
+                    let Some(entry) = self.management.merge(topic, &room, None).await? else {
+                        return Ok(false);
+                    };
+                    let correct = entry.room.supersedes(&room);
+                    if entry.room.owner != room.owner {
+                        room.clone_from(&entry.room);
+                    }
+                    let closed = entry.room.closed();
+                    changed |= self.apply_metadata(topic);
+                    if correct
+                        && self
+                            .last_correction
+                            .is_none_or(|last| last.elapsed() >= Duration::from_secs(1))
+                    {
+                        self.last_correction = Some(time::Instant::now());
+                        self.publish_metadata(topic).await?;
+                    }
+                    if closed || !live {
+                        return Ok(changed);
+                    }
+                }
+                let p = self.lobby.as_mut().expect("directory");
+                changed |= p.directory.observe(topic, room, peer, stamp, t);
                 if let Some(r) = &self.room
                     && current == Some(topic)
                     && (!r.sub.rx.is_joined()
@@ -573,6 +811,7 @@ impl Session {
             }
             Event::NeighborUp(_) => {
                 self.announce().await?;
+                self.publish_batch().await?;
                 Ok(true)
             }
             Event::NeighborDown(_) => Ok(true),
@@ -645,8 +884,11 @@ impl Session {
     }
 
     async fn refresh(&mut self) -> Result<bool> {
-        let current = self.current();
         let mut changed = false;
+        for topic in self.management.refresh().await? {
+            changed |= self.apply_metadata(topic);
+        }
+        let current = self.current();
         if let Some(p) = &mut self.lobby {
             changed |= p.directory.expire(seconds(), current);
             for cached in &mut p.cache {
@@ -658,6 +900,7 @@ impl Session {
                 p.sub.tx.join_peers(vec![seed]).await?;
             }
             self.announce().await?;
+            self.publish_batch().await?;
         }
         if let Some(r) = &mut self.room {
             changed |= r.transcript.expire(now());
@@ -688,12 +931,11 @@ impl Session {
     ) -> Result<()> {
         let mut tick = time::interval_at(time::Instant::now() + REFRESH, REFRESH);
         tick.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
-        let hosted = self.seed.is_none();
+        let relay_events = endpoint.home_relay_status();
         let public = self.public_routes.is_some();
         let mut public_events =
             std::pin::pin!(public_lobby::events(endpoint, self.public_routes.clone()));
-        let mut relays =
-            stream::iter(hosted.then(|| endpoint.home_relay_status().stream())).flatten();
+        let mut relays = relay_events.stream();
         loop {
             // There is no forwarding task for a room: replacing its subscription drops
             // the old receiver (and any buffered events) before the next poll.
@@ -708,7 +950,7 @@ impl Session {
                         false
                     }
                 },
-                Some(statuses) = relays.next(), if hosted => {
+                Some(statuses) = relays.next() => {
                     let next = live_relay(&statuses);
                     if self.relay.as_ref() == next {
                         false

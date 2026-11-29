@@ -4,6 +4,7 @@ mod history;
 mod invite;
 #[path = "../../src/lobby_wire.rs"]
 mod lobby_wire;
+mod management;
 #[path = "../../src/protocol.rs"]
 mod protocol;
 #[path = "../../src/public_lobby.rs"]
@@ -148,6 +149,7 @@ enum Action {
     Enter(TopicId),
     Create(String, bool),
     ReloadHistory,
+    Manage(TopicId, Option<String>),
     Leave,
 }
 
@@ -219,6 +221,16 @@ impl Guest {
             return Err(js("不正な発言IDです"));
         }
         self.command(Action::Retract(id)).await
+    }
+
+    pub async fn rename_room(&self, id: String, name: String) -> Result<(), JsError> {
+        let topic = room_topic(&id).ok_or_else(|| js("部屋IDが不正です"))?;
+        self.command(Action::Manage(topic, Some(name))).await
+    }
+
+    pub async fn close_room(&self, id: String) -> Result<(), JsError> {
+        let topic = room_topic(&id).ok_or_else(|| js("部屋IDが不正です"))?;
+        self.command(Action::Manage(topic, None)).await
     }
 
     pub async fn close(&self) -> Result<(), JsError> {

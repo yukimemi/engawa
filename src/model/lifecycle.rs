@@ -88,7 +88,6 @@ impl Model {
         &mut self,
         id: &str,
         name: Option<&str>,
-        time: i64,
     ) -> Result<Vec<Cmd>> {
         // Read authority and advance from the latest revision under the same write lock.
         let tx = self
@@ -112,7 +111,7 @@ impl Model {
         )?;
         store(&tx, &room, None)?;
         tx.commit()?;
-        let mut cmds = self.show_metadata(&room, true, None, time)?;
+        let mut cmds = self.show_metadata(&room, true, None)?;
         cmds.push(Cmd::Metadata(room));
         Ok(cmds)
     }
@@ -122,7 +121,6 @@ impl Model {
         &mut self,
         incoming: Room,
         seen: Option<i64>,
-        time: i64,
     ) -> Result<Vec<Cmd>> {
         let tx = self
             .durable
@@ -154,7 +152,7 @@ impl Model {
             (incoming, false, false)
         };
         tx.commit()?;
-        let mut cmds = self.show_metadata(&room, owned, seen, time)?;
+        let mut cmds = self.show_metadata(&room, owned, seen)?;
         if correct && self.corrections_left > 0 {
             self.corrections_left -= 1;
             cmds.push(Cmd::Metadata(room));
@@ -167,7 +165,6 @@ impl Model {
         room: &Room,
         owned: bool,
         seen: Option<i64>,
-        time: i64,
     ) -> Result<Vec<Cmd>> {
         let joined = self.joined.as_mut().filter(|j| j.room.id == room.id);
         if room.closed() {
@@ -210,7 +207,7 @@ impl Model {
         Ok(vec![])
     }
 
-    pub(super) fn refresh_managed(&mut self, time: i64, cmds: &mut Vec<Cmd>) -> Result<()> {
+    pub(super) fn refresh_managed(&mut self, cmds: &mut Vec<Cmd>) -> Result<()> {
         // Other local sessions share this database, but are not necessarily gossip neighbors.
         let mut changed = Vec::new();
         {
@@ -230,7 +227,7 @@ impl Model {
             }
         }
         for (room, owned) in changed {
-            cmds.extend(self.show_metadata(&room, owned, None, time)?);
+            cmds.extend(self.show_metadata(&room, owned, None)?);
         }
         Ok(())
     }

@@ -50,6 +50,37 @@ impl Directory {
         Ok(&self.rooms.get(&topic).context("部屋が見つかりません")?.room)
     }
 
+    pub fn metadata(&mut self, topic: TopicId, room: &Room, pinned: bool) -> bool {
+        if room.closed() {
+            self.hints.remove(&topic);
+            return self.rooms.remove(&topic).is_some();
+        }
+        if let Some(listing) = self.rooms.get_mut(&topic) {
+            listing.pinned |= pinned;
+            if listing.room.name == room.name && listing.room.owner == room.owner {
+                return false;
+            }
+            listing.room.clone_from(room);
+            return true;
+        }
+        if !pinned || self.rooms.len() >= ROOMS {
+            return false;
+        }
+        self.rooms.insert(
+            topic,
+            Listing {
+                room: room.clone(),
+                pinned: true,
+                seen: None,
+            },
+        );
+        true
+    }
+
+    pub fn has_space(&self) -> bool {
+        self.rooms.len() < ROOMS || self.rooms.values().any(|l| !l.pinned)
+    }
+
     pub fn select(&mut self, topic: TopicId, room: &Room, now: u64) -> Result<()> {
         if !self.rooms.contains_key(&topic) && self.rooms.len() == ROOMS {
             let oldest = self

@@ -87,6 +87,7 @@
       <p id="policy" class="muted"></p>
       <p id="visibility" class="muted"></p>
       <p id="help">参加するまで接続しません。招待元がオンラインの間に参加できます。</p>
+      <p class="muted">旧形式の部屋は管理できません。招待の部屋名は発行時のものです。変更や閉鎖は対応する参加者との接続時に伝わり、オフライン端末にはすぐには届きません。</p>
       <div class="actions">
         <button id="join" class="primary" type="button" disabled>参加する</button>
         <button id="open-lobby" type="button" hidden>部屋一覧に参加する</button>
@@ -104,6 +105,7 @@
           <select id="history"><option value="off">その場だけ · 履歴なし</option><option value="on">履歴あり · 同期は直近7日・最大200件</option></select>
           <button class="primary" type="submit" disabled>作成して入室</button>
         </form>
+        <p class="muted">作成した部屋はこのブラウザーだけで改名・閉鎖できます。サイトデータを消すと管理鍵も失われます。</p>
       </details>
     </section>
     <section id="chat" hidden aria-labelledby="room-name">
@@ -111,6 +113,17 @@
       <h1 id="room-name" dir="auto" tabindex="-1"></h1>
       <p id="room-policy" class="muted"></p>
       <p id="live-exit-note" class="muted" hidden>同じ縁側で部屋を移っても、入室中に届いた発言はメモリーに残ります（最近の16部屋、各7日・200件まで）。不在中は受信せず、縁側の切断・切り替え・再読み込みで消えます。</p>
+      <button id="share-room" type="button" hidden>この部屋の招待リンクをコピー</button>
+      <input id="room-link" aria-label="部屋の招待リンク" readonly spellcheck="false" hidden>
+      <section id="room-management" aria-label="作成者の部屋管理" hidden>
+        <form id="rename-form" autocomplete="off">
+          <label for="rename-name">新しい部屋名（96バイト以内）</label>
+          <input id="rename-name" maxlength="96" required dir="auto">
+          <button id="rename-room" type="submit">部屋名を変更</button>
+        </form>
+        <button id="close-room" type="button">部屋を閉じる</button>
+        <p class="muted">閉鎖は取り消せません。参加者が保存した発言までは消えず、閉鎖を知らない端末や未対応の端末を強制的に退出させることはできません。</p>
+      </section>
       <h2 id="messages-title">この端末に届いた発言</h2>
       <ol id="messages" aria-label="発言一覧" tabindex="0"></ol>
       <p id="empty" class="muted">まだ発言は届いていません。</p>
@@ -131,6 +144,7 @@
         <div class="actions"><small id="size">0 / 1024 バイト</small><button id="send" type="submit" class="primary" disabled>送信</button></div>
       </form>
     </section>
+    <button id="closed-room-lobby" type="button" hidden>部屋一覧へ</button>
     <button id="retry" type="button" hidden>接続し直す</button>
     <section id="session-tools" aria-label="縁側の操作" hidden>
       <p id="host-note" class="muted" hidden>この端末がホストです。友だちを迎える間は、この縁側を開いたままにしてください。</p>

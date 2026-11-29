@@ -535,7 +535,6 @@ impl Model {
                 } else {
                     None
                 },
-                time,
             ),
             "join" => self.join(
                 self.listings
@@ -741,7 +740,7 @@ impl Model {
                     return Ok(vec![]);
                 }
                 if room.owner.is_some() {
-                    return self.receive_managed(room, Some(seen), time);
+                    return self.receive_managed(room, Some(seen));
                 }
                 if let Some(l) = self.listings.get_mut(&room.id) {
                     l.seen = l.seen.max(Some(seen));
@@ -760,7 +759,7 @@ impl Model {
             }
             Event::Metadata(room) => {
                 if room.owner.is_some() && self.scope.accepts(&room) {
-                    return self.receive_managed(room, None, time);
+                    return self.receive_managed(room, None);
                 }
             }
             Event::Ready(id) => {
@@ -866,7 +865,7 @@ impl Model {
             .query_row("PRAGMA data_version", [], |r| r.get(0))?;
         let profile_changed = self.version != version;
         if profile_changed {
-            self.refresh_managed(time, &mut updates)?;
+            self.refresh_managed(&mut updates)?;
         }
         self.version = version;
         let current = self.joined.as_ref().map(|j| &j.room.id);

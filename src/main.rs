@@ -262,8 +262,8 @@ async fn worker(
                     }
                     if let Some(error) = failure { state["status"] = json!(error); }
                     Ok(state)
-                } else if !online && matches!(job.op.as_str(), "rename" | "close") {
-                    model.action(&job.op, job.data).map(|_| Value::Null)
+                } else if !online && matches!(op.as_str(), "rename" | "close") {
+                    model.action(&op, data).map(|_| Value::Null)
                 } else if !online || pending.len() > 2048 {
                     Err(anyhow::anyhow!("network unavailable or busy"))
                 } else {

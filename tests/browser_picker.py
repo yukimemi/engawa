@@ -106,6 +106,7 @@ def run(base):
         assert set(fields) == {'v', 'kind', 'peer', 'relay', 'veranda', 'key'} and fields['v'] == ['2']
 
         enter(home, 'もくもく')
+        expect(home.locator('#room-management')).to_be_hidden()
         draft, incoming = 'まだ送らない下書き', 'スマホから庭へ'
         home.locator('#draft').fill(draft)
         open_picker(home)
@@ -235,11 +236,23 @@ def run(base):
         expect(home.locator('#directory')).to_be_visible()
         enter(home, '雑談')
         expect(home.locator('#messages')).to_contain_text(retained)
+        back.click()
+        home.locator('#directory details > summary').click()
+        empty_room = '発言のない部屋'
+        home.locator('#name').fill(empty_room)
+        home.locator('#history').select_option('off')
+        home.locator('#create button').click()
+        expect(home.locator('#room-management')).to_be_visible()
+        home.locator('#share-room').click()
+        original_direct = home.locator('#room-link').input_value()
+        initial_room = parse_qs(urlsplit(original_direct).fragment)
+        assert initial_room['v'] == ['4'] and initial_room['history'] == ['0']
 
         friend.goto('about:blank')
         open_picker(home)
         host_warning(home, row(home, '海の縁側').locator('[data-action=open]').click, accept=True)
         expect(home.locator('#directory')).to_be_visible(timeout=60000)
+        expect(home.locator('#rooms button').filter(has_text=empty_room)).to_have_count(0)
         enter(home, '雑談')
         expect(home.locator('#messages')).not_to_contain_text(archive)
         expect(home.locator('#messages li')).to_have_count(0)
@@ -254,6 +267,33 @@ def run(base):
         enter(home, 'もくもく')
         expect(home.locator('#messages li')).to_have_count(0)
         home.locator('#back-to-lobby').click()
+        enter(home, empty_room)
+        expect(home.locator('#room-management')).to_be_visible()
+        expect(home.locator('#empty')).to_be_visible()
+        home.locator('#rename-name').fill('再開した部屋')
+        home.locator('#rename-room').click()
+        expect(home.locator('#room-name')).to_have_text('#再開した部屋')
+        home.locator('#share-room').click()
+        revised_room = parse_qs(urlsplit(home.locator('#room-link').input_value()).fragment)
+        assert revised_room['room'] == initial_room['room'] and revised_room['owner'] != initial_room['owner']
+        # Same site's room key, fresh guest endpoint, no veranda host seed.
+        second_tab = home.context.new_page()
+        try:
+            second_tab.goto(original_direct)
+            second_tab.locator('#join').click()
+            expect(second_tab.locator('#room-name')).to_have_text('#再開した部屋', timeout=60000)
+            expect(second_tab.locator('#host-note')).to_be_hidden()
+            expect(second_tab.locator('#room-management')).to_be_visible()
+            second_tab.once('dialog', lambda d: d.accept())
+            second_tab.locator('#close-room').click()
+            expect(second_tab.locator('#chat')).to_be_hidden()
+            expect(home.locator('#directory')).to_be_visible(timeout=60000)
+            expect(home.locator(f'#rooms [data-id="{initial_room["room"][0]}"]')).to_have_count(0)
+            second_tab.reload()
+            second_tab.locator('#join').click()
+            expect(second_tab.locator('#error')).to_contain_text('閉じられて', timeout=60000)
+        finally:
+            second_tab.close()
         enter(home, '雑談')
         archived_row = home.locator('#messages li').filter(has_text=archive)
         expect(archived_row).to_be_visible()

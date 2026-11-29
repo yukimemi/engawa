@@ -122,18 +122,24 @@ function parseInviteUrl(url) {
   if (!hash) throw new Error(invalid);
   if (hash.length > 2048 || url.search || url.username || url.password) throw new Error(invalid);
   const params = new URLSearchParams(hash.slice(1)), version = params.get('v');
-  if (version !== '1' && version !== '2') throw new Error(invalid);
+  if (!['1', '2', '3', '4'].includes(version)) throw new Error(invalid);
+  const managed = version === '3' || version === '4', privateScope = version === '2' || version === '4';
   const lobby = params.get('kind') === 'lobby';
+  if (managed && lobby) throw new Error(invalid);
   const keys = lobby ? ['v', 'kind', 'peer', 'relay'] : ['v', 'room', 'name', 'history', 'peer', 'relay'];
-  if (version === '2') keys.push('veranda', 'key');
+  if (privateScope) keys.push('veranda', 'key');
+  if (managed) keys.push('owner');
   if ([...params].length !== keys.length || keys.some(key => !params.has(key))) throw new Error(invalid);
   const route = {v: Number(version), peer: params.get('peer'), relay: params.get('relay')};
-  if (version === '2') {
+  if (privateScope) {
     route.veranda = params.get('veranda');
     route.key = params.get('key');
   }
   if (lobby) return {...route, kind: 'lobby'};
   if (!['0', '1'].includes(params.get('history'))) throw new Error(invalid);
+  if (managed) {
+    try { route.owner = JSON.parse(params.get('owner')); } catch { throw new Error(invalid); }
+  }
   return {...route, room: params.get('room'), name: params.get('name'), history: params.get('history') === '1'};
 }
 
@@ -160,8 +166,8 @@ function policy(history, archive) {
 function controls() {
   const s = session, ready = !!s?.guest && s.ready;
   const lobby = s ? s.mode === 'lobby' : invite?.data?.kind === 'lobby';
-  const inRoom = !!s?.guest && (!lobby || !!s.room);
-  const room = lobby ? s?.rooms.find(r => r.id === s.room) : invite?.data;
+  const room = s?.currentRoom;
+  const inRoom = !!s?.guest && !!room;
   const display = verandaName();
   const directory = !!s?.guest && lobby && !s.room;
   const enteringChat = inRoom && $('chat').hidden, enteringDirectory = directory && $('directory').hidden;
@@ -169,6 +175,15 @@ function controls() {
   $('connection').hidden = !invite?.external || !!s;
   label($('room-name'), room?.name ? '#' + room.name : '部屋');
   label($('room-policy'), room ? policy(room.history, s?.archive) : '');
+  $('room-management').hidden = !inRoom || !s.canManage;
+  $('rename-room').disabled = !!s?.busy || !$('rename-name').value.trim();
+  $('close-room').disabled = !!s?.busy;
+  $('share-room').hidden = !inRoom || !s.relay;
+  if (!$('room-link').hidden && $('room-link').value !== directLink()) {
+    $('room-link').hidden = true;
+    $('room-link').value = '';
+  }
+  $('closed-room-lobby').hidden = !(s?.guest && !lobby && !room);
   $('session-tools').hidden = !s;
   $('host-note').hidden = !s || !invite?.hostSeed;
   $('save-veranda').hidden = !(ready && invite.id !== publicVeranda.id && (invite.external || invite.forgotten) && !invite.hostSeed);
@@ -225,6 +240,7 @@ function stop() {
   $('rooms').replaceChildren();
   label($('veranda-notice'), '');
   $('create').reset();
+  $('rename-form').reset();
   $('create').closest('details').open = false;
   $('messages').replaceChildren();
   $('session-menu').open = false;
@@ -271,8 +287,8 @@ function cleanBase() {
 
 function checkedInvite(module, data) {
   const {v, peer, relay, veranda, key} = data;
-  const route = {v, kind: 'lobby', peer, relay};
-  if (v === 2) Object.assign(route, {veranda, key});
+  const route = {v: veranda === undefined ? 1 : 2, kind: 'lobby', peer, relay};
+  if (v === 2 || v === 4) Object.assign(route, {veranda, key});
   const direct = data.kind === 'lobby' ? null : JSON.stringify(data);
   const lobby = JSON.stringify(direct ? route : data);
   try {
@@ -602,6 +618,15 @@ async function connect(mode, release) {
         controls();
         return;
       }
+      const active = snapshot.currentRoom;
+      if (s.currentRoom?.id !== active?.id) {
+        $('draft').value = '';
+        $('rename-form').reset();
+      }
+      s.currentRoom = active;
+      s.canManage = snapshot.canManage;
+      s.endpoint = snapshot.endpoint;
+      s.relay = snapshot.relay;
       if (Array.isArray(snapshot.rooms)) {
         s.mode = 'lobby';
         if (s.room !== snapshot.room) $('draft').value = '';
@@ -680,6 +705,41 @@ function shareRoute() {
 function inviteLink(route) {
   return cleanBase() + '#' + new URLSearchParams(route);
 }
+
+function directLink() {
+  const s = session, room = s?.currentRoom;
+  if (!s?.guest || !room || !s.relay) return '';
+  const route = invite.builtin ? s.publicInvite : invite.route;
+  if (!route) return '';
+  const fields = {v: room.owner ? route.v + 2 : route.v, room: room.id, name: room.name,
+    history: room.history ? 1 : 0, peer: s.endpoint, relay: s.relay};
+  if (route.v === 2) Object.assign(fields, {key: route.key, veranda: route.veranda});
+  if (s.mode === 'direct' && !room.owner) Object.assign(fields, {peer: route.peer, relay: route.relay});
+  if (room.owner) fields.owner = JSON.stringify(room.owner);
+  return inviteLink(fields);
+}
+
+$('share-room').onclick = async () => {
+  const link = directLink();
+  if (!link) return;
+  $('room-link').hidden = false;
+  $('room-link').value = link;
+  try { await navigator.clipboard.writeText(link); }
+  catch { if (directLink() === link) { $('room-link').focus(); $('room-link').select(); } }
+};
+$('closed-room-lobby').onclick = () => connect('lobby');
+$('rename-name').oninput = controls;
+$('rename-form').onsubmit = event => {
+  event.preventDefault();
+  const id = session?.currentRoom?.id, name = $('rename-name').value.trim();
+  if (id && name && session.canManage) mutate(s => s.guest.rename_room(id, name), () => $('rename-form').reset(), false);
+};
+$('close-room').onclick = () => {
+  const room = session?.currentRoom;
+  if (room && session.canManage && window.confirm(`「${room.name}」を閉じますか？ 元に戻せません。すでに届いた発言は削除されません。`)) {
+    mutate(s => s.guest.close_room(room.id), undefined, false);
+  }
+};
 
 $('share-veranda').onclick = async () => {
   const s = session;

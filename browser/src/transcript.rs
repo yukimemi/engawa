@@ -101,6 +101,11 @@ impl Transcript {
         self.history
     }
 
+    pub fn update_room(&mut self, room: &Room) {
+        debug_assert_eq!(self.room.id, room.id);
+        self.room.clone_from(room);
+    }
+
     pub fn resume(&mut self, now: i64) {
         self.since = now;
         self.last_offer = None;
