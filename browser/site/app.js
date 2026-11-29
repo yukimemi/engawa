@@ -153,7 +153,7 @@ function controls() {
   $('retry').hidden = s ? !s.guest || s.connected : !retryMode;
   label($('retry'), (s?.mode || retryMode) === 'lobby' ? '縁側に接続し直す' : '部屋に接続し直す');
   const live = inRoom && room?.history === false;
-  label($('back-to-lobby'), split ? '退室' : live ? '退室して部屋一覧へ' : '← 部屋一覧');
+  label($('back-to-lobby'), split ? (live ? '退室して選択を解除' : '選択を解除') : live ? '退室して部屋一覧へ' : '← 部屋一覧');
   $('live-exit-note').hidden = !live;
   $('back-to-lobby').disabled = !!s?.busy;
   $('directory').hidden = !directory;
@@ -174,7 +174,10 @@ function controls() {
       (document.activeElement === document.body || focused?.closest('[hidden]'))) {
     $(revealChat ? 'room-name' : 'directory-title').focus();
   }
-  if (enteringChat) $('messages').scrollTop = $('messages').scrollHeight;
+  if (inRoom && (enteringChat || s.scrollEnd)) {
+    $('messages').scrollTop = $('messages').scrollHeight;
+    s.scrollEnd = false;
+  }
 }
 
 wide.addEventListener('change', controls);
@@ -578,7 +581,10 @@ async function connect(mode, release) {
       s.publicInvite = snapshot.publicInvite;
       const changedRoom = isLobby && s.room !== snapshot.room;
       if (isLobby) {
-        if (changedRoom) $('draft').value = '';
+        if (changedRoom) {
+          $('draft').value = '';
+          s.scrollEnd = true;
+        }
         s.room = snapshot.room;
         s.rooms = snapshot.rooms;
         renderRooms(s.rooms);
@@ -586,7 +592,6 @@ async function connect(mode, release) {
       label($('status'), snapshot.status);
       renderMessages(snapshot.messages);
       controls();
-      if (changedRoom) $('messages').scrollTop = $('messages').scrollHeight;
     });
     const guest = await s.start;
     if (session !== s) return;
