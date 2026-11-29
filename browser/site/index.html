@@ -41,6 +41,18 @@
     input, select { width: 100%; min-height: 44px; padding: .45rem; margin: .2rem 0 .65rem; }
     #trip { width: auto; min-height: auto; margin: 0 .45rem 0 0; } #messages small, #posting-as { overflow-wrap: anywhere; }
     .mine { margin-inline-start: .5rem; padding: .1rem .45rem; border-radius: .4rem; background: var(--accent); color: var(--on-accent); font-size: .75rem; }
+    #rooms button[aria-current="true"] { border-color: var(--accent); box-shadow: inset .25rem 0 var(--accent); background: color-mix(in srgb, var(--accent) 16%, var(--panel)); }
+    body.split { max-width: 100rem; }
+    .split #room-layout { display: grid; grid-template-columns: clamp(16rem, 26vw, 22rem) minmax(0, 1fr); gap: 1rem; align-items: stretch; }
+    .split #directory, .split #chat, .split #room-prompt { min-width: 0; height: max(32rem, calc(100dvh - 11rem)); margin-bottom: 0; }
+    .split #directory { overflow: auto; }
+    .split #chat { display: flex; flex-direction: column; gap: .25rem; overflow: auto; }
+    .split #chat > * { flex-shrink: 0; }
+    .split #messages { flex: 1 1 auto; min-height: 5rem; max-height: none; }
+    .split #back-to-lobby { align-self: start; }
+    .split #draft { max-height: 25dvh; }
+    .split #room-prompt { display: grid; place-content: center; text-align: center; }
+    .split #room-layout { margin-bottom: 1rem; }
   </style>
 </head>
 <body>
@@ -96,6 +108,7 @@
         <button id="open-lobby" type="button" hidden data-ja="部屋一覧に参加する">Open the room list</button>
       </div>
     </section>
+    <div id="room-layout">
     <section id="directory" hidden aria-labelledby="directory-title">
       <h1 id="directory-title" tabindex="-1" data-ja="部屋一覧">Rooms</h1>
       <p class="muted" data-ja="履歴の設定を確認してから入室してください。最近の活動がない部屋にも、最初のひとりとして入れます。">Check the history policy before entering. You can be the first to enter a room with no recent activity.</p>

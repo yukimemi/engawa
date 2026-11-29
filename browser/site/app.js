@@ -20,6 +20,7 @@ let viewUrl = location.href, routeRequest = 0;
 let pickerRevision = 0, pickerBusy = false, pendingClose;
 const identityKey = 'engawa.posting-identity.v1';
 let postingHandle = '', postingTrip = false;
+const wide = matchMedia('(min-width: 48rem)');
 
 $('language').value = language;
 function changeLanguage(value) {
@@ -197,7 +198,9 @@ function controls() {
   const room = s?.currentRoom;
   const inRoom = !!s?.guest && !!room;
   const display = verandaName();
-  const directory = !!s?.guest && lobby && !s.room;
+  const split = wide.matches && !!s?.guest && lobby;
+  const directory = !!s?.guest && lobby && (split || !s.room);
+  const focused = document.activeElement;
   const enteringChat = inRoom && $('chat').hidden, enteringDirectory = directory && $('directory').hidden;
   label($('veranda-name'), invite ? display : msg('choose'));
   $('connection').hidden = !invite?.external || !!s;
@@ -234,18 +237,34 @@ function controls() {
   $('live-exit-note').hidden = !live;
   $('back-to-lobby').disabled = !!s?.busy;
   $('directory').hidden = !directory;
-  const browsing = ready && lobby && !s.room && !s.busy;
-  for (const b of $('rooms').querySelectorAll('button')) b.disabled = !browsing;
+  const browsing = ready && lobby && (split || !s.room) && !s.busy;
+  for (const b of $('rooms').querySelectorAll('button')) {
+    const current = b.dataset.roomId === s?.room;
+    if (current) b.setAttribute('aria-current', 'true');
+    else b.removeAttribute('aria-current');
+    b.disabled = !browsing;
+  }
   $('create').querySelector('button').disabled = !browsing || !$('name').value.trim();
   $('chat').hidden = !inRoom;
   const text = $('draft').value, length = utf8.encode(text).length;
   label($('size'), msg('bytes', length));
   $('send').disabled = !inRoom || !ready || s.busy || !text.trim() || length > 1024;
   for (const b of $('messages').querySelectorAll('.retract:not([hidden])')) b.disabled = !inRoom || !ready || s.busy;
-  if ((enteringChat || enteringDirectory) && !dialog.open &&
-      (document.activeElement === document.body || document.activeElement?.closest('[hidden]'))) {
-    $(enteringChat ? 'room-name' : 'directory-title').focus();
+  if (!dialog.open && (revealChat || revealDirectory) &&
+      (document.activeElement === document.body || focused?.closest('[hidden]'))) {
+    $(revealChat ? 'room-name' : 'directory-title').focus();
   }
+  if (inRoom && (enteringChat || s.scrollEnd)) {
+    $('messages').scrollTop = $('messages').scrollHeight;
+    s.scrollEnd = false;
+  }
+}
+
+wide.addEventListener('change', controls);
+
+function confirmRoomChange() {
+  return session?.rooms.find(r => r.id === session.room)?.history !== false ||
+    confirm('退室すると、ここに届いた発言は読み返せません。移動しますか？');
 }
 
 function stop() {
@@ -580,7 +599,11 @@ function renderRooms(records) {
       const title = document.createElement('strong'); title.dir = 'auto';
       b.append(title, document.createElement('small')); row.append(b);
       const owner = session;
-      b.onclick = () => { if (owner === session && row.isConnected) mutate(s => s.guest.enter(r.id)); };
+      b.onclick = () => {
+        if (owner === session && row.isConnected && !b.disabled && r.id !== session.room && confirmRoomChange()) {
+          mutate(s => s.guest.enter(r.id));
+        }
+      };
     }
     nodes.delete(r.id);
     const b = row.firstElementChild;
@@ -799,7 +822,7 @@ $('name').oninput = controls;
 $('create').onsubmit = e => {
   e.preventDefault();
   const name = $('name').value.trim(), history = $('history').value === 'on';
-  if (!name) return;
+  if (!name || $('create').querySelector('button').disabled || !confirmRoomChange()) return;
   mutate(s => s.guest.create(name, history), () => { $('create').reset(); $('create').closest('details').open = false; });
 };
 $('draft').oninput = controls;
