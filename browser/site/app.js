@@ -17,6 +17,7 @@ let viewUrl = location.href, routeRequest = 0;
 let pickerRevision = 0, pickerBusy = false, pendingClose;
 const identityKey = 'engawa.posting-identity.v1';
 let postingHandle = '', postingTrip = false;
+const wide = matchMedia('(min-width: 48rem)');
 
 function label(node, value) {
   if (node.textContent !== value) node.textContent = value;
@@ -122,8 +123,14 @@ function controls() {
   const inRoom = !!s?.guest && (!lobby || !!s.room);
   const room = lobby ? s?.rooms.find(r => r.id === s.room) : invite?.data;
   const display = verandaName();
-  const directory = !!s?.guest && lobby && !s.room;
+  const split = wide.matches && !!s?.guest && lobby;
+  const directory = !!s?.guest && lobby && (split || !s.room);
+  const focused = document.activeElement;
   const enteringChat = inRoom && $('chat').hidden, enteringDirectory = directory && $('directory').hidden;
+  const revealChat = inRoom && (enteringChat || (focused?.closest('#directory') && !directory));
+  const revealDirectory = directory && (enteringDirectory || (focused?.closest('#chat') && !inRoom));
+  document.body.classList.toggle('split', split);
+  $('room-prompt').hidden = !split || inRoom;
   label($('veranda-name'), invite ? display : '縁側を選ぶ');
   $('connection').hidden = !invite?.external || !!s;
   label($('room-name'), room?.name ? '#' + room.name : '部屋');
@@ -146,22 +153,38 @@ function controls() {
   $('retry').hidden = s ? !s.guest || s.connected : !retryMode;
   label($('retry'), (s?.mode || retryMode) === 'lobby' ? '縁側に接続し直す' : '部屋に接続し直す');
   const live = inRoom && room?.history === false;
-  label($('back-to-lobby'), live ? '退室して部屋一覧へ' : '← 部屋一覧');
+  label($('back-to-lobby'), split ? (live ? '退室して選択を解除' : '選択を解除') : live ? '退室して部屋一覧へ' : '← 部屋一覧');
   $('live-exit-note').hidden = !live;
   $('back-to-lobby').disabled = !!s?.busy;
   $('directory').hidden = !directory;
-  const browsing = ready && lobby && !s.room && !s.busy;
-  for (const b of $('rooms').querySelectorAll('button')) b.disabled = !browsing;
+  const browsing = ready && lobby && (split || !s.room) && !s.busy;
+  for (const b of $('rooms').querySelectorAll('button')) {
+    const current = b.dataset.roomId === s?.room;
+    if (current) b.setAttribute('aria-current', 'true');
+    else b.removeAttribute('aria-current');
+    b.disabled = !browsing;
+  }
   $('create').querySelector('button').disabled = !browsing || !$('name').value.trim();
   $('chat').hidden = !inRoom;
   const text = $('draft').value, length = utf8.encode(text).length;
   label($('size'), `${length} / 1024 バイト`);
   $('send').disabled = !inRoom || !ready || s.busy || !text.trim() || length > 1024;
   for (const b of $('messages').querySelectorAll('.retract:not([hidden])')) b.disabled = !inRoom || !ready || s.busy;
-  if ((enteringChat || enteringDirectory) && !dialog.open &&
-      (document.activeElement === document.body || document.activeElement?.closest('[hidden]'))) {
-    $(enteringChat ? 'room-name' : 'directory-title').focus();
+  if (!dialog.open && (revealChat || revealDirectory) &&
+      (document.activeElement === document.body || focused?.closest('[hidden]'))) {
+    $(revealChat ? 'room-name' : 'directory-title').focus();
   }
+  if (inRoom && (enteringChat || s.scrollEnd)) {
+    $('messages').scrollTop = $('messages').scrollHeight;
+    s.scrollEnd = false;
+  }
+}
+
+wide.addEventListener('change', controls);
+
+function confirmRoomChange() {
+  return session?.rooms.find(r => r.id === session.room)?.history !== false ||
+    confirm('退室すると、ここに届いた発言は読み返せません。移動しますか？');
 }
 
 function stop() {
@@ -495,7 +518,11 @@ function renderRooms(records) {
       const title = document.createElement('strong'); title.dir = 'auto';
       b.append(title, document.createElement('small')); row.append(b);
       const owner = session;
-      b.onclick = () => { if (owner === session && row.isConnected) mutate(s => s.guest.enter(r.id)); };
+      b.onclick = () => {
+        if (owner === session && row.isConnected && !b.disabled && r.id !== session.room && confirmRoomChange()) {
+          mutate(s => s.guest.enter(r.id));
+        }
+      };
     }
     nodes.delete(r.id);
     const b = row.firstElementChild;
@@ -552,8 +579,12 @@ async function connect(mode, release) {
       s.connected = snapshot.connected;
       s.ready = source.builtin ? snapshot.ready : snapshot.connected;
       s.publicInvite = snapshot.publicInvite;
+      const changedRoom = isLobby && s.room !== snapshot.room;
       if (isLobby) {
-        if (s.room !== snapshot.room) $('draft').value = '';
+        if (changedRoom) {
+          $('draft').value = '';
+          s.scrollEnd = true;
+        }
         s.room = snapshot.room;
         s.rooms = snapshot.rooms;
         renderRooms(s.rooms);
@@ -663,7 +694,7 @@ $('name').oninput = controls;
 $('create').onsubmit = e => {
   e.preventDefault();
   const name = $('name').value.trim(), history = $('history').value === 'on';
-  if (!name) return;
+  if (!name || $('create').querySelector('button').disabled || !confirmRoomChange()) return;
   mutate(s => s.guest.create(name, history), () => { $('create').reset(); $('create').closest('details').open = false; });
 };
 $('draft').oninput = controls;
