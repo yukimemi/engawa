@@ -44,7 +44,7 @@ def disconnect(page):
     assert not urlsplit(page.url).fragment
 
 
-def check_retention(writer, reader, lobby_url):
+def check_retention(writer, reader, lobby_url, phone_label):
     def reconnect(page):
         disconnect(page)
         page.goto('about:blank')  # Drop the Wasm instance; keep only the browser profile.
@@ -73,6 +73,16 @@ def check_retention(writer, reader, lobby_url):
     for page in (reader, writer):
         for text in ('A wrote this alone', 'B wrote while A was away'):
             expect(page.get_by_text(text, exact=True)).to_have_count(1, timeout=60000)
+    post(writer, 'Same trip after restart in another room')
+    synced = reader.locator('#messages li').filter(has_text='Same trip after restart in another room')
+    expect(synced.locator('small')).to_have_text(phone_label, timeout=30000)
+    writer.locator('#identity-settings > summary').click()
+    writer.locator('#handle').fill('つばめ')
+    writer.locator('#trip').uncheck()
+    writer.locator('#save-identity').click()
+    post(writer, 'Just a name')
+    expect(reader.locator('#messages li').filter(has_text='Just a name').locator('small')).to_have_text('つばめ', timeout=30000)
+    expect(synced.locator('small')).to_have_text(phone_label)
     owned.locator('.retract').click()
     expect(reader.get_by_text('A wrote this alone', exact=True)).to_have_count(0, timeout=30000)
     reconnect(writer)
@@ -91,7 +101,7 @@ def check_retention(writer, reader, lobby_url):
     reader.locator('#back-to-lobby').click()
 
 
-def check_lobby(engine, host, guest, room_url, lobby_url, desktop_room):
+def check_lobby(engine, host, guest, room_url, lobby_url, desktop_room, phone_label):
     back = guest.locator('#back-to-lobby')
     expect(back).to_have_text('← 部屋一覧')
     back.click()
@@ -107,7 +117,7 @@ def check_lobby(engine, host, guest, room_url, lobby_url, desktop_room):
         expect(other.locator('#invite-target')).to_contain_text(desktop_room)
         other.locator('#open-lobby').click()
         expect(other.locator('#directory')).to_be_visible(timeout=60000)
-        check_retention(guest, other, lobby_url)
+        check_retention(guest, other, lobby_url, phone_label)
         # Create the room on a phone: its advertised endpoint is not the inviting PC.
         phone_room = 'from-phone-' + secrets.token_hex(5)
         if not guest.locator('#name').is_visible():
@@ -190,6 +200,8 @@ def smoke(binary, relay, base=None, private=False):
             key = tomllib.loads(conf.read_text(encoding='utf-8'))['veranda']['key']
         else:
             conf.touch()
+        with conf.open('a', encoding='utf-8') as f:
+            f.write('\n[identity]\nname = "ゆき"\ntrip = true\n')
         node = subprocess.Popen([str(binary.resolve()), '--config', str(conf), '--data-dir', profile, 'serve', '--stdio'],
                                 env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         stack.callback(stop_node, node)
@@ -246,12 +258,26 @@ def smoke(binary, relay, base=None, private=False):
         remote = host.locator('#messages li').filter(has_text='こんにちは from the phone')
         expect(remote).to_be_visible(timeout=20000)
         expect(remote.locator('.retract')).to_be_hidden()
+        expect(remote.locator('small')).to_have_text('名無しさん')
+        native = guest.locator('#messages li').filter(has_text='Before the phone joined').locator('small')
+        trip = re.compile(r'^ゆき ◆[0-9a-f]{16}$')
+        expect(native).to_have_text(trip)
+        native_label = native.inner_text()
+        guest.locator('#identity-settings > summary').click()
+        guest.locator('#handle').fill('ゆき')
+        guest.locator('#trip').check()
+        guest.locator('#save-identity').click()
+        guest.locator('#draft').fill('Same handle, another device')
+        guest.locator('#send').click()
+        phone = host.locator('#messages li').filter(has_text='Same handle, another device').locator('small')
+        expect(phone).to_have_text(trip, timeout=30000)
+        assert phone.inner_text() != native_label
         host.locator('#draft').fill('Hello from the desktop')
         host.locator('#compose button').click()
         expect(guest.locator('#messages')).to_contain_text('Hello from the desktop', timeout=20000)
         guest.locator('#messages li').filter(has_text='こんにちは from the phone').locator('.retract').click()
         expect(remote).to_have_count(0, timeout=20000)
-        check_lobby(engine, host, guest, invite, lobby_url, name)
+        check_lobby(engine, host, guest, invite, lobby_url, name, phone.inner_text())
         assert not any(urlsplit(url).netloc == urlsplit(session['url']).netloc for url in requests)
         if private:
             assert all(key not in u.split('#')[0] for u in requests)

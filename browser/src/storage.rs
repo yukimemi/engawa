@@ -1,4 +1,5 @@
 use anyhow::{Context, Result, anyhow, ensure};
+use ed25519_dalek::SigningKey;
 use js_sys::{Array, Uint8Array};
 use wasm_bindgen::prelude::*;
 
@@ -36,6 +37,8 @@ extern "C" {
 
 #[wasm_bindgen(module = "/src/storage.js")]
 extern "C" {
+    #[wasm_bindgen(catch, js_name = loadTripKey)]
+    async fn load_trip_key(veranda: &str) -> Result<Uint8Array, JsValue>;
     #[wasm_bindgen(catch, js_name = loadRoom)]
     async fn load_room(room: &str, oldest: f64) -> Result<Outcome, JsValue>;
     #[wasm_bindgen(catch, js_name = putRecord)]
@@ -57,6 +60,14 @@ fn storage_error(error: JsValue) -> anyhow::Error {
         .or_else(|| error.as_string())
         .unwrap_or_else(|| "IndexedDB の操作に失敗しました".into());
     anyhow!(message)
+}
+
+pub async fn trip_key(veranda: &str) -> Result<SigningKey> {
+    let bytes = load_trip_key(veranda).await.map_err(storage_error)?;
+    let mut seed = [0; 32];
+    ensure!(bytes.length() == 32, "保存したトリップ鍵が不正です");
+    bytes.copy_to(&mut seed);
+    Ok(SigningKey::from_bytes(&seed))
 }
 
 fn floor(outcome: &Outcome, now: i64) -> Result<Option<Position>> {

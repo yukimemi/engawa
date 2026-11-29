@@ -42,6 +42,20 @@ Favorites appear first in declaration order, even if no one is online. They do n
 
 `--data-dir` takes precedence over `ENGAWA_DATA_DIR`, which takes precedence over `data_dir` in TOML. `ENGAWA_INVITE_BASE` overrides `invite_base`; setting `ENGAWA_NO_AUTOUPDATE` disables background updates regardless of `auto_update`. Explicit `self-update` is independent of the chat configuration.
 
+### Handles and trip marks
+
+By default posts are **名無しさん** (anonymous). To use a fixed handle in the desktop dashboard or Neovim, add this to `config.toml` and restart the session:
+
+```toml
+[identity]
+name = "ゆき"
+trip = true  # optional; omit for a name without a mark
+```
+
+In the standalone browser, open the name settings in a room and save a handle; clear it to return to anonymous posting. Settings affect new posts, not old ones. A plain name is not unique. With the optional `◆` mark, peers verify a signature from your local veranda-specific key. The mark is stable across rooms and restarts in the same profile, but is different in another veranda or browser profile. Reusing a distinctive name can still link you across verandas. Clearing profile data loses the key; the invitation does not contain it. Handles are sent with posts, not with presence announcements. Older clients can still exchange anonymous posts, but cannot display the new named posts.
+
+**Desktop upgrade and downgrade (v0.6.0):** Stop all older Engawa processes, including editor sessions, and back up the profile directory before upgrading. v0.6.0 can read existing anonymous history, but once a named post is sent or received in a retained room, v0.5.0 cannot read that room's history database records and may fail to enter or refresh the entire room, including anonymous posts. Even a client with no `[identity]` configured can save named posts from other peers. Do not share a data directory between v0.6.0 and older desktop versions, across either public or private verandas. To downgrade, stop v0.6.0 and use a separate data directory or restore the pre-upgrade backup into a separate directory; also remove `[identity]` from the older client's configuration. Keep the upgraded profile intact for use with v0.6.0 or later. Anonymous wire compatibility does not imply shared-storage compatibility.
+
 ### Your own veranda
 
 With no `[veranda]` section, you join **みんなの縁側**, the public lobby. To start a separate, invitation-only space, create a **new** config file in a private directory:
@@ -79,7 +93,7 @@ Room listings come from signed gossip announcements, not a central directory. To
 
 For invitation-free discovery, the public browser entry and desktop's default public node use [Nostr ephemeral events](https://github.com/nostr-protocol/nips/blob/master/01.md) as a meeting point. Native peers also retain Mainline DHT discovery. The Nostr relays see public session endpoint IDs, iroh relay addresses, freshness timestamps, proofs, and normal connection metadata such as IP addresses. They do **not** carry the list of rooms, chat messages, history, private veranda names, or membership keys. Engawa rejects stale announcements; ephemeral delivery does not guarantee a third party never records them. Joining a private veranda does not use this meeting point. If discovery relays are unreachable, finding new peers may fail; existing invitations still work independently.
 
-In a retained room, the guest stores its room-specific signing key and recent signed posts in this browser's IndexedDB. Rejoining from the same browser profile and site restores the conversation, including the ability to withdraw your own saved posts. Clearing the site's data also clears those local copies and keys. Private browsing or browser storage eviction can remove them sooner. Live-only rooms never write their posts or keys to IndexedDB.
+In a retained room, the guest stores its room-specific signing key and recent signed posts in this browser's IndexedDB. Rejoining from the same browser profile and site restores the conversation, including the ability to withdraw your own saved posts. Clearing the site's data also clears those local copies and keys. Private browsing or browser storage eviction can remove them sooner. Live-only rooms never write their posts or room keys to IndexedDB. An opt-in trip key belongs to the veranda, independently of any room's history setting.
 
 ### Host the static invite page
 

@@ -833,6 +833,7 @@ dependencies = [
  "futures-util",
  "getrandom 0.3.4",
  "hex",
+ "icu_properties",
  "iroh",
  "iroh-gossip",
  "js-sys",

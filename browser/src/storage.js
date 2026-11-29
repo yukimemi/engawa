@@ -53,16 +53,13 @@ function erase(index, range, on, done) {
   });
 }
 
-async function transaction(oldest, work) {
+async function transaction(stores, work) {
   const db = await connect();
   return new Promise((resolve, reject) => {
-    const tx = db.transaction(['keys', 'records', 'floors'], 'readwrite');
-    const keys = tx.objectStore('keys');
-    const records = tx.objectStore('records');
-    const floors = tx.objectStore('floors');
+    const tx = db.transaction(stores, 'readwrite');
     let result, failure;
     tx.oncomplete = () => resolve(result);
-    tx.onabort = () => reject(failure ?? tx.error ?? new Error('履歴の保存処理が中断されました'));
+    tx.onabort = () => reject(failure ?? tx.error ?? new Error('保存処理が中断されました'));
     // Queue dependent requests directly in success events, while the transaction is active.
     const on = (request, next) => {
       request.onsuccess = () => {
@@ -74,12 +71,40 @@ async function transaction(oldest, work) {
         }
       };
     };
+    work(tx, on, value => { result = value; });
+  });
+}
+
+function historyTransaction(oldest, work) {
+  return transaction(['keys', 'records', 'floors'], (tx, on, finish) => {
+    const records = tx.objectStore('records');
+    const floors = tx.objectStore('floors');
     const expired = IDBKeyRange.upperBound(oldest);
     erase(records.index('stamp'), expired, on, () => {
       erase(floors.index('stamp'), expired, on, () => {
-        work(keys, records, floors, on, value => { result = value; });
+        work(tx.objectStore('keys'), records, floors, on, finish);
       });
     });
+  });
+}
+
+function getOrCreateKey(keys, id, on, next) {
+  on(keys.get(id), key => {
+    if (key === undefined) {
+      key = crypto.getRandomValues(new Uint8Array(32));
+      keys.add(key, id);
+    } else if (!(key instanceof Uint8Array) || key.length !== 32) {
+      throw new Error('保存した署名鍵が不正です');
+    }
+    next(key);
+  });
+}
+
+export function loadTripKey(veranda) {
+  // Room withdrawal keys have string IDs. An array ID cannot alias one, even
+  // when posting in live rooms, where we must never open a history transaction.
+  return transaction(['keys'], (tx, on, finish) => {
+    getOrCreateKey(tx.objectStore('keys'), ['trip', veranda], on, finish);
   });
 }
 
@@ -88,14 +113,8 @@ function encodeFloor(floor) {
 }
 
 export function loadRoom(room, oldest) {
-  return transaction(oldest, (keys, records, floors, on, finish) => {
-    on(keys.get(room), key => {
-      if (key === undefined) {
-        key = crypto.getRandomValues(new Uint8Array(32));
-        keys.add(key, room);
-      } else if (!(key instanceof Uint8Array) || key.length !== 32) {
-        throw new Error('保存した部屋の署名鍵が不正です');
-      }
+  return historyTransaction(oldest, (keys, records, floors, on, finish) => {
+    getOrCreateKey(keys, room, on, key => {
       on(floors.get(room), floor => {
         on(records.getAll(prefix([room])), rows => {
           finish({ key, floor: encodeFloor(floor), records: rows.map(row => row.wire) });
@@ -130,7 +149,7 @@ function trim(records, floors, on, room, dead, limit, done) {
 }
 
 export function putRecord(room, id, stamp, withdrawn, wire, oldest, limit) {
-  return transaction(oldest, (keys, records, floors, on, finish) => {
+  return historyTransaction(oldest, (keys, records, floors, on, finish) => {
     on(keys.getKey(room), key => {
       if (key === undefined) throw new Error('保存した部屋の署名鍵が見つかりません');
       on(floors.get(room), floor => {

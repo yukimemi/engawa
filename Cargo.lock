@@ -1301,7 +1301,7 @@ dependencies = [
 
 [[package]]
 name = "engawa-chat"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -1315,6 +1315,7 @@ dependencies = [
  "futures-util",
  "getrandom 0.3.4",
  "hex",
+ "icu_properties",
  "iroh",
  "iroh-gossip",
  "kaishin",
