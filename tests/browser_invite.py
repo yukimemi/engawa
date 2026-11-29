@@ -15,7 +15,8 @@ import secrets
 import subprocess
 import tempfile
 import threading
-from urllib.parse import parse_qs, urlsplit
+import tomllib
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 from playwright.sync_api import expect, sync_playwright
 
@@ -124,7 +125,40 @@ def check_lobby(engine, host, guest, lobby_url, desktop_room):
         other.close()
 
 
-def smoke(binary, relay, base=None):
+def check_private_invite(engine, invite, lobby_url, key, name):
+    # A copied endpoint/room ID without the correct key cannot be used as a room invite.
+    probe = engine.new_page()
+    try:
+        for malformed in (invite.replace('#', '?key=not-a-real-secret#', 1),
+                          invite.replace('v=2', 'v=1', 1)):
+            probe.goto(malformed)
+            expect(probe.locator('#error')).to_be_visible(timeout=30000)
+            expect(probe.locator('#join')).to_be_disabled()
+            assert key not in probe.locator('body').inner_text()
+        for wrong in (secrets.token_hex(32), None):
+            fields = {k: v[0] for k, v in parse_qs(urlsplit(invite).fragment).items()}
+            if wrong is None:
+                fields.pop('key')
+                fields.pop('veranda')
+                fields['v'] = '1'
+            else:
+                fields['key'] = wrong
+            probe.goto(invite.split('#')[0] + '#' + urlencode(fields))
+            expect(probe.locator('#error')).to_be_visible(timeout=30000)
+            expect(probe.locator('#join')).to_be_disabled()
+        # With a different valid key and the right sign/endpoint, even the lobby
+        # bootstrap fails: no private room list or history is available.
+        probe.goto(lobby_url.replace(key, secrets.token_hex(32)))
+        probe.locator('#join').click()
+        expect(probe.locator('#retry')).to_be_visible(timeout=55000)
+        expect(probe.locator('#directory')).to_be_hidden()
+        expect(probe.locator('#messages li')).to_have_count(0)
+        expect(probe.locator('#veranda-name')).to_contain_text(name)
+    finally:
+        probe.close()
+
+
+def smoke(binary, relay, base=None, private=False):
     with ExitStack() as stack:
         if not base:
             site = Path(__file__).resolve().parents[1] / 'target/invite-site'
@@ -138,7 +172,15 @@ def smoke(binary, relay, base=None):
         env = {**os.environ, 'ENGAWA_INVITE_BASE': base, 'ENGAWA_INVITE_RELAY': relay, 'ENGAWA_NO_AUTOUPDATE': '1'}
         env.pop('ENGAWA_PEER', None)
         profile = stack.enter_context(tempfile.TemporaryDirectory())
-        node = subprocess.Popen([str(binary.resolve()), '--data-dir', profile, 'serve', '--stdio'],
+        conf = Path(profile) / 'engawa.toml'
+        key = None
+        veranda = 'テストさん家の縁側'
+        if private:
+            subprocess.run([str(binary.resolve()), 'veranda', 'new', veranda, '--out', str(conf)], check=True)
+            key = tomllib.loads(conf.read_text(encoding='utf-8'))['veranda']['key']
+        else:
+            conf.touch()
+        node = subprocess.Popen([str(binary.resolve()), '--config', str(conf), '--data-dir', profile, 'serve', '--stdio'],
                                 env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         stack.callback(stop_node, node)
         session = json.loads(node.stdout.readline())
@@ -159,7 +201,11 @@ def smoke(binary, relay, base=None):
         expect(field).to_have_value(invite_pattern, timeout=60000)
         lobby_url = field.input_value()
         fields = parse_qs(urlsplit(lobby_url).fragment)
-        assert set(fields) == {'v', 'kind', 'peer', 'relay'} and fields['kind'] == ['lobby']
+        expected = {'v', 'kind', 'peer', 'relay'}
+        if private:
+            expected.update({'key', 'veranda'})
+            assert fields['key'] == [key] and fields['veranda'] == [veranda]
+        assert set(fields) == expected and fields['kind'] == ['lobby'] and fields['v'] == ['2' if private else '1']
         assert lobby_url.startswith(base + '#') and session['token'] not in lobby_url
         host.locator('#create').locator('..').locator('summary').click()
         name = 'phone-' + secrets.token_hex(6)
@@ -172,6 +218,8 @@ def smoke(binary, relay, base=None):
         expect(host.locator('#invite-link')).to_have_value(invite_pattern, timeout=60000)
         invite = host.locator('#invite-link').input_value()
         assert invite.startswith(base + '#') and session['token'] not in invite
+        if private:
+            check_private_invite(engine, invite, lobby_url, key, veranda)
         guest.goto(invite)
         expect(guest.locator('#room-name')).to_contain_text(name, timeout=30000)
         guest.locator('#join').click()
@@ -190,6 +238,8 @@ def smoke(binary, relay, base=None):
             guest.locator('#leave').click()
             check_lobby(engine, host, guest, lobby_url, name)
             assert not any(urlsplit(url).netloc == urlsplit(session['url']).netloc for url in requests)
+            if private:
+                assert all(key not in u.split('#')[0] for u in requests)
         except Exception:
             print('Guest page:', guest.locator('body').inner_text(), flush=True)
             raise
@@ -201,5 +251,6 @@ if __name__ == '__main__':
     parser.add_argument('binary', type=Path)
     parser.add_argument('--relay', default='https://aps1-1.relay.n0.iroh.link/')
     parser.add_argument('--site', help='Test an already-deployed invite site instead of the local bundle')
+    parser.add_argument('--private', action='store_true', help='Use a new private veranda and test membership isolation')
     args = parser.parse_args()
-    smoke(args.binary, args.relay, args.site)
+    smoke(args.binary, args.relay, args.site, args.private)

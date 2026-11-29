@@ -12,6 +12,7 @@ use crate::protocol::{
     Body, DEFAULTS, FRAME, PAGE, POSTS, PRESENCE, Packet, ROOMS, Record, Room, SKEW, WEEK, digest,
     is_hex,
 };
+use crate::scope::Scope;
 
 fn now() -> i64 {
     SystemTime::now()
@@ -23,6 +24,7 @@ fn now() -> i64 {
 struct Listing {
     room: Room,
     pinned: bool,
+    favorite: bool,
     seen: Option<i64>,
 }
 
@@ -85,11 +87,14 @@ struct Joined {
 }
 
 pub struct Model {
+    scope: Scope,
+    veranda_name: Option<String>,
     durable: Connection,
     // A separate memory-only database never opens the profile file, journal or temporary files.
     volatile: Connection,
     session: [u8; 32],
     listings: BTreeMap<String, Listing>,
+    favorites: Vec<String>,
     joined: Option<Joined>,
     invite_endpoint: Option<(String, String)>,
     status: String,
@@ -97,7 +102,20 @@ pub struct Model {
 }
 
 impl Model {
-    pub fn open(dir: &Path) -> Result<Self> {
+    pub fn open(
+        dir: &Path,
+        favorites: Vec<Room>,
+        scope: Scope,
+        veranda_name: Option<String>,
+    ) -> Result<Self> {
+        // Leave the existing public profile in place. A private profile is keyed by the
+        // opaque scope ID, never by the bearer secret or the changeable display name.
+        let private_dir = scope.scope_id().map(|id| dir.join("verandas").join(id));
+        ensure!(
+            private_dir.is_some() == veranda_name.is_some(),
+            "private verandas require both a name and a key"
+        );
+        let dir = private_dir.as_deref().unwrap_or(dir);
         std::fs::create_dir_all(dir)?;
         let db = Connection::open(dir.join("history.sqlite3"))?;
         setup(&db)?;
@@ -116,16 +134,35 @@ impl Model {
         getrandom::fill(&mut session)?;
         let mut listings = BTreeMap::new();
         for (name, _, history) in DEFAULTS {
-            let room = Room::new(name, history)?;
+            let room = scope.room(name, history)?;
             listings.insert(
                 room.id.clone(),
                 Listing {
                     room,
                     pinned: true,
+                    favorite: false,
                     seen: None,
                 },
             );
         }
+        let mut favorite_ids = Vec::with_capacity(favorites.len());
+        for room in favorites {
+            let room = scope.room(&room.name, room.history)?;
+            let listing = listings.entry(room.id.clone()).or_insert_with(|| Listing {
+                room,
+                pinned: true,
+                seen: None,
+                favorite: false,
+            });
+            if !listing.favorite {
+                favorite_ids.push(listing.room.id.clone());
+                listing.favorite = true;
+            }
+        }
+        ensure!(
+            listings.len() <= ROOMS,
+            "too many configured favorite rooms"
+        );
         {
             let mut rows =
                 db.prepare("SELECT id,name FROM rooms ORDER BY touched DESC LIMIT ?1")?;
@@ -137,12 +174,16 @@ impl Model {
                 })
             })? {
                 let room = row?;
-                if room.consistent() {
+                if listings.len() >= ROOMS {
+                    break;
+                }
+                if scope.accepts(&room) && !listings.contains_key(&room.id) {
                     listings.insert(
                         room.id.clone(),
                         Listing {
                             room,
                             pinned: true,
+                            favorite: false,
                             seen: None,
                         },
                     );
@@ -151,10 +192,13 @@ impl Model {
         }
         let version = db.query_row("PRAGMA data_version", [], |r| r.get(0))?;
         Ok(Self {
+            scope,
+            veranda_name,
             durable: db,
             volatile,
             session,
             listings,
+            favorites: favorite_ids,
             joined: None,
             invite_endpoint: None,
             status: "ロビーで参加者を探しています".into(),
@@ -165,7 +209,8 @@ impl Model {
     pub fn state(&self) -> Value {
         let time = now();
         let current = self.joined.as_ref().map(|j| &j.room.id);
-        let rooms: Vec<_> = self.listings.values().map(|r| json!({
+        let favorites = self.favorites.iter().map(|id| &self.listings[id]);
+        let rooms: Vec<_> = favorites.chain(self.listings.values().filter(|r| !r.favorite)).map(|r| json!({
             "id": r.room.id, "name": r.room.name, "history": r.room.history,
             "active": Some(&r.room.id) == current || r.seen.is_some_and(|s| s > time - PRESENCE)
         })).collect();
@@ -176,23 +221,32 @@ impl Model {
             .filter(|m| m.stamp > time - WEEK)
             .map(|m| json!({"id": m.id, "text": m.text, "mine": m.mine, "author": m.author}))
             .collect();
-        let invite = self
-            .joined
-            .as_ref()
-            .filter(|j| j.subscribed)
-            .zip(self.invite_endpoint.as_ref())
-            .map(|(j, (peer, relay))| {
-                json!({
-                    "v": 1, "room": j.room.id, "name": j.room.name, "history": j.room.history,
-                    "peer": peer, "relay": relay,
-                })
-            });
-        let lobby_invite = self
-            .invite_endpoint
-            .as_ref()
-            .map(|(peer, relay)| json!({"v": 1, "kind": "lobby", "peer": peer, "relay": relay}));
+        let (invite, lobby_invite) = self.invites();
         json!({"rooms": rooms, "room": current, "messages": messages, "status": self.status,
-            "invite": invite, "lobby_invite": lobby_invite})
+            "veranda": self.veranda_name, "invite": invite, "lobby_invite": lobby_invite})
+    }
+
+    fn invites(&self) -> (Value, Value) {
+        let Some((peer, relay)) = &self.invite_endpoint else {
+            return (Value::Null, Value::Null);
+        };
+        let mut base = match self.scope.key_hex() {
+            Some(key) => json!({
+                "v": 2, "peer": peer, "relay": relay, "veranda": self.veranda_name, "key": key,
+            }),
+            None => json!({"v": 1, "peer": peer, "relay": relay}),
+        };
+        let room = if let Some(j) = self.joined.as_ref().filter(|j| j.subscribed) {
+            let mut invite = base.clone();
+            invite["room"] = j.room.id.as_str().into();
+            invite["name"] = j.room.name.as_str().into();
+            invite["history"] = j.room.history.into();
+            invite
+        } else {
+            Value::Null
+        };
+        base["kind"] = "lobby".into();
+        (room, base)
     }
 
     fn db(&self, history: bool) -> &Connection {
@@ -287,6 +341,7 @@ impl Model {
             .or_insert_with(|| Listing {
                 room: room.clone(),
                 pinned: false,
+                favorite: false,
                 seen: None,
             });
         listing.pinned |= room.history;
@@ -299,7 +354,7 @@ impl Model {
         let time = now();
         match op {
             "rooms" => self.join(
-                Room::new(
+                self.scope.room(
                     field(&data, "name")?.trim().trim_start_matches('#').trim(),
                     data["history"]
                         .as_bool()
@@ -478,7 +533,7 @@ impl Model {
             Event::Lobby(room, stamp) => {
                 // Presence ages from the origin's signed time, not when a relay forwarded it.
                 let seen = ((stamp as i64) * 1000).min(time);
-                if seen <= time - PRESENCE {
+                if seen <= time - PRESENCE || !self.scope.accepts(&room) {
                     return Ok(vec![]);
                 }
                 if let Some(l) = self.listings.get_mut(&room.id) {
@@ -489,6 +544,7 @@ impl Model {
                         Listing {
                             room,
                             pinned: false,
+                            favorite: false,
                             seen: Some(seen),
                         },
                     );

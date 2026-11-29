@@ -15,13 +15,55 @@ Select a room in the dashboard, or create one and choose whether it keeps histor
 
 Engawa uses [kaishin](https://github.com/yukimemi/kaishin) to check for a binary update in the background when you open the dashboard or start an editor session. Checks are throttled to once per day. Updates do not interrupt chat; the new executable takes effect on the next launch. Run `engawa self-update` to update immediately without a prompt, or `engawa self-update --check` to check only. Set `ENGAWA_NO_AUTOUPDATE=1` to disable background updates. Mobile guests load the deployed web client instead; they do not install a CLI.
 
+### Desktop configuration
+
+The CLI, desktop web dashboard, and Neovim use the same optional TOML configuration. Place `config.toml` in `$XDG_CONFIG_HOME/engawa` if that variable is an absolute path. Otherwise the default is `%APPDATA%/engawa` on Windows, `~/Library/Application Support/engawa` on macOS, or `~/.config/engawa` on Linux. Engawa never searches the current project for a config. Without a file, existing defaults apply.
+
+```toml
+auto_update = true
+# data_dir = "profiles/personal"  # relative to the config directory
+# invite_base = "https://yukimemi.github.io/engawa/"
+
+[vars]
+work_room = "Rust"
+
+[[favorites]]
+name = "{{ vars.work_room }}"
+history = true
+
+[[favorites]]
+name = "もくもく"
+history = false
+```
+
+Favorites appear first in declaration order, even if no one is online. They do not join or advertise a room. The same name with a different history policy is a separate room; duplicate favorites appear only once. Mobile guests do not receive the host's preferences.
+
+[`teravars`](https://github.com/yukimemi/teravars) loads `config.toml`, then alphabetical `config.*.toml` overlays, then `config.local.toml`. Standard template helpers, `[vars]`, and relative `include = ["common.toml"]` are supported; shell execution is not enabled. `engawa --config <file-or-directory> web` or `ENGAWA_CONFIG` selects a different config. An explicit file loads just that file and its includes.
+
+`--data-dir` takes precedence over `ENGAWA_DATA_DIR`, which takes precedence over `data_dir` in TOML. `ENGAWA_INVITE_BASE` overrides `invite_base`; setting `ENGAWA_NO_AUTOUPDATE` disables background updates regardless of `auto_update`. Explicit `self-update` is independent of the chat configuration.
+
+### Your own veranda
+
+With no `[veranda]` section, you join **みんなの縁側**, the public lobby. To start a separate, invitation-only space, create a **new** config file in a private directory:
+
+```sh
+engawa veranda new "yukimemi さん家の縁側" --out my-veranda.toml
+engawa --config my-veranda.toml web
+```
+
+The file contains a `[veranda]` name and a randomly generated 32-byte key. `--out` refuses to overwrite an existing file; without it the command prints the secret configuration to stdout. Do not commit the file. To use it with Neovim, set `ENGAWA_CONFIG` before starting the editor. Another native peer can use the same configuration. Renaming the veranda does not change its membership; using a different key creates a different veranda and history.
+
+Share the dashboard's invitation via a private channel. The **whole link is a bearer key**, even for a direct room invitation: anyone who receives or forwards it can access that veranda's lobby and rooms. The name is a sign, not a verified owner identity. Public and private rooms with the same name have separate IDs and history. To stop using a leaked key, generate a new one and redistribute it; there is no per-person revocation, and already received copies cannot be erased.
+
+The invitation's `#` fragment is consumed by the browser, not sent to the static site's HTTP server. It is still visible to anyone with the URL, browser history, clipboard, or access to the hosting page's scripts. Private gossip payloads are authenticated and encrypted with keys derived from the veranda secret. This does not hide the existence or IP addresses of peers from the underlying network, nor encrypt history at rest.
+
 ### Invite someone on a phone
 
 The desktop dashboard offers two links. **Invite to lobby** works even when the desktop has not joined a room. **Invite to room** opens one particular room. Share the link from the dashboard, not the address bar. No CLI, VPN, or shared Wi-Fi is required on the phone.
 
-Open a lobby invitation and tap to connect. The phone joins the public lobby through the inviting peer and lists built-in rooms and recently announced rooms. Choose a room after checking its history policy, or create one. Return to the lobby to switch rooms without a page reload. This does not move anyone on the desktop. From a direct room invitation, you can also choose the lobby instead.
+Open a lobby invitation and tap to connect. The phone joins the invited veranda through the inviting peer and lists built-in rooms and recently announced rooms. Choose a room after checking its history policy, or create one. Return to the lobby to switch rooms without a page reload. This does not move anyone on the desktop. From a direct room invitation, you can also choose the lobby instead.
 
-The phone runs its own iroh endpoint and signs its own posts; it never receives your local API token. Links carry the bootstrap endpoint and relay, not a private access key or a global list of users. Keep the inviting PC online for the initial connection. A direct room invite also needs a peer in that room. The static site's address alone cannot discover the lobby.
+The phone runs its own iroh endpoint and signs its own posts; it never receives your local API token. Both link types carry a bootstrap endpoint and relay; only private invitations also contain a veranda membership key. Keep the inviting PC online for the initial connection. A direct room invite also needs a peer in that room. The static site's address alone cannot discover the lobby.
 
 Room listings come from signed gossip announcements, not a central directory. To reach a participant on another relay, the mobile lobby can use iroh's public address lookup for an endpoint ID and relay address. Room names, policies, and chat messages are not published to that lookup service.
 
@@ -56,7 +98,7 @@ The default profile lives under `engawa` in your OS's local application data dir
 
 Engawa discovers lobby peers through the Mainline DHT with `distributed-topic-tracker`, connects over iroh, and uses `iroh-gossip` for room announcements and messages. Chat logs are not published to the DHT. Networks that block UDP may prevent public peer discovery.
 
-No account or real name is required. Rooms are public: participants can read and record their contents. Encrypted transport does **not** hide your IP address from a direct peer, and the local database is not encrypted.
+No account or real name is required. Anyone in a veranda can read and record the rooms they join. Encrypted transport does **not** hide your IP address from a direct peer, and the local database is not encrypted.
 
 ## Connect another editor
 

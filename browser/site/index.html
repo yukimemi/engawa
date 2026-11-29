@@ -13,6 +13,7 @@
     * { box-sizing: border-box; } [hidden] { display: none !important; }
     body { margin: auto; max-width: 43rem; padding: 1rem max(1rem, env(safe-area-inset-right)) max(1rem, env(safe-area-inset-bottom)) max(1rem, env(safe-area-inset-left)); background: var(--paper); color: var(--ink); }
     header { display: flex; align-items: center; gap: .8rem; margin: .5rem 0 1.2rem; }
+    #veranda-name { min-width: 0; overflow-wrap: anywhere; }
     section { border: 1px solid var(--line); border-radius: 1rem; padding: clamp(1rem, 4vw, 1.5rem); margin-bottom: 1rem; background: var(--panel); }
     h1, h2, p { margin: 0 0 .65rem; } h1 { font-size: 1.45rem; overflow-wrap: anywhere; } h2 { font-size: 1.05rem; }
     .kicker { font: 700 .8rem/1.5 monospace; letter-spacing: .12em; color: var(--accent); }
@@ -28,12 +29,13 @@
   </style>
 </head>
 <body>
-  <header><img src="./assets/logo.svg" width="165" height="44" alt="Engawa"><span>縁側</span></header>
+  <header><img src="./assets/logo.svg" width="165" height="44" alt="Engawa"><span id="veranda-name" dir="auto">縁側</span></header>
   <main>
     <section aria-labelledby="room-name">
       <p class="kicker" lang="en">ENGAWA / INVITATION</p>
       <h1 id="room-name" dir="auto">engawa への招待</h1>
       <p id="policy" class="muted"></p>
+      <p id="visibility" class="muted"></p>
       <p id="help" hidden>参加すると、このブラウザーが独立した参加者として中継サーバーにつながります。アプリのインストールは不要です。</p>
       <p id="host-note" class="muted" hidden></p>
       <p id="status" role="status">招待リンクを確認しています…</p>
@@ -50,7 +52,7 @@
     <section id="directory" hidden aria-labelledby="directory-title">
       <h2 id="directory-title">公開の部屋</h2>
       <p class="muted">履歴の設定を確認してから入室してください。最近の活動がない部屋にも、最初のひとりとして入れます。</p>
-      <ul id="rooms" aria-label="公開の部屋一覧"></ul>
+      <ul id="rooms" aria-labelledby="directory-title"></ul>
       <p id="no-rooms" class="muted">部屋を探しています。</p>
       <details><summary>部屋を作る</summary>
         <form id="create" autocomplete="off">
@@ -72,7 +74,7 @@
       </form>
     </section>
   </main>
-  <footer>履歴ありの部屋は、同じブラウザーで入り直すと履歴を読み戻せます。履歴なしの部屋は端末に保存しません。部屋は公開です。投稿を取り消しても、他の人が保存したコピーまでは消せません。</footer>
+  <footer>履歴ありの部屋は、同じブラウザーで入り直すと履歴を読み戻せます。履歴なしの部屋は端末に保存しません。投稿を取り消しても、他の人が保存したコピーまでは消せません。</footer>
   <script type="module" src="./app.js"></script>
 </body>
 </html>

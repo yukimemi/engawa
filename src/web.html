@@ -22,10 +22,10 @@
   </style>
 </head>
 <body>
-  <header><img src="/assets/logo.svg" width="165" height="44" alt="Engawa"><span>縁側</span><span id="status" role="status">接続中…</span></header>
+  <header><img src="/assets/logo.svg" width="165" height="44" alt="Engawa"><span id="veranda-name" dir="auto">縁側</span><span id="status" role="status">接続中…</span></header>
   <main>
     <aside class="panel" aria-label="ロビー">
-      <p class="kicker" lang="en">LOBBY</p><h2>公開の部屋</h2>
+      <p class="kicker" lang="en">LOBBY</p><h2 id="directory-title">部屋一覧</h2>
       <p class="muted">履歴の設定を見て、入る部屋を選んでください。</p>
       <ul id="rooms" class="rooms"></ul><p id="no-rooms" class="muted">部屋を探しています。</p>
       <details><summary>部屋を作る</summary>
@@ -37,6 +37,7 @@
       </details>
       <details id="lobby-invite-details"><summary>ロビーに招待する</summary>
         <p>この PC で engawa を起動したまま、スマートフォンにリンクを送ってください。相手は自分で部屋を選べます。この PC で同じ部屋に入る必要はありません。</p>
+        <p class="invite-warning" hidden>受け取った人は、この縁側全体への招待を転送できます。信頼できる相手にだけ送ってください。</p>
         <p id="lobby-invite-unavailable" class="muted">接続先を確認中です。ロビーの招待リンクはまだ使えません。</p>
         <div id="lobby-invite-controls" hidden>
           <label for="lobby-invite-url">ロビーへのリンク</label><input id="lobby-invite-url" type="text" inputmode="url" readonly dir="ltr" spellcheck="false">
@@ -48,12 +49,13 @@
     </aside>
     <div>
       <p id="error" role="alert" hidden></p>
-      <section id="welcome" class="panel welcome"><p class="kicker" lang="en">ENGAWA / LOBBY</p><h1>作業の合間に、縁側へ。</h1><p>部屋を選ぶと、そこに居合わせた人と話せます。</p><p class="muted">誰もいないときは、あなたが最初のひとりです。</p></section>
+      <section id="welcome" class="panel welcome"><p class="kicker" lang="en">ENGAWA / LOBBY</p><h1 id="welcome-title">作業の合間に、縁側へ。</h1><p>部屋を選ぶと、そこに居合わせた人と話せます。</p><p class="muted">誰もいないときは、あなたが最初のひとりです。</p></section>
       <section id="chat" class="panel" hidden aria-labelledby="title">
         <div class="room-head"><div><p class="kicker" lang="en">ENGAWA / ROOM</p><h1 id="title"></h1></div><button id="leave" type="button">退室</button></div>
         <p id="description" class="muted"></p>
         <details><summary>この部屋に招待する</summary>
           <p>この PC で部屋を開いたまま、相手のスマートフォンにリンクを送ってください。相手はブラウザーから参加できます。</p>
+          <p class="invite-warning" hidden>この部屋だけの招待ではありません。リンクを知る人は縁側全体に入れて、さらに転送もできます。</p>
           <p id="invite-unavailable" class="muted">接続先を確認中です。招待リンクはまだ使えません。</p>
           <div id="invite-controls" hidden>
             <label for="invite-link">参加者用のリンク</label><input id="invite-link" type="text" inputmode="url" readonly dir="ltr" spellcheck="false">
@@ -70,7 +72,7 @@
       </section>
     </div>
   </main>
-  <footer>部屋は公開です。その場だけの部屋や取り消した発言でも、相手のコピーやスクリーンショットまでは消せません。</footer>
+  <footer><span id="visibility"></span> その場だけの部屋や取り消した発言でも、相手のコピーやスクリーンショットまでは消せません。</footer>
   <script>
     'use strict';
     let token = new URLSearchParams(location.hash.slice(1)).get('token');
@@ -85,14 +87,20 @@
     let room = null, reading = false, writing = false, version = 0, synced = false;
     function error(message) { label($('error'), message); $('error').hidden = !message; }
     function inviteUrl(state, i, fields) {
-      if (!i || i.v !== 1 || typeof i.peer !== 'string' || !/^[a-f0-9]{64}$/.test(i.peer)) return '';
+      if (!i || typeof i.peer !== 'string' || !/^[a-f0-9]{64}$/.test(i.peer)) return '';
+      const privateInvite = typeof state.veranda === 'string' && state.veranda.length > 0;
+      if (privateInvite) {
+        if (i.v !== 2 || i.veranda !== state.veranda || typeof i.key !== 'string' || !/^[a-f0-9]{64}$/.test(i.key)) return '';
+      } else if (i.v !== 1 || 'veranda' in i || 'key' in i) return '';
       try {
         const relay = new URL(i.relay);
         if (relay.protocol !== 'https:' || relay.username || relay.password || relay.search || relay.hash) return '';
         const url = new URL(state.invite_base ?? 'https://yukimemi.github.io/engawa/');
         const local = url.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
         if ((!local && url.protocol !== 'https:') || url.username || url.password || url.search || url.hash) return '';
-        url.hash = new URLSearchParams({v: '1', ...fields, peer: i.peer, relay: i.relay});
+        const fragment = new URLSearchParams({v: String(i.v), ...fields, peer: i.peer, relay: i.relay});
+        if (privateInvite) { fragment.set('veranda', i.veranda); fragment.set('key', i.key); }
+        url.hash = fragment.toString();
         return url.href;
       } catch { return ''; }
     }
@@ -131,7 +139,7 @@
       };
     }
     const setInvite = inviteControls('invite', 'invite-link', () => $('title').textContent);
-    const setLobbyInvite = inviteControls('lobby-invite', 'lobby-invite-url', () => '公開ロビー');
+    const setLobbyInvite = inviteControls('lobby-invite', 'lobby-invite-url', () => $('veranda-name').textContent);
     async function api(op, body) {
       const options = { method: body ? 'POST' : 'GET', headers: { Authorization: 'Bearer ' + token }, cache: 'no-store', credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer' };
       if (!body) options.signal = AbortSignal.timeout(6000);
@@ -174,6 +182,11 @@
       if (changed) $('draft').value = '';
       room = state.room;
       label($('status'), state.status);
+      label($('veranda-name'), state.veranda ?? 'みんなの縁側');
+      label($('welcome-title'), state.veranda ?? '作業の合間に、縁側へ。');
+      label($('directory-title'), state.veranda ? 'うちの縁側の部屋' : '公開の部屋');
+      label($('visibility'), state.veranda ? 'この縁側は招待制です。' : 'みんなの縁側の部屋は公開です。');
+      for (const note of document.querySelectorAll('.invite-warning')) note.hidden = !state.veranda;
       reconcile($('rooms'), state.rooms, roomRow, (li, r) => {
         const b = li.firstElementChild;
         label(b.children[0], '#' + r.name); label(b.children[1], policy(r.history) + (r.active ? ' · 最近活動あり' : ''));
