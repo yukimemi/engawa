@@ -29,6 +29,9 @@ def run():
         loc('#new-veranda button[type=submit]').click()
         directory, chat, prompt = map(loc, ('#directory', '#chat', '#room-prompt'))
         expect(prompt).to_be_visible()
+        expect(prompt.get_by_role('heading')).to_have_text('Choose a room')
+        loc('#language').select_option('ja')
+        expect(prompt.get_by_role('heading')).to_have_text('部屋を選んでください')
         expect(chat).to_be_hidden()
 
         def side_by_side(right):

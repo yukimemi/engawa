@@ -202,6 +202,10 @@ function controls() {
   const directory = !!s?.guest && lobby && (split || !s.room);
   const focused = document.activeElement;
   const enteringChat = inRoom && $('chat').hidden, enteringDirectory = directory && $('directory').hidden;
+  const revealChat = inRoom && (enteringChat || (focused?.closest('#directory') && !directory));
+  const revealDirectory = directory && (enteringDirectory || (focused?.closest('#chat') && !inRoom));
+  document.body.classList.toggle('split', split);
+  $('room-prompt').hidden = !split || inRoom;
   label($('veranda-name'), invite ? display : msg('choose'));
   $('connection').hidden = !invite?.external || !!s;
   label($('room-name'), room?.name ? '#' + room.name : msg('room'));
@@ -233,7 +237,7 @@ function controls() {
   $('retry').hidden = s ? !s.guest || s.connected : !retryMode;
   label($('retry'), msg((s?.mode || retryMode) === 'lobby' ? 'retryVeranda' : 'retryRoom'));
   const live = inRoom && room?.history === false;
-  label($('back-to-lobby'), msg(live ? 'leaveRoom' : 'backRooms'));
+  label($('back-to-lobby'), msg(split ? (live ? 'leaveDeselect' : 'deselect') : (live ? 'leaveRoom' : 'backRooms')));
   $('live-exit-note').hidden = !live;
   $('back-to-lobby').disabled = !!s?.busy;
   $('directory').hidden = !directory;
@@ -264,7 +268,7 @@ wide.addEventListener('change', controls);
 
 function confirmRoomChange() {
   return session?.rooms.find(r => r.id === session.room)?.history !== false ||
-    confirm('退室すると、ここに届いた発言は読み返せません。移動しますか？');
+    confirm(msg('switchLiveRoom'));
 }
 
 function stop() {
@@ -673,6 +677,7 @@ async function connect(mode, release) {
       if (s.currentRoom?.id !== active?.id) {
         $('draft').value = '';
         $('rename-form').reset();
+        s.scrollEnd = true;
       }
       s.currentRoom = active;
       s.canManage = snapshot.canManage;
@@ -680,7 +685,6 @@ async function connect(mode, release) {
       s.relay = snapshot.relay;
       if (Array.isArray(snapshot.rooms)) {
         s.mode = 'lobby';
-        if (s.room !== snapshot.room) $('draft').value = '';
         s.room = snapshot.room;
         s.rooms = snapshot.rooms;
         renderRooms(s.rooms);
