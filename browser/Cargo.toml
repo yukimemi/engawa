@@ -18,7 +18,7 @@ chacha20poly1305 = { version = "0.11.0", default-features = false }
 ed25519-dalek = "3"
 futures-lite = "2.6.1"
 futures-util = "0.3.34"
-getrandom = { version = "0.3", features = ["std", "wasm_js"] }
+getrandom = { version = "0.4.3", features = ["std", "wasm_js"] }
 hex = "0.4.3"
 icu_properties = "2.4.0"
 iroh = { version = "1.5", default-features = false, features = ["tls-ring"] }
@@ -28,8 +28,8 @@ n0-future = "0.3.2"
 nostr-sdk = "0.45.7"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
-tokio = { version = "1", features = ["macros", "sync"] }
-tokio-util = "0.7"
+tokio = { version = "1.54.1", features = ["macros", "sync"] }
+tokio-util = "0.7.20"
 url = "2"
 wasm-bindgen = "=0.2.130"
 wasm-bindgen-futures = "0.4"
