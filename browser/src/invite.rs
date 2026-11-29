@@ -3,7 +3,7 @@ use iroh::{EndpointAddr, EndpointId, RelayUrl, SecretKey};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::{
-    protocol::{Room, is_hex, public_relay},
+    protocol::{Room, RoomOwner, is_hex, public_relay},
     scope::{Scope, valid_veranda_name},
 };
 
@@ -85,6 +85,8 @@ struct Fields<'a> {
     name: Option<String>,
     #[serde(default, deserialize_with = "present")]
     history: Option<bool>,
+    #[serde(default, deserialize_with = "present")]
+    owner: Option<RoomOwner>,
 }
 
 impl<'a> Fields<'a> {
@@ -95,8 +97,8 @@ impl<'a> Fields<'a> {
 
     fn bootstrap(&self) -> Result<Bootstrap> {
         let scope = match (self.v, self.veranda.as_deref(), self.key) {
-            (1, None, None) => Scope::Public,
-            (2, Some(name), Some(key)) if valid_veranda_name(name) => Scope::from_key_hex(key)?,
+            (1 | 3, None, None) => Scope::Public,
+            (2 | 4, Some(name), Some(key)) if valid_veranda_name(name) => Scope::from_key_hex(key)?,
             _ => bail!("招待のバージョンまたは縁側の情報が正しくありません"),
         };
         ensure!(is_hex(self.peer, 64), "接続先のピアIDが不正です");
@@ -114,7 +116,9 @@ impl<'a> Fields<'a> {
     fn lobby(json: &'a str) -> Result<Self> {
         let fields = Self::parse(json)?;
         ensure!(
-            fields.kind == Some("lobby")
+            matches!(fields.v, 1 | 2)
+                && fields.owner.is_none()
+                && fields.kind == Some("lobby")
                 && fields.room.is_none()
                 && fields.name.is_none()
                 && fields.history.is_none(),
@@ -152,16 +156,25 @@ impl Invite {
     pub fn parse(json: &str) -> Result<Self> {
         let fields = Fields::parse(json)?;
         ensure!(fields.kind.is_none(), "部屋の招待ではありません");
+        ensure!(
+            matches!(
+                (fields.v, fields.owner.is_some()),
+                (1 | 2, false) | (3 | 4, true)
+            ),
+            "招待のバージョンと管理情報が一致しません"
+        );
         let bootstrap = fields.bootstrap()?;
         let room = Room {
             id: fields.room.context("部屋IDがありません")?,
             name: fields.name.context("部屋名がありません")?,
             history: fields.history.context("履歴設定がありません")?,
+            owner: fields.owner,
         };
         ensure!(
             bootstrap.scope.accepts(&room),
             "部屋名または履歴設定が招待と一致しません"
         );
+        ensure!(!room.closed(), "この部屋は閉じられています");
         Ok(Self { room, bootstrap })
     }
 }

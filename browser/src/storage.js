@@ -108,6 +108,64 @@ export function loadTripKey(veranda) {
   });
 }
 
+// Room management outlives transcript retention, including for empty live-only rooms.
+// Values are stored separately from post/trip keys. CAS on the signed revision prevents
+// two tabs from forking the creator's history or replacing a learned terminal close.
+export function listManaged(scope, since) {
+  return transaction(['keys'], (tx, on, finish) => {
+    const keys = tx.objectStore('keys');
+    if (!since) return on(keys.getAll(prefix(['managed', scope])), finish);
+    const range = IDBKeyRange.bound(['managed-change', scope, since], ['managed-change', scope, []], true);
+    on(keys.getAll(range), ids => {
+      const rows = [];
+      finish(rows);
+      for (const id of ids) on(keys.get(['managed', scope, id]), value => rows.push(value));
+    });
+  });
+}
+
+export function getManaged(scope, id, signature, visit) {
+  return transaction(['keys'], (tx, on, finish) => {
+    const keys = tx.objectStore('keys'), key = ['managed', scope, id];
+    on(keys.get(key), value => {
+      if (!value) throw new Error('保存した部屋の管理情報が失われました');
+      const row = JSON.parse(value);
+      if (visit && !row.visited && !row.room.owner.closed) {
+        row.visited = true;
+        value = JSON.stringify(row);
+        keys.put(value, key);
+        return finish(value);
+      }
+      finish(row.room.owner.signature === signature ? null : value);
+    });
+  });
+}
+
+export function saveManaged(scope, id, expected, room, seed, capacity) {
+  return transaction(['keys'], (tx, on, finish) => {
+    const keys = tx.objectStore('keys'), key = ['managed', scope, id];
+    on(keys.get(key), previous => {
+      const old = previous && JSON.parse(previous);
+      if ((old?.room.owner.signature ?? null) !== (expected ?? null)) return finish(previous ?? null);
+      const clockKey = ['managed-clock', scope];
+      const write = () => on(keys.get(clockKey), previousClock => {
+        const clock = (previousClock ?? 0) + 1;
+        if (!Number.isSafeInteger(clock)) throw new Error('部屋の管理情報を更新できません');
+        const row = JSON.stringify({room: JSON.parse(room), seed: old?.seed ?? seed ?? null, visited: old?.visited ?? false, clock});
+        if (old) keys.delete(['managed-change', scope, old.clock]);
+        keys.put(id, ['managed-change', scope, clock]); // One change index per room, never an unbounded log.
+        keys.put(clock, clockKey);
+        keys.put(row, key);
+        finish(row);
+      });
+      if (old) write();
+      else on(keys.count(prefix(['managed', scope])), count => {
+        if (count < capacity) write(); else finish(null);
+      });
+    });
+  });
+}
+
 function encodeFloor(floor) {
   return floor ? JSON.stringify([floor.stamp, floor.id]) : null;
 }

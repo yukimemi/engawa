@@ -53,7 +53,7 @@ extern "C" {
     ) -> Result<Outcome, JsValue>;
 }
 
-fn storage_error(error: JsValue) -> anyhow::Error {
+pub(crate) fn storage_error(error: JsValue) -> anyhow::Error {
     let message = js_sys::Reflect::get(&error, &"message".into())
         .ok()
         .and_then(|value| value.as_string())

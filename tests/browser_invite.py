@@ -114,7 +114,7 @@ def check_lobby(engine, host, guest, room_url, lobby_url, desktop_room, phone_la
     other = engine.new_page(viewport={'width': 390, 'height': 844}, is_mobile=True, has_touch=True)
     try:
         other.goto(room_url)
-        expect(other.locator('#invite-target')).to_contain_text(desktop_room)
+        expect(other.locator('#invite-target')).to_contain_text(parse_qs(urlsplit(room_url).fragment)['name'][0])
         other.locator('#open-lobby').click()
         expect(other.locator('#directory')).to_be_visible(timeout=60000)
         check_retention(guest, other, lobby_url, phone_label)
@@ -125,6 +125,12 @@ def check_lobby(engine, host, guest, room_url, lobby_url, desktop_room, phone_la
         guest.locator('#name').fill(phone_room)
         guest.locator('#history').select_option('on')
         guest.locator('#create button[type=submit]').click()
+        expect(guest.locator('#room-management')).to_be_visible()
+        guest.locator('#share-room').click()
+        phone_invite = guest.locator('#room-link').input_value()
+        phone_fields = parse_qs(urlsplit(phone_invite).fragment)
+        assert phone_fields['v'] in (['3'], ['4'])
+        assert set(json.loads(phone_fields['owner'][0])) == {'key', 'revision', 'closed', 'signature'}
         other.locator('#rooms button').filter(has_text=phone_room).click(timeout=60000)
         expect(host.locator('#title')).to_contain_text(desktop_room)
         other.locator('#draft').fill('a different mobile peer joined')
@@ -137,7 +143,32 @@ def check_lobby(engine, host, guest, room_url, lobby_url, desktop_room, phone_la
         host.locator('#draft').fill('desktop joined the phone-created room')
         host.locator('#compose button').click()
         expect(other.locator('#messages')).to_contain_text('desktop joined the phone-created room', timeout=30000)
-        guest.locator('#back-to-lobby').click()
+        expect(host.locator('#management')).to_be_hidden()
+        expect(other.locator('#room-management')).to_be_hidden()
+        renamed = phone_room + '-renamed'
+        guest.locator('#rename-name').fill(renamed)
+        guest.locator('#rename-room').click()
+        expect(other.locator('#room-name')).to_have_text('#' + renamed, timeout=60000)
+        expect(host.locator('#title')).to_contain_text(renamed, timeout=60000)
+        expect(other.locator('#messages')).to_contain_text('desktop joined the phone-created room')
+        guest.once('dialog', lambda d: d.dismiss())
+        guest.locator('#close-room').click()
+        expect(guest.locator('#room-name')).to_have_text('#' + renamed)
+        room_id = phone_fields['room'][0]
+        room_row = f'#rooms [data-id="{room_id}"]'
+        for page in (host, guest, other):
+            expect(page.locator(room_row)).to_have_count(1)
+        guest.once('dialog', lambda d: d.accept())
+        guest.locator('#close-room').click()
+        expect(other.locator('#directory')).to_be_visible(timeout=60000)
+        for page in (host, guest, other):
+            expect(page.locator(room_row)).to_have_count(0)
+        # A participant that learned the close cannot reopen even the original signed invite.
+        other.goto('about:blank')
+        other.goto(phone_invite)
+        other.locator('#join').click()
+        expect(other.locator('#error')).to_contain_text('閉じられて', timeout=60000)
+        expect(other.locator('#chat')).to_be_hidden()
         expect(guest.locator('#directory')).to_be_visible()
         expect(guest.locator('#messages li')).to_have_count(0)
         disconnect(guest)
@@ -150,7 +181,7 @@ def check_private_invite(engine, invite, lobby_url, key, name):
     probe = engine.new_page()
     try:
         for malformed in (invite.replace('#', '?key=not-a-real-secret#', 1),
-                          invite.replace('v=2', 'v=1', 1)):
+                          invite.replace('v=4', 'v=2', 1)):
             probe.goto(malformed)
             expect(probe.locator('#error')).to_be_visible(timeout=30000)
             expect(probe.locator('#join')).to_be_disabled()
@@ -234,10 +265,13 @@ def smoke(binary, relay, base=None, private=False):
         host.locator('#create button').click()
         host.locator('#draft').fill('Before the phone joined')
         host.locator('#compose button').click()
-        host.locator('#chat details > summary').click()
+        host.locator('#chat details:not(#management) > summary').click()
         expect(host.locator('#invite-link')).to_have_value(invite_pattern, timeout=60000)
         invite = host.locator('#invite-link').input_value()
         assert invite.startswith(base + '#') and session['token'] not in invite
+        fields = parse_qs(urlsplit(invite).fragment)
+        assert fields['v'] == ['4' if private else '3']
+        assert set(json.loads(fields['owner'][0])) == {'key', 'revision', 'closed', 'signature'}
         if private:
             check_private_invite(engine, invite, lobby_url, key, veranda)
         guest.goto(invite)
@@ -277,7 +311,20 @@ def smoke(binary, relay, base=None, private=False):
         expect(guest.locator('#messages')).to_contain_text('Hello from the desktop', timeout=20000)
         guest.locator('#messages li').filter(has_text='こんにちは from the phone').locator('.retract').click()
         expect(remote).to_have_count(0, timeout=20000)
-        check_lobby(engine, host, guest, invite, lobby_url, name, phone.inner_text())
+        phone_label = phone.inner_text()
+        renamed = name + '-native-rename'
+        host.locator('#management > summary').click()
+        host.locator('#new-name').fill(renamed)
+        host.locator('#rename button').click()
+        expect(guest.locator('#room-name')).to_have_text('#' + renamed, timeout=60000)
+        expect(guest.locator('#room-management')).to_be_hidden()
+        expect(guest.locator('#messages')).to_contain_text('Before the phone joined')
+        # Restart from the original direct link; the known revision, not the URL label, wins.
+        guest.goto('about:blank')
+        guest.goto(invite)
+        guest.locator('#join').click()
+        expect(guest.locator('#room-name')).to_have_text('#' + renamed, timeout=60000)
+        check_lobby(engine, host, guest, invite, lobby_url, renamed, phone_label)
         assert not any(urlsplit(url).netloc == urlsplit(session['url']).netloc for url in requests)
         if private:
             assert all(key not in u.split('#')[0] for u in requests)

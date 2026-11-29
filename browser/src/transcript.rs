@@ -72,6 +72,11 @@ impl Transcript {
         &self.room
     }
 
+    pub fn update_room(&mut self, room: &Room) {
+        debug_assert_eq!(self.room.id, room.id);
+        self.room.clone_from(room);
+    }
+
     pub fn leave(&mut self) {
         if !self.retained() {
             for (_, id) in std::mem::take(&mut self.posts) {

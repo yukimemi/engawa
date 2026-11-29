@@ -121,6 +121,58 @@ fn parser_binds_room_policy_and_only_accepts_public_relay_bootstrap() {
 }
 
 #[test]
+fn managed_direct_invites_require_the_certificate_and_matching_version() {
+    let private = "42".repeat(32);
+    for (scope, version) in [
+        (scope::Scope::Public, 3),
+        (scope::Scope::from_key_hex(&private).unwrap(), 4),
+    ] {
+        let (original, key) = scope.create_room("最初の部屋", false).unwrap();
+        let renamed = scope
+            .revise_room(&original, &key, "新しい名前", false)
+            .unwrap();
+        let mut fields = json!({
+            "v": version, "room": original.id, "name": original.name, "history": false,
+            "owner": original.owner, "peer": iroh::SecretKey::generate().public().to_string(),
+            "relay": "https://relay.example.org/",
+        });
+        if version == 4 {
+            fields["key"] = json!(private);
+            fields["veranda"] = json!("秘密の縁側");
+        }
+        let accepted = Invite::parse(&fields.to_string()).unwrap();
+        assert!(renamed.supersedes(&accepted.room));
+        for (field, invalid) in [
+            ("name", json!("偽名")),
+            ("history", json!(true)),
+            ("v", json!(version - 2)),
+            ("owner", Value::Null),
+        ] {
+            let mut changed = fields.clone();
+            changed[field] = invalid;
+            assert!(Invite::parse(&changed.to_string()).is_err());
+        }
+        let mut stripped = fields.clone();
+        stripped.as_object_mut().unwrap().remove("owner");
+        assert!(Invite::parse(&stripped.to_string()).is_err());
+        stripped["v"] = json!(version - 2);
+        assert!(Invite::parse(&stripped.to_string()).is_err());
+        fields["name"] = json!(renamed.name);
+        fields["owner"] = json!(renamed.owner);
+        assert_eq!(
+            Invite::parse(&fields.to_string()).unwrap().room.id,
+            original.id
+        );
+        let closed = scope
+            .revise_room(&renamed, &key, &renamed.name, true)
+            .unwrap();
+        fields["owner"] = json!(closed.owner);
+        assert!(Invite::parse(&fields.to_string()).is_err());
+        assert!(!fields.to_string().contains(&hex::encode(key.to_bytes())));
+    }
+}
+
+#[test]
 fn evicting_a_withdrawal_does_not_make_its_message_replayable() {
     use ed25519_dalek::SigningKey;
     use protocol::{POSTS, Record};
