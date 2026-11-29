@@ -65,7 +65,7 @@ pub(crate) fn signed_notice(
     sequence: u64,
     room: &Room,
 ) -> WireResult<Vec<u8>> {
-    ensure!(scope.accepts(room), "部屋はこの縁側に属していません");
+    ensure!(scope.accepts(room), crate::protocol::Validation::WrongVeranda);
     scope.seal_notice(notice_bytes(key, seconds, sequence, room))
 }
 

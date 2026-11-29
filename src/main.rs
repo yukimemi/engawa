@@ -31,7 +31,7 @@ use tokio::sync::{mpsc, oneshot};
 #[command(
     name = "engawa",
     version,
-    about = "縁側 — peer-to-peer chat for your editor and browser"
+    about = "Engawa — peer-to-peer chat for your editor and browser"
 )]
 struct Cli {
     /// Read this TOML file or directory instead of the user configuration.
@@ -85,6 +85,7 @@ struct RequestJob {
 
 #[derive(Clone)]
 struct Api {
+    language: config::Language,
     jobs: mpsc::Sender<RequestJob>,
     authorization: std::sync::Arc<str>,
 }
@@ -96,7 +97,7 @@ async fn auth(State(api): State<Api>, request: Request, next: Next) -> Response 
         .map(|h| h.as_bytes())
         != Some(api.authorization.as_bytes())
     {
-        return (StatusCode::UNAUTHORIZED, "local session token required").into_response();
+        return (StatusCode::UNAUTHORIZED, api.language.text("Local session token required.", "ローカルセッションの認証情報が必要です。")).into_response();
     }
     next.run(request).await
 }
@@ -110,6 +111,22 @@ async fn no_store(request: Request, next: Next) -> Response {
     res
 }
 
+// Only compile-time dashboard copy goes through this template; peer data never does.
+fn dashboard(language: config::Language) -> Html<axum::body::Bytes> {
+    let source = include_str!("web.html");
+    let mut rendered = String::with_capacity(source.len());
+    let mut rest = source;
+    while let Some((prefix, token)) = rest.split_once("{{") {
+        let (pair, tail) = token.split_once("}}").expect("closed dashboard translation");
+        let (en, ja) = pair.split_once('|').expect("bilingual dashboard translation");
+        rendered.push_str(prefix);
+        rendered.push_str(language.text(en, ja));
+        rest = tail;
+    }
+    rendered.push_str(rest);
+    Html(rendered.into())
+}
+
 type ApiError = (StatusCode, String);
 
 async fn ask(api: Api, op: String, data: Value) -> Result<Value, ApiError> {
@@ -117,7 +134,7 @@ async fn ask(api: Api, op: String, data: Value) -> Result<Value, ApiError> {
     let stopped = || {
         (
             StatusCode::SERVICE_UNAVAILABLE,
-            "local chat worker unavailable".to_owned(),
+            api.language.text("Local chat worker unavailable.", "ローカルのチャットに接続できません。").to_owned(),
         )
     };
     api.jobs
@@ -127,7 +144,7 @@ async fn ask(api: Api, op: String, data: Value) -> Result<Value, ApiError> {
     result
         .await
         .map_err(|_| stopped())?
-        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))
+        .map_err(|e| (StatusCode::BAD_REQUEST, api.language.localize(e).to_string()))
 }
 
 async fn state(State(api): State<Api>) -> Result<Json<Value>, ApiError> {
@@ -140,7 +157,7 @@ async fn action(
     Json(data): Json<Value>,
 ) -> Result<StatusCode, ApiError> {
     if !matches!(op.as_str(), "rooms" | "join" | "leave" | "send" | "retract") {
-        return Err((StatusCode::NOT_FOUND, "unknown action".into()));
+        return Err((StatusCode::NOT_FOUND, api.language.text("Unknown action.", "不明な操作です。").into()));
     }
     ask(api, op, data).await?;
     Ok(StatusCode::NO_CONTENT)
@@ -191,7 +208,7 @@ async fn worker(
                     // Peer-triggered history replies are best effort under load.
                     if online && pending.len() + batch.len() <= 2048 { pending.extend(batch); }
                 },
-                None => { online = false; pending.clear(); failure = Some("P2P disconnected; restart engawa to reconnect"); }
+                None => { online = false; pending.clear(); failure = Some(model.language.text("P2P disconnected; restart engawa to reconnect.", "P2P 接続が切れました。engawa を再起動してください。")); }
             },
             _ = ticks.tick() => if let Ok(batch) = model.tick()
                 && online && pending.len() + batch.len() <= 2048 { pending.extend(batch); },
@@ -207,7 +224,7 @@ async fn worker(
                     if let Some(error) = failure { state["status"] = json!(error); }
                     Ok(state)
                 } else if !online || pending.len() > 2048 {
-                    Err(anyhow::anyhow!("network unavailable or busy"))
+                    Err(anyhow::anyhow!(model.language.text("Network unavailable or busy.", "ネットワークが利用できないか混雑しています。")))
                 } else {
                     model.action(&job.op, job.data).map(|batch| { pending.extend(batch); Value::Null })
                 };
@@ -265,6 +282,14 @@ async fn main() -> Result<()> {
         Err(e) => return Err(e).context("invalid ENGAWA_INVITE_BASE"),
     };
     let stdio = matches!(cli.command, Some(Command::Serve { stdio: true }));
+    let language = match stdio.then(|| std::env::var_os("ENGAWA_LANGUAGE")).flatten() {
+        Some(value) => match value.to_str() {
+            Some("en") => config::Language::En,
+            Some("ja") => config::Language::Ja,
+            _ => anyhow::bail!("ENGAWA_LANGUAGE must be en or ja"),
+        },
+        None => config.language,
+    };
     let dir = cli
         .data_dir
         .or(config.data_dir)
@@ -283,6 +308,7 @@ async fn main() -> Result<()> {
         scope.clone(),
         veranda_name,
         config.identity,
+        language,
     )?;
     if config.auto_update && std::env::var_os("ENGAWA_NO_AUTOUPDATE").is_none() {
         kaishin::Checker::new("engawa", update).spawn_auto_update();
@@ -294,20 +320,22 @@ async fn main() -> Result<()> {
     let (commands, cmd_rx) = mpsc::channel(64);
     let (events, event_rx) = mpsc::channel(64);
     let network_task = tokio::spawn(async move {
-        if let Err(e) = network::run(cmd_rx, events, scope).await {
+        if let Err(e) = network::run(cmd_rx, events, scope, language).await {
             eprintln!("engawa: network unavailable: {e:#}");
         }
     });
     let model_task = tokio::spawn(worker(model, invite_base, requests, commands, event_rx));
     let api = Api {
+        language,
         jobs,
         authorization: format!("Bearer {token}").into(),
     };
+    let dashboard = dashboard(language);
     let app = Router::new()
         .route("/api/state", get(state))
         .route("/api/{op}", post(action))
         .route_layer(middleware::from_fn_with_state(api.clone(), auth))
-        .route("/", get(|| async { Html(include_str!("web.html")) }))
+        .route("/", get(move || std::future::ready(dashboard.clone())))
         .route(
             "/assets/icon.svg",
             get(|| async {

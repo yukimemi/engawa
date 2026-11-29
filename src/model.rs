@@ -7,7 +7,7 @@ use ed25519_dalek::{Signer, SigningKey};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
-use crate::config::Identity;
+use crate::config::{Identity, Language};
 use crate::network::{Cmd, Event};
 use crate::protocol::{
     Body, DEFAULTS, FRAME, PAGE, POSTS, PRESENCE, Packet, ROOMS, Record, Room, SKEW, WEEK, digest,
@@ -29,8 +29,8 @@ struct Listing {
     seen: Option<i64>,
 }
 
-fn field<'a>(data: &'a Value, key: &str) -> Result<&'a str> {
-    data[key].as_str().context("入力が不正です")
+fn field<'a>(language: Language, data: &'a Value, key: &str) -> Result<&'a str> {
+    data[key].as_str().context(language.text("Invalid input.", "入力が不正です。"))
 }
 
 fn setup(db: &Connection) -> Result<()> {
@@ -107,6 +107,7 @@ struct Joined {
 }
 
 pub struct Model {
+    pub(crate) language: Language,
     scope: Scope,
     veranda_name: Option<String>,
     durable: Connection,
@@ -129,6 +130,7 @@ impl Model {
         scope: Scope,
         veranda_name: Option<String>,
         identity: Option<Identity>,
+        language: Language,
     ) -> Result<Self> {
         // Leave the existing public profile in place. A private profile is keyed by the
         // opaque scope ID, never by the bearer secret or the changeable display name.
@@ -234,6 +236,7 @@ impl Model {
         };
         let version = db.query_row("PRAGMA data_version", [], |r| r.get(0))?;
         Ok(Self {
+            language,
             scope,
             veranda_name,
             durable: db,
@@ -244,7 +247,7 @@ impl Model {
             favorites: favorite_ids,
             joined: None,
             invite_endpoint: None,
-            status: "ロビーで参加者を探しています".into(),
+            status: language.text("Looking for peers on the veranda.", "縁側で参加者を探しています。").into(),
             version,
         })
     }
@@ -264,11 +267,11 @@ impl Model {
             .filter(|m| m.stamp > time - WEEK)
             .map(|m| {
                 json!({"id": m.id, "text": m.text, "mine": m.mine,
-                "author": m.author.as_deref().unwrap_or("名無しさん")})
+                "author": m.author.as_deref().unwrap_or(self.language.text("Anonymous", "名無しさん"))})
             })
             .collect();
         let (invite, lobby_invite) = self.invites();
-        json!({"rooms": rooms, "room": current, "messages": messages, "status": self.status,
+        json!({"language": self.language, "rooms": rooms, "room": current, "messages": messages, "status": self.status,
             "veranda": self.veranda_name, "invite": invite, "lobby_invite": lobby_invite})
     }
 
@@ -345,7 +348,7 @@ impl Model {
             if let Some(id) = evict {
                 self.listings.remove(&id);
             } else {
-                bail!("部屋の登録上限に達しました");
+                bail!(self.language.text("The room limit has been reached.", "部屋の登録上限に達しました"));
             }
         }
         let key = SigningKey::from_bytes(
@@ -400,17 +403,17 @@ impl Model {
         match op {
             "rooms" => self.join(
                 self.scope.room(
-                    field(&data, "name")?.trim().trim_start_matches('#').trim(),
+                    field(self.language, &data, "name")?.trim().trim_start_matches('#').trim(),
                     data["history"]
                         .as_bool()
-                        .context("履歴設定を選んでください")?,
+                        .context(self.language.text("Choose a history policy.", "履歴設定を選んでください"))?,
                 )?,
                 time,
             ),
             "join" => self.join(
                 self.listings
-                    .get(field(&data, "id")?)
-                    .context("部屋が見つかりません")?
+                    .get(field(self.language, &data, "id")?)
+                    .context(self.language.text("Room not found.", "部屋が見つかりません"))?
                     .room
                     .clone(),
                 time,
@@ -421,9 +424,9 @@ impl Model {
                 Ok(vec![Cmd::Leave])
             }
             "send" | "retract" => {
-                let j = self.joined.as_ref().context("部屋に入ってください")?;
+                let j = self.joined.as_ref().context(self.language.text("Join a room first.", "部屋に入ってください"))?;
                 let record = if op == "send" {
-                    let text = field(&data, "text")?;
+                    let text = field(self.language, &data, "text")?;
                     match &self.identity {
                         Some((name, trip)) => {
                             Record::named(&j.key, &j.room.id, time, text, name, trip.as_ref())?
@@ -431,14 +434,14 @@ impl Model {
                         None => Record::new(&j.key, &j.room.id, time, text)?,
                     }
                 } else {
-                    let id = field(&data, "id")?;
-                    ensure!(is_hex(id, 64), "不正な発言IDです");
+                    let id = field(self.language, &data, "id")?;
+                    ensure!(is_hex(id, 64), self.language.text("Invalid message ID.", "不正な発言IDです"));
                     let (bytes, receipt): (Vec<u8>, Option<String>) = self.db(j.room.history).query_row(
                         "SELECT packet,local_withdrawal FROM records WHERE room=?1 AND id=?2 AND dead=0 AND stamp>?3",
                         params![j.room.id,id,time-WEEK], |r| Ok((r.get(0)?, r.get(1)?)))
-                        .optional()?.context("発言が見つかりません")?;
+                        .optional()?.context(self.language.text("Message not found.", "発言が見つかりません"))?;
                     let Packet::Item(mut item) = serde_json::from_slice(&bytes)? else {
-                        bail!("履歴形式が不正です");
+                        bail!(self.language.text("Invalid history format.", "履歴形式が不正です"));
                     };
                     if let Some(signature) = receipt {
                         item.body = Body::Withdrawal { signature };
@@ -455,7 +458,7 @@ impl Model {
                 self.apply(record, &bytes)?;
                 Ok(vec![Cmd::Send(bytes)])
             }
-            _ => bail!("不明な操作です"),
+            _ => bail!(self.language.text("Unknown action.", "不明な操作です")),
         }
     }
 

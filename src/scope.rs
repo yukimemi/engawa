@@ -95,7 +95,7 @@ impl Scope {
     pub(crate) fn from_key_hex(key: &str) -> Result<Self> {
         ensure!(
             is_hex(key, 64),
-            "縁側の鍵は64桁の小文字の16進数で指定してください"
+            crate::protocol::Validation::Key
         );
         let mut root = [0; 32];
         hex::decode_to_slice(key, &mut root)?;
@@ -184,11 +184,11 @@ impl Scope {
     ) -> Result<Vec<u8>> {
         ensure!(
             topic != self.lobby_topic(),
-            "ロビーには部屋のパケットを送信できません"
+            crate::protocol::Validation::RoomPacket
         );
         ensure!(
             !payload.is_empty() && payload.len() <= MAX_ROOM_FRAME,
-            "部屋のパケットの長さが不正です"
+            crate::protocol::Validation::RoomLength
         );
         match self {
             Self::Public => {

@@ -7,6 +7,30 @@ use teravars::{Engine, discover_config_files, load_merged, system_context};
 use crate::protocol::{Room, valid_handle};
 use crate::scope::Scope;
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Language {
+    #[default]
+    En,
+    Ja,
+}
+
+impl Language {
+    pub(crate) fn text<'a>(self, en: &'a str, ja: &'a str) -> &'a str {
+        match self {
+            Self::En => en,
+            Self::Ja => ja,
+        }
+    }
+
+    pub(crate) fn localize(self, error: anyhow::Error) -> anyhow::Error {
+        match error.downcast_ref::<crate::protocol::Validation>() {
+            Some(validation) => anyhow::anyhow!(validation.text(self == Self::Ja)),
+            None => error,
+        }
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Veranda {
@@ -25,7 +49,7 @@ impl Veranda {
 
     pub(crate) fn into_scope(self) -> Result<(Scope, String)> {
         Self::validate_name(&self.name)?;
-        Ok((Scope::from_key_hex(&self.key)?, self.name))
+        Ok((Scope::from_key_hex(&self.key).map_err(|e| Language::En.localize(e))?, self.name))
     }
 
     pub(crate) fn generate(name: String) -> Result<String> {
@@ -56,6 +80,7 @@ pub(crate) struct Identity {
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct Config {
+    pub language: Language,
     pub auto_update: bool,
     pub data_dir: Option<PathBuf>,
     pub invite_base: String,
@@ -68,6 +93,7 @@ pub(crate) struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            language: Language::default(),
             auto_update: true,
             data_dir: None,
             invite_base: "https://yukimemi.github.io/engawa/".into(),
@@ -164,6 +190,17 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn language_defaults_to_english_and_requires_a_supported_code() -> Result<()> {
+        assert_eq!(Config::default().language, Language::En);
+        for (value, expected) in [("en", Language::En), ("ja", Language::Ja)] {
+            let cfg: Config = toml::from_str(&format!("language = '{value}'"))?;
+            assert_eq!(cfg.language, expected);
+        }
+        assert!(toml::from_str::<Config>("language = 'jp'").is_err());
+        Ok(())
+    }
 
     #[test]
     fn includes_templates_and_overlays_use_consistent_room_identity() -> Result<()> {

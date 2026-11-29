@@ -71,7 +71,7 @@ async def run():
         srv.bind(('127.0.0.1', 0)); srv.listen(); srv.setblocking(False)
         port = srv.getsockname()[1]; base = f'http://127.0.0.1:{port}/'; ws_url = f'ws://127.0.0.1:{port}/nostr'
         env = {**os.environ, 'ENGAWA_TEST_NOSTR_RELAY': ws_url, 'ENGAWA_NO_AUTOUPDATE': '1'}
-        for key in ('ENGAWA_PEER', 'ENGAWA_INVITE_RELAY'):
+        for key in ('ENGAWA_PEER', 'ENGAWA_INVITE_RELAY', 'ENGAWA_LANGUAGE'):
             env.pop(key, None)
         wasm_env = env.copy()
         if 'ENGAWA_WASM_TARGET' in env:
@@ -91,13 +91,14 @@ async def run():
         await web.SockSite(runner,srv).start()
         pw = await stack.enter_async_context(async_playwright()); engine = await pw.webkit.launch()
         stack.push_async_callback(engine.close)
-        async def phone():
+        async def phone(language):
             page = await engine.new_page(viewport={'width':390,'height':844},is_mobile=True,has_touch=True)
             await page.goto(base)
+            await page.locator('#language').select_option(language)
             row = page.locator('#verandas > li[data-id=public]'); await expect(row).to_have_count(1)
             await expect(row.locator('[data-action=forget], [data-action=rename]')).to_have_count(0)
             return page,row.locator('[data-action=open]')
-        a, join_a = await phone(); b, join_b = await phone(); assert relay.connections == 0
+        a, join_a = await phone('ja'); b, join_b = await phone('en'); assert relay.connections == 0
         await join_a.click(); await expect(a.locator('#directory')).to_be_visible(timeout=60000)
         name = 'isolated public discovery check'
         await a.locator('#directory details > summary').click(); await a.locator('#name').fill(name)
@@ -109,7 +110,7 @@ async def run():
         await expect(a.locator('#messages')).to_contain_text('Found without any invitation',timeout=30000)
         assert len(relay.peers) >= 2, 'no independent presence announcements'
         profile = Path(stack.enter_context(tempfile.TemporaryDirectory()))
-        config = profile/'config.toml'; config.write_text('auto_update = false\n',encoding='utf-8')
+        config = profile/'config.toml'; config.write_text('language = "ja"\nauto_update = false\n',encoding='utf-8')
         target = Path(env.get('CARGO_TARGET_DIR', ROOT/'target'))
         binary = target/'debug'/('engawa.exe' if os.name=='nt' else 'engawa')
         proc = await asyncio.create_subprocess_exec(str(binary),'--config',str(config),'--data-dir',str(profile),'serve','--stdio',stdin=asyncio.subprocess.PIPE,stdout=asyncio.subprocess.PIPE,env=env)
@@ -120,6 +121,7 @@ async def run():
         stack.push_async_callback(stop)
         local=json.loads(await asyncio.wait_for(proc.stdout.readline(),10)); host=await engine.new_page()
         await host.goto(local['url']+'/#token='+local['token'])
+        await expect(host.locator('html')).to_have_attribute('lang', 'ja')
         await host.locator('#rooms button').filter(has_text=name).click(timeout=100000)
         await expect(host.locator('#messages')).to_contain_text('Found without any invitation',timeout=60000)
         assert not relay.errors and len(relay.peers)>=3,(relay.errors,len(relay.peers))

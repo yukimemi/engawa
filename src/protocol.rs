@@ -21,6 +21,44 @@ pub(crate) const DEFAULTS: [(&str, &str, bool); 3] = [
     ("質問", "questions", true),
 ];
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Validation {
+    RoomName,
+    Handle,
+    Text,
+    Withdrawal,
+    Frame,
+    Key,
+    RoomPacket,
+    RoomLength,
+    WrongVeranda,
+}
+
+impl Validation {
+    pub(crate) fn text(self, japanese: bool) -> &'static str {
+        let (en, ja) = match self {
+            Self::RoomName => ("Enter a nonblank room name of at most 96 UTF-8 bytes without control characters.", "部屋名は空白だけにせず、96バイト以内で入力してください"),
+            Self::Handle => ("Invalid posting name.", "コテハンに使えない名前です"),
+            Self::Text => ("Enter a nonblank message of at most 1024 UTF-8 bytes.", "本文は空白だけにせず、1024バイト以内で入力してください"),
+            Self::Withdrawal => ("You can only retract your own messages.", "自分の発言だけ取り消せます"),
+            Self::Frame => ("The packet is too large.", "パケットが大きすぎます"),
+            Self::Key => ("Use 64 lowercase hexadecimal digits for the veranda key.", "縁側の鍵は64桁の小文字の16進数で指定してください"),
+            Self::RoomPacket => ("Cannot send a room packet to the veranda.", "縁側に部屋のパケットは送信できません"),
+            Self::RoomLength => ("Invalid room packet length.", "部屋のパケットの長さが不正です"),
+            Self::WrongVeranda => ("This room does not belong to this veranda.", "部屋はこの縁側に属していません"),
+        };
+        if japanese { ja } else { en }
+    }
+}
+
+impl std::fmt::Display for Validation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.text(true))
+    }
+}
+
+impl std::error::Error for Validation {}
+
 pub(crate) fn public_relay(url: &url::Url) -> bool {
     let Some(domain) = url.domain() else {
         return false;
@@ -95,7 +133,7 @@ impl Room {
                 && name.trim() == name
                 && !name.starts_with('#')
                 && !name.chars().any(char::is_control),
-            "部屋名は空白だけにせず、96バイト以内で入力してください"
+            Validation::RoomName
         );
         let builtin = DEFAULTS
             .iter()
@@ -260,7 +298,7 @@ impl Record {
         name: &str,
         trip: Option<&SigningKey>,
     ) -> Result<Self> {
-        ensure!(valid_handle(name), "コテハンに使えない名前です");
+        ensure!(valid_handle(name), Validation::Handle);
         Self::post(key, room, stamp, text, Some((name, trip)))
     }
 
@@ -273,7 +311,7 @@ impl Record {
     ) -> Result<Self> {
         ensure!(
             valid_text(text),
-            "本文は空白だけにせず、1024バイト以内で入力してください"
+            Validation::Text
         );
         let mut nonce = [0u8; 16];
         getrandom::fill(&mut nonce)?;
@@ -347,7 +385,7 @@ impl Record {
     pub(crate) fn erase(&mut self, key: &SigningKey, room: &str) -> Result<()> {
         ensure!(
             self.author == hex::encode(key.verifying_key().to_bytes()) && !self.dead(),
-            "このセッションの発言だけ取り消せます"
+            Validation::Withdrawal
         );
         let proof = digest("engawa/v1/withdraw", &[self.id(room).as_bytes()]);
         self.body = Body::Withdrawal {
@@ -420,7 +458,7 @@ pub(crate) enum Packet {
 impl Packet {
     pub(crate) fn encode(&self) -> Result<Vec<u8>> {
         let bytes = serde_json::to_vec(self)?;
-        ensure!(bytes.len() <= FRAME, "パケットが大きすぎます");
+        ensure!(bytes.len() <= FRAME, Validation::Frame);
         Ok(bytes)
     }
 }

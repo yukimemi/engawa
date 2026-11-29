@@ -12,10 +12,15 @@ from urllib.request import ProxyHandler, Request, build_opener
 
 
 @contextmanager
-def peer(binary, directory, seed=""):
+def peer(binary, directory, seed="", language=None):
+    directory.mkdir(exist_ok=True)
+    config = directory / "config.toml"
+    config.write_text("auto_update = false\n" + (f'language = "{language}"\n' if language else ""), encoding="utf-8")
+    env = {**os.environ, "ENGAWA_PEER": seed}
+    env.pop("ENGAWA_LANGUAGE", None)
     proc = subprocess.Popen(
-        [binary, "--data-dir", directory, "serve", "--stdio"],
-        env={**os.environ, "ENGAWA_PEER": seed}, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        [binary, "--config", config, "--data-dir", directory, "serve", "--stdio"],
+        env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
     )
     try:
         info = json.loads(proc.stdout.readline())
@@ -44,6 +49,15 @@ def peer(binary, directory, seed=""):
         assert proc.returncode == 0, f"engawa exited {proc.returncode}"
 
 
+def expect_bad_input(api, expected):
+    try:
+        api("rooms", {"name": "", "history": False})
+    except HTTPError as error:
+        assert error.code == 400 and error.read().decode() == expected
+    else:
+        raise AssertionError("accepted empty room name")
+
+
 def until(check, description):
     deadline = time.monotonic() + 30
     while time.monotonic() < deadline:
@@ -56,6 +70,8 @@ def until(check, description):
 
 def run(binary, root):
     with peer(binary, root / "alice") as alice:
+        assert alice()["language"] == "en"
+        expect_bad_input(alice, "Enter a nonblank room name of at most 96 UTF-8 bytes without control characters.")
         try:
             alice(auth=False)
         except HTTPError as error:
@@ -67,13 +83,16 @@ def run(binary, root):
         alice("rooms", {"name": "窓辺", "history": True})
         room = alice()["room"]
         alice("send", {"text": "先に書いた質問"})
-        with peer(binary, root / "bob", addr) as bob:
-            until(lambda: any(r["id"] == room and r["history"] for r in bob()["rooms"]), "lobby advertisement")
+        with peer(binary, root / "bob", addr, language="ja") as bob:
+            assert bob()["language"] == "ja"
+            expect_bad_input(bob, "部屋名は空白だけにせず、96バイト以内で入力してください")
+            until(lambda: any(r["id"] == room and r["history"] for r in bob()["rooms"]), "veranda advertisement")
             bob("join", {"id": room})
             question = until(lambda: next((m for m in bob()["messages"] if m["text"] == "先に書いた質問"), None), "late join history sync")
             assert question["mine"] is False
+            assert question["author"] == "名無しさん"
             bob("send", {"text": "返事"})
-            until(lambda: any(m["text"] == "返事" and not m["mine"] for m in alice()["messages"]), "live chat")
+            until(lambda: any(m["text"] == "返事" and not m["mine"] and m["author"] == "Anonymous" for m in alice()["messages"]), "live chat")
             alice("retract", {"id": question["id"]})
             until(lambda: all(m["id"] != question["id"] for m in bob()["messages"]), "remote withdrawal")
             bob("leave", {})
@@ -96,4 +115,4 @@ def run(binary, root):
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as directory:
         run(str(Path(sys.argv[1]).resolve()), Path(directory))
-    print("PASS: authenticated loopback API, lobby, late join, live chat, withdrawal, retention and ephemeral rooms")
+    print("PASS: authenticated loopback API, veranda, late join, live chat, withdrawal, retention and ephemeral rooms")
