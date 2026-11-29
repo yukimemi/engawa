@@ -94,10 +94,7 @@ impl PrivateScope {
 
 impl Scope {
     pub(crate) fn from_key_hex(key: &str) -> Result<Self> {
-        ensure!(
-            is_hex(key, 64),
-            crate::protocol::Validation::Key
-        );
+        ensure!(is_hex(key, 64), crate::protocol::Validation::Key);
         let mut root = [0; 32];
         hex::decode_to_slice(key, &mut root)?;
         let lobby = TopicId::from_bytes(blake3::derive_key("engawa/v2/private-lobby", &root));
@@ -172,13 +169,13 @@ impl Scope {
         let owner = current
             .owner
             .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("作成者のない部屋は変更できません"))?;
+            .ok_or(crate::protocol::Validation::Unmanaged)?;
         let lobby = self.lobby_topic();
         ensure!(
             !owner.closed
                 && current.owned_by(key)
                 && current.verified_owner(lobby.as_bytes(), owner),
-            "この部屋は変更できません"
+            crate::protocol::Validation::Immutable
         );
         Room::signed(
             lobby.as_bytes(),
@@ -206,7 +203,7 @@ impl Scope {
     pub(crate) fn seal_notice(&self, notice: Vec<u8>) -> Result<Vec<u8>> {
         ensure!(
             !notice.is_empty() && notice.len() <= crate::lobby_wire::MAX_SIGNED_NOTICE,
-            "部屋情報の長さが不正です"
+            crate::protocol::Validation::NoticeLength
         );
         match self {
             Self::Public => Ok(notice),

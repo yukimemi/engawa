@@ -139,14 +139,34 @@ mod tests {
     #[test]
     fn closing_a_watched_room_disconnects_its_stream() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let mut model = Model::open(dir.path(), vec![], Scope::Public, None, None, History::default(), Language::En)?;
+        let mut model = Model::open(
+            dir.path(),
+            vec![],
+            Scope::Public,
+            None,
+            None,
+            History::default(),
+            Language::En,
+        )?;
         model.action("rooms", json!({"name":"watched", "history":false}))?;
         let room = model.joined.as_ref().unwrap().room.id.clone();
         let mut pending = VecDeque::new();
-        let mut stream = model.peer_command(Operation::Watch { room: room.clone() }, &mut pending)?.events.unwrap();
+        let mut stream = model
+            .peer_command(Operation::Watch { room: room.clone() }, &mut pending)?
+            .events
+            .unwrap();
         model.action("close", json!({"id":room}))?;
-        model.peer_command(Operation::Send { room: "質問".into(), text: "another room".into() }, &mut pending)?;
-        assert!(matches!(stream.try_recv(), Err(tokio::sync::broadcast::error::TryRecvError::Closed)));
+        model.peer_command(
+            Operation::Send {
+                room: "質問".into(),
+                text: "another room".into(),
+            },
+            &mut pending,
+        )?;
+        assert!(matches!(
+            stream.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Closed)
+        ));
         Ok(())
     }
 

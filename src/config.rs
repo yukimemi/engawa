@@ -49,7 +49,10 @@ impl Veranda {
 
     pub(crate) fn into_scope(self) -> Result<(Scope, String)> {
         Self::validate_name(&self.name)?;
-        Ok((Scope::from_key_hex(&self.key).map_err(|e| Language::En.localize(e))?, self.name))
+        Ok((
+            Scope::from_key_hex(&self.key).map_err(|e| Language::En.localize(e))?,
+            self.name,
+        ))
     }
 
     pub(crate) fn generate(name: String) -> Result<String> {

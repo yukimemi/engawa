@@ -32,20 +32,59 @@ pub(crate) enum Validation {
     RoomPacket,
     RoomLength,
     WrongVeranda,
+    Closed,
+    Revision,
+    Unmanaged,
+    Immutable,
+    NoticeLength,
+    Unsigned,
 }
 
 impl Validation {
     pub(crate) fn text(self, japanese: bool) -> &'static str {
         let (en, ja) = match self {
-            Self::RoomName => ("Enter a nonblank room name of at most 96 UTF-8 bytes without control characters.", "部屋名は空白だけにせず、96バイト以内で入力してください"),
+            Self::RoomName => (
+                "Enter a nonblank room name of at most 96 UTF-8 bytes without control characters.",
+                "部屋名は空白だけにせず、96バイト以内で入力してください",
+            ),
             Self::Handle => ("Invalid posting name.", "コテハンに使えない名前です"),
-            Self::Text => ("Enter a nonblank message of at most 1024 UTF-8 bytes.", "本文は空白だけにせず、1024バイト以内で入力してください"),
-            Self::Withdrawal => ("You can only retract your own messages.", "自分の発言だけ取り消せます"),
+            Self::Text => (
+                "Enter a nonblank message of at most 1024 UTF-8 bytes.",
+                "本文は空白だけにせず、1024バイト以内で入力してください",
+            ),
+            Self::Withdrawal => (
+                "You can only retract your own messages.",
+                "自分の発言だけ取り消せます",
+            ),
             Self::Frame => ("The packet is too large.", "パケットが大きすぎます"),
-            Self::Key => ("Use 64 lowercase hexadecimal digits for the veranda key.", "縁側の鍵は64桁の小文字の16進数で指定してください"),
-            Self::RoomPacket => ("Cannot send a room packet to the veranda.", "縁側に部屋のパケットは送信できません"),
-            Self::RoomLength => ("Invalid room packet length.", "部屋のパケットの長さが不正です"),
-            Self::WrongVeranda => ("This room does not belong to this veranda.", "部屋はこの縁側に属していません"),
+            Self::Key => (
+                "Use 64 lowercase hexadecimal digits for the veranda key.",
+                "縁側の鍵は64桁の小文字の16進数で指定してください",
+            ),
+            Self::RoomPacket => (
+                "Cannot send a room packet to the veranda.",
+                "縁側に部屋のパケットは送信できません",
+            ),
+            Self::RoomLength => (
+                "Invalid room packet length.",
+                "部屋のパケットの長さが不正です",
+            ),
+            Self::WrongVeranda => (
+                "This room does not belong to this veranda.",
+                "部屋はこの縁側に属していません",
+            ),
+            Self::Closed => ("This room is closed.", "閉じた部屋には参加できません"),
+            Self::Revision => ("Invalid room revision.", "部屋の版番号が不正です"),
+            Self::Unmanaged => (
+                "Rooms without a creator cannot be changed.",
+                "作成者のない部屋は変更できません",
+            ),
+            Self::Immutable => ("This room cannot be changed.", "この部屋は変更できません"),
+            Self::NoticeLength => ("Invalid room metadata length.", "部屋情報の長さが不正です"),
+            Self::Unsigned => (
+                "Invalid signed room metadata for this veranda.",
+                "この縁側の署名済み部屋情報ではありません",
+            ),
         };
         if japanese { ja } else { en }
     }
@@ -210,10 +249,7 @@ impl Room {
         closed: bool,
     ) -> Result<Self> {
         Self::validate_name(name)?;
-        ensure!(
-            Self::valid_revision(revision, closed),
-            "部屋の版番号が不正です"
-        );
+        ensure!(Self::valid_revision(revision, closed), Validation::Revision);
         let public = hex::encode(key.verifying_key().to_bytes());
         let id = Self::managed_id(lobby, history, &public)
             .to_hex()
@@ -424,10 +460,7 @@ impl Record {
         text: &str,
         identity: Option<(&str, Option<&SigningKey>)>,
     ) -> Result<Self> {
-        ensure!(
-            valid_text(text),
-            Validation::Text
-        );
+        ensure!(valid_text(text), Validation::Text);
         let mut nonce = [0u8; 16];
         getrandom::fill(&mut nonce)?;
         let nonce = hex::encode(nonce);

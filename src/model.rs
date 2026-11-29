@@ -36,7 +36,9 @@ struct Listing {
 }
 
 fn field<'a>(language: Language, data: &'a Value, key: &str) -> Result<&'a str> {
-    data[key].as_str().context(language.text("Invalid input.", "入力が不正です。"))
+    data[key]
+        .as_str()
+        .context(language.text("Invalid input.", "入力が不正です。"))
 }
 
 fn setup(db: &Connection) -> Result<()> {
@@ -219,7 +221,9 @@ impl Model {
             // A smaller configured cap applies to every room, even if it is never reopened.
             let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             {
-                let mut rooms = tx.prepare("SELECT id FROM rooms UNION ALL SELECT id FROM managed_rooms WHERE visited=1")?;
+                let mut rooms = tx.prepare(
+                    "SELECT id FROM rooms UNION ALL SELECT id FROM managed_rooms WHERE visited=1",
+                )?;
                 let mut rows = rooms.query([])?;
                 while let Some(row) = rows.next()? {
                     trim_posts(&tx, row.get_ref(0)?.as_str()?, history.posts)?;
@@ -319,7 +323,12 @@ impl Model {
             joined: None,
             invite_endpoint: None,
             watchers: None,
-            status: language.text("Looking for peers on the veranda.", "縁側で参加者を探しています。").into(),
+            status: language
+                .text(
+                    "Looking for peers on the veranda.",
+                    "縁側で参加者を探しています。",
+                )
+                .into(),
             version,
             lifecycle_cursor: String::new(),
             corrections_left: lifecycle::BATCH,
@@ -449,11 +458,15 @@ impl Model {
 
     fn join(&mut self, room: Room, time: i64) -> Result<Vec<Cmd>> {
         let (room, owned) = if room.owner.is_some() {
-            let (latest, owned) = lifecycle::lookup(&self.durable, &room.id)?
-                .context(self.language.text("Room certificate not found.", "部屋の署名情報が見つかりません"))?;
+            let (latest, owned) =
+                lifecycle::lookup(&self.durable, &room.id)?.context(self.language.text(
+                    "Room certificate not found.",
+                    "部屋の署名情報が見つかりません",
+                ))?;
             ensure!(
                 self.scope.accepts(&latest) && !latest.closed(),
-                self.language.text("This room has been closed.", "この部屋は閉じられました")
+                self.language
+                    .text("This room has been closed.", "この部屋は閉じられました")
             );
             (latest, owned)
         } else {
@@ -472,7 +485,10 @@ impl Model {
             if let Some(id) = evict {
                 self.listings.remove(&id);
             } else {
-                bail!(self.language.text("The room limit has been reached.", "部屋の登録上限に達しました"));
+                bail!(self.language.text(
+                    "The room limit has been reached.",
+                    "部屋の登録上限に達しました"
+                ));
             }
         }
         let key = SigningKey::from_bytes(
@@ -526,16 +542,25 @@ impl Model {
         let time = now();
         match op {
             "rooms" => self.create_room(
-                field(self.language, &data, "name")?.trim().trim_start_matches('#').trim(),
-                data["history"]
-                    .as_bool()
-                    .context(self.language.text("Choose a history policy.", "履歴設定を選んでください"))?,
+                field(self.language, &data, "name")?
+                    .trim()
+                    .trim_start_matches('#')
+                    .trim(),
+                data["history"].as_bool().context(
+                    self.language
+                        .text("Choose a history policy.", "履歴設定を選んでください"),
+                )?,
                 time,
             ),
             "rename" | "close" => self.revise_room(
                 field(self.language, &data, "id")?,
                 if op == "rename" {
-                    Some(field(self.language, &data, "name")?.trim().trim_start_matches('#').trim())
+                    Some(
+                        field(self.language, &data, "name")?
+                            .trim()
+                            .trim_start_matches('#')
+                            .trim(),
+                    )
                 } else {
                     None
                 },
@@ -543,7 +568,10 @@ impl Model {
             "join" => self.join(
                 self.listings
                     .get(field(self.language, &data, "id")?)
-                    .context(self.language.text("Room not found.", "部屋が見つかりません"))?
+                    .context(
+                        self.language
+                            .text("Room not found.", "部屋が見つかりません"),
+                    )?
                     .room
                     .clone(),
                 time,
@@ -554,14 +582,21 @@ impl Model {
                 Ok(vec![Cmd::Leave])
             }
             "send" | "retract" => {
-                let j = self.joined.as_ref().context(self.language.text("Join a room first.", "部屋に入ってください"))?;
+                let j = self.joined.as_ref().context(
+                    self.language
+                        .text("Join a room first.", "部屋に入ってください"),
+                )?;
                 if j.room.owner.is_some() {
                     let closed: bool = self.durable.query_row(
                         "SELECT closed FROM managed_rooms WHERE id=?1",
                         [&j.room.id],
                         |r| r.get(0),
                     )?;
-                    ensure!(!closed, self.language.text("This room has been closed.", "この部屋は閉じられました"));
+                    ensure!(
+                        !closed,
+                        self.language
+                            .text("This room has been closed.", "この部屋は閉じられました")
+                    );
                 }
                 let record = if op == "send" {
                     let text = field(self.language, &data, "text")?;
@@ -573,13 +608,20 @@ impl Model {
                     }
                 } else {
                     let id = field(self.language, &data, "id")?;
-                    ensure!(is_hex(id, 64), self.language.text("Invalid message ID.", "不正な発言IDです"));
+                    ensure!(
+                        is_hex(id, 64),
+                        self.language
+                            .text("Invalid message ID.", "不正な発言IDです")
+                    );
                     let (bytes, receipt): (Vec<u8>, Option<String>) = self.db(j.room.history).query_row(
                         "SELECT packet,local_withdrawal FROM records WHERE room=?1 AND id=?2 AND dead=0 AND stamp>?3",
                         params![j.room.id,id,time-WEEK], |r| Ok((r.get(0)?, r.get(1)?)))
                         .optional()?.context(self.language.text("Only messages from the last 7 days can be retracted.", "直近7日以内の発言だけ取り消せます"))?;
                     let Packet::Item(mut item) = serde_json::from_slice(&bytes)? else {
-                        bail!(self.language.text("Invalid history format.", "履歴形式が不正です"));
+                        bail!(
+                            self.language
+                                .text("Invalid history format.", "履歴形式が不正です")
+                        );
                     };
                     if let Some(signature) = receipt {
                         item.body = Body::Withdrawal { signature };

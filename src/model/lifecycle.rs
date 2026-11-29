@@ -77,18 +77,17 @@ impl Model {
     pub(super) fn create_room(&mut self, name: &str, history: bool, time: i64) -> Result<Vec<Cmd>> {
         ensure!(
             self.listings.len() < ROOMS || self.listings.values().any(|l| !l.pinned),
-            self.language.text("The room limit has been reached.", "部屋の登録上限に達しました")
+            self.language.text(
+                "The room limit has been reached.",
+                "部屋の登録上限に達しました"
+            )
         );
         let (room, key) = self.scope.create_room(name, history)?;
         store(&self.durable, &room, Some(&key.to_bytes()))?;
         self.join(room, time)
     }
 
-    pub(super) fn revise_room(
-        &mut self,
-        id: &str,
-        name: Option<&str>,
-    ) -> Result<Vec<Cmd>> {
+    pub(super) fn revise_room(&mut self, id: &str, name: Option<&str>) -> Result<Vec<Cmd>> {
         // Read authority and advance from the latest revision under the same write lock.
         let tx = self
             .durable
@@ -100,9 +99,18 @@ impl Model {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?
-            .context(self.language.text("Only the creator can manage this room.", "部屋を管理できるのは作成者だけです"))?;
+            .context(self.language.text(
+                "Only the creator can manage this room.",
+                "部屋を管理できるのは作成者だけです",
+            ))?;
         let current: Room = serde_json::from_slice(&cert)?;
-        ensure!(id == current.id, self.language.text("Stored room ID does not match.", "保存された部屋IDが一致しません"));
+        ensure!(
+            id == current.id,
+            self.language.text(
+                "Stored room ID does not match.",
+                "保存された部屋IDが一致しません"
+            )
+        );
         let room = self.scope.revise_room(
             &current,
             &SigningKey::from_bytes(&seed),
@@ -160,12 +168,7 @@ impl Model {
         Ok(cmds)
     }
 
-    fn show_metadata(
-        &mut self,
-        room: &Room,
-        owned: bool,
-        seen: Option<i64>,
-    ) -> Result<Vec<Cmd>> {
+    fn show_metadata(&mut self, room: &Room, owned: bool, seen: Option<i64>) -> Result<Vec<Cmd>> {
         let joined = self.joined.as_mut().filter(|j| j.room.id == room.id);
         if room.closed() {
             self.listings.remove(&room.id);

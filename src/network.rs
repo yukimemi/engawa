@@ -132,7 +132,7 @@ async fn announce(
 }
 
 fn explicit_peer(value: &str) -> Result<Option<EndpointAddr>> {
-    if value.is_empty() {
+    if value.is_empty() || value == "loopback" {
         return Ok(None);
     }
     let (id, addr) = value
@@ -250,8 +250,14 @@ pub async fn run(
         Language::En => public_lobby::status_pair(joined, available).0,
         Language::Ja => public_lobby::status(joined, available),
     };
-    let private_search = language.text("Looking for peers on the private veranda.", "非公開の縁側で参加者を探しています。");
-    let relay_connecting = language.text("Connecting to the invitation relay.", "招待用リレーに接続中");
+    let private_search = language.text(
+        "Looking for peers on the private veranda.",
+        "非公開の縁側で参加者を探しています。",
+    );
+    let relay_connecting = language.text(
+        "Connecting to the invitation relay.",
+        "招待用リレーに接続中",
+    );
     let status = if local.is_some() {
         let addr = endpoint
             .bound_sockets()

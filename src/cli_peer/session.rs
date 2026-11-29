@@ -33,13 +33,20 @@ impl Profile {
         name: Option<&str>,
         identity: Option<&Identity>,
         favorites: &[Room],
+        history: crate::history::History,
     ) -> Result<Self> {
         let scope = scope.scope_id().unwrap_or_else(|| "public".into());
         let directory = dir.join("sessions").join(&scope);
         let mut hash = blake3::Hasher::new_derive_key("engawa/cli/session/settings/v1");
         serde_json::to_writer(
             &mut hash,
-            &(&scope, name, identity.map(|i| (&i.name, i.trip)), favorites),
+            &(
+                &scope,
+                name,
+                identity.map(|i| (&i.name, i.trip)),
+                favorites,
+                history,
+            ),
         )?;
         for key in ["ENGAWA_PEER", "ENGAWA_INVITE_RELAY"] {
             match std::env::var_os(key) {
@@ -275,7 +282,16 @@ mod tests {
     #[tokio::test]
     async fn ownership_survives_stale_descriptors_but_not_process_exit() -> Result<()> {
         let tmp = tempfile::tempdir()?;
-        let profile = || Profile::new(tmp.path(), &Scope::Public, None, None, &[]);
+        let profile = || {
+            Profile::new(
+                tmp.path(),
+                &Scope::Public,
+                None,
+                None,
+                &[],
+                crate::history::History::default(),
+            )
+        };
         let session = profile()?.listen().await?;
         assert!(profile()?.listen().await.is_err());
         let descriptor = profile()?.descriptor();

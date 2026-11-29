@@ -183,4 +183,4 @@ cargo build --bin engawa
 python tests/peers.py target/debug/engawa
 ```
 
-On Windows, pass `target/debug/engawa.exe`. The integration test uses temporary profiles and ephemeral ports, without posting to the public veranda. Leave `ENGAWA_PEER` unset for normal discovery, set it to an empty string for a loopback seed, or set it to `<endpoint-id>@127.0.0.1:<port>` to connect to that seed.
+On Windows, pass `target/debug/engawa.exe`. The integration test uses temporary profiles and ephemeral ports, without posting to the public veranda. Leave `ENGAWA_PEER` unset for normal discovery; set it to `loopback` for an isolated seed, or `<endpoint-id>@127.0.0.1:<port>` to connect to one. An empty environment value also selects a seed, but some Windows launchers drop empty values.

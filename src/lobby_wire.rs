@@ -74,7 +74,10 @@ pub(crate) fn signed_notice(
     room: &Room,
 ) -> WireResult<Vec<u8>> {
     ensure!(!room.closed(), crate::protocol::Validation::Closed);
-    ensure!(scope.accepts(room), crate::protocol::Validation::WrongVeranda);
+    ensure!(
+        scope.accepts(room),
+        crate::protocol::Validation::WrongVeranda
+    );
     scope.seal_notice(notice_bytes(NOTICE_TAG, key, seconds, sequence, room))
 }
 

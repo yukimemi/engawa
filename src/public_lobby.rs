@@ -55,11 +55,21 @@ pub(crate) fn status(joined: bool, available: Option<bool>) -> &'static str {
 
 pub(crate) fn status_pair(joined: bool, available: Option<bool>) -> (&'static str, &'static str) {
     match (joined, available) {
-        (true, Some(false)) => ("Connected to the public veranda. Public peer discovery is unavailable; retrying.", "公開の縁側に接続中（公開ピア探索は利用できません。再試行中）"),
-        (true, _) => ("Connected to the public veranda.", "公開の縁側に接続しました"),
-        (false, Some(false)) => {
-            ("No peers connected. Public peer discovery is unavailable; retrying. You can still join by invitation.", "接続中のピアはいません。公開ピア探索は利用できません。再試行中です（招待で参加できます）")
-        }
-        (false, _) => ("No peers connected. Waiting for other participants.", "接続中のピアはいません。他の参加者を待っています"),
+        (true, Some(false)) => (
+            "Connected to the public veranda. Public peer discovery is unavailable; retrying.",
+            "公開の縁側に接続中（公開ピア探索は利用できません。再試行中）",
+        ),
+        (true, _) => (
+            "Connected to the public veranda.",
+            "公開の縁側に接続しました",
+        ),
+        (false, Some(false)) => (
+            "No peers connected. Public peer discovery is unavailable; retrying. You can still join by invitation.",
+            "接続中のピアはいません。公開ピア探索は利用できません。再試行中です（招待で参加できます）",
+        ),
+        (false, _) => (
+            "No peers connected. Waiting for other participants.",
+            "接続中のピアはいません。他の参加者を待っています",
+        ),
     }
 }

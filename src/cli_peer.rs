@@ -116,7 +116,7 @@ pub(super) fn display(op: &Operation, value: &Value, json: bool) -> Result<()> {
                     writeln!(
                         out,
                         "{}: {}",
-                        m["author"].as_str().unwrap_or("名無しさん"),
+                        m["author"].as_str().unwrap_or("Anonymous"),
                         m["text"].as_str().unwrap_or_default()
                     )?;
                 }

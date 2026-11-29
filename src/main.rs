@@ -118,7 +118,14 @@ async fn auth(State(api): State<Api>, request: Request, next: Next) -> Response 
         .map(|h| h.as_bytes())
         != Some(api.authorization.as_bytes())
     {
-        return (StatusCode::UNAUTHORIZED, api.language.text("Local session token required.", "ローカルセッションの認証情報が必要です。")).into_response();
+        return (
+            StatusCode::UNAUTHORIZED,
+            api.language.text(
+                "Local session token required.",
+                "ローカルセッションの認証情報が必要です。",
+            ),
+        )
+            .into_response();
     }
     next.run(request).await
 }
@@ -138,8 +145,12 @@ fn dashboard(language: config::Language) -> Html<axum::body::Bytes> {
     let mut rendered = String::with_capacity(source.len());
     let mut rest = source;
     while let Some((prefix, token)) = rest.split_once("{{") {
-        let (pair, tail) = token.split_once("}}").expect("closed dashboard translation");
-        let (en, ja) = pair.split_once('|').expect("bilingual dashboard translation");
+        let (pair, tail) = token
+            .split_once("}}")
+            .expect("closed dashboard translation");
+        let (en, ja) = pair
+            .split_once('|')
+            .expect("bilingual dashboard translation");
         rendered.push_str(prefix);
         rendered.push_str(language.text(en, ja));
         rest = tail;
@@ -155,17 +166,24 @@ async fn ask(api: Api, op: String, data: Value) -> Result<Value, ApiError> {
     let stopped = || {
         (
             StatusCode::SERVICE_UNAVAILABLE,
-            api.language.text("Local chat worker unavailable.", "ローカルのチャットに接続できません。").to_owned(),
+            api.language
+                .text(
+                    "Local chat worker unavailable.",
+                    "ローカルのチャットに接続できません。",
+                )
+                .to_owned(),
         )
     };
     api.jobs
         .send(RequestJob::Editor { op, data, reply })
         .await
         .map_err(|_| stopped())?;
-    result
-        .await
-        .map_err(|_| stopped())?
-        .map_err(|e| (StatusCode::BAD_REQUEST, api.language.localize(e).to_string()))
+    result.await.map_err(|_| stopped())?.map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            api.language.localize(e).to_string(),
+        )
+    })
 }
 
 async fn state(State(api): State<Api>) -> Result<Json<Value>, ApiError> {
@@ -181,7 +199,12 @@ async fn action(
         op.as_str(),
         "rooms" | "join" | "leave" | "send" | "retract" | "rename" | "close"
     ) {
-        return Err((StatusCode::NOT_FOUND, api.language.text("Unknown action.", "不明な操作です。").into()));
+        return Err((
+            StatusCode::NOT_FOUND,
+            api.language
+                .text("Unknown action.", "不明な操作です。")
+                .into(),
+        ));
     }
     ask(api, op, data).await?;
     Ok(StatusCode::NO_CONTENT)
@@ -354,7 +377,9 @@ async fn main() -> Result<()> {
             Some("ja") => config::Language::Ja,
             _ => anyhow::bail!("ENGAWA_LANGUAGE must be en or ja"),
         },
-        None if matches!(cli.command, Some(Command::Peer | Command::Chat(_))) => config::Language::En,
+        None if matches!(cli.command, Some(Command::Peer | Command::Chat(_))) => {
+            config::Language::En
+        }
         None => config.language,
     };
     let dir = cli
@@ -404,7 +429,10 @@ async fn main() -> Result<()> {
     let (events, event_rx) = mpsc::channel(64);
     let network_task = tokio::spawn(async move {
         if let Err(e) = network::run(cmd_rx, events, scope, language).await {
-            eprintln!("engawa: network unavailable: {:#}", config::Language::En.localize(e));
+            eprintln!(
+                "engawa: network unavailable: {:#}",
+                config::Language::En.localize(e)
+            );
         }
     });
     let model_task = tokio::spawn(worker(model, invite_base, requests, commands, event_rx));

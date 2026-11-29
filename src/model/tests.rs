@@ -2,7 +2,15 @@ use super::*;
 use tempfile::tempdir;
 
 fn public_model(dir: &Path) -> Result<Model> {
-    Model::open(dir, vec![], Scope::Public, None, None, History::default(), Language::En)
+    Model::open(
+        dir,
+        vec![],
+        Scope::Public,
+        None,
+        None,
+        History::default(),
+        Language::En,
+    )
 }
 
 fn named(trip: bool) -> Identity {
@@ -622,7 +630,17 @@ fn archive_is_readable_but_never_widens_offers_or_direct_need() -> Result<()> {
         days: 30,
         posts: 1000,
     };
-    let open = || Model::open(dir.path(), vec![], Scope::Public, None, None, history, Language::En);
+    let open = || {
+        Model::open(
+            dir.path(),
+            vec![],
+            Scope::Public,
+            None,
+            None,
+            history,
+            Language::En,
+        )
+    };
     let mut m = open()?;
     let room = enter(&mut m, "archive", true)?;
     m.durable.execute_batch("PRAGMA synchronous=OFF")?;
@@ -781,7 +799,15 @@ fn quiet_rooms_keep_local_age_separate_from_the_wire_and_receipt_expiry() -> Res
         days: 30,
         posts: POSTS,
     };
-    let mut model = Model::open(dir.path(), vec![], Scope::Public, None, None, history, Language::En)?;
+    let mut model = Model::open(
+        dir.path(),
+        vec![],
+        Scope::Public,
+        None,
+        None,
+        history,
+        Language::En,
+    )?;
     let room = enter(&mut model, "quiet", true)?;
     let key = SigningKey::from_bytes(&[42; 32]);
     let stamp = now() - WEEK - 1000;
