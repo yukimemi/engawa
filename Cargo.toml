@@ -18,7 +18,7 @@ clap = { version = "4.6.10", features = ["derive", "env"] }
 dirs = "7"
 distributed-topic-tracker = "0.3.8"
 ed25519-dalek = "3"
-futures-lite = "2"
+futures-lite = "2.6.1"
 getrandom = { version = "0.3", features = ["std"] }
 hex = "0.4"
 iroh = { version = "1.5", default-features = false, features = ["tls-ring"] }
