@@ -684,7 +684,6 @@ async function connect(mode, release) {
       s.endpoint = snapshot.endpoint;
       s.relay = snapshot.relay;
       if (Array.isArray(snapshot.rooms)) {
-        s.mode = 'lobby';
         s.room = snapshot.room;
         s.rooms = snapshot.rooms;
         renderRooms(s.rooms);
@@ -712,7 +711,7 @@ async function mutate(action, accepted, needsConnection = true) {
   s.busy = true; error(); controls();
   try {
     await action(s);
-    if (session === s && accepted) accepted();
+    if (session === s && accepted) accepted(s);
   } catch (e) {
     if (session === s) error(diagnostic(e));
   } finally {
@@ -815,7 +814,7 @@ $('share-veranda').onclick = async () => {
 $('join').onclick = () => connect(invite?.direct ? 'direct' : 'lobby');
 $('retry').onclick = () => { if (confirmDisconnect()) connect(session?.mode || retryMode); };
 $('open-lobby').onclick = () => connect('lobby');
-$('back-to-lobby').onclick = () => mutate(s => s.guest.leave_room(), undefined, false);
+$('back-to-lobby').onclick = () => mutate(s => s.guest.leave_room(), s => { s.mode = 'lobby'; }, false);
 $('leave').onclick = () => {
   if (!confirmDisconnect()) return;
   history.replaceState(null, '', cleanBase());

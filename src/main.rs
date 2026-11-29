@@ -11,7 +11,7 @@ mod scope;
 
 use std::{
     collections::VecDeque,
-    io::{Read, Write},
+    io::{IsTerminal, Read, Write},
     path::PathBuf,
     time::Duration,
 };
@@ -157,6 +157,30 @@ fn dashboard(language: config::Language) -> Html<axum::body::Bytes> {
     }
     rendered.push_str(rest);
     Html(rendered.into())
+}
+
+fn browser_launch_failed(
+    mut output: impl Write,
+    terminal: bool,
+    language: config::Language,
+    address: &str,
+) -> std::io::Result<()> {
+    if terminal {
+        let hint = language.text(
+            "Could not launch the browser. Open this private session URL yourself; do not share it:",
+            "ブラウザーを起動できません。このセッション専用の URL を手動で開いてください。共有しないでください：",
+        );
+        writeln!(output, "{hint} {address}")
+    } else {
+        writeln!(
+            output,
+            "{}",
+            language.text(
+                "Could not launch the browser. Run engawa web in a terminal for the private session URL.",
+                "ブラウザーを起動できません。端末で engawa web を実行するとセッション専用の URL を確認できます。",
+            )
+        )
+    }
 }
 
 type ApiError = (StatusCode, String);
@@ -493,7 +517,8 @@ async fn main() -> Result<()> {
     } else {
         let address = format!("{url}/#token={token}");
         if webbrowser::open(&address).is_err() {
-            eprintln!("Could not launch the browser. Set a default browser or use the CLI.");
+            let stderr = std::io::stderr();
+            browser_launch_failed(stderr.lock(), stderr.is_terminal(), language, &address)?;
         }
         eprintln!("Engawa is listening at {url}. Ctrl-C to leave.");
     }
@@ -505,4 +530,21 @@ async fn main() -> Result<()> {
     model_task.await?;
     let _ = tokio::time::timeout(Duration::from_secs(2), network_task).await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manual_dashboard_recovery_only_shows_the_token_in_a_terminal() {
+        let url = "http://127.0.0.1:1234/#token=private-session";
+        for terminal in [false, true] {
+            let mut output = Vec::new();
+            browser_launch_failed(&mut output, terminal, config::Language::En, url).unwrap();
+            let output = String::from_utf8(output).unwrap();
+            assert_eq!(output.contains(url), terminal);
+            assert_eq!(output.contains("private-session"), terminal);
+        }
+    }
 }
