@@ -110,11 +110,13 @@ def run():
             expect(draft).to_have_value('')
         page.clock.set_system_time(datetime.now(timezone.utc))
         messages.evaluate('(el) => el.scrollTop = el.scrollHeight')
-        for width, height in ((320, 568), (360, 640), (360, 780), (390, 844), (640, 360), (390, 400)):
+        for width, height in ((320, 568), (360, 640), (360, 780), (360, 803), (390, 844), (640, 360), (390, 400)):
             page.set_viewport_size({'width': width, 'height': height})
             expect(loc('#send')).to_be_in_viewport(ratio=1)
             expect(loc('#open-settings')).to_be_in_viewport(ratio=1)
-            assert loc('#room-header').bounding_box()['height'] <= 64
+            header_height = loc('#room-header').bounding_box()['height']
+            composer_height = loc('#compose').bounding_box()['height']
+            assert header_height <= 64
             assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
             assert messages.bounding_box()['height'] > 100
             if height >= 568:
@@ -123,16 +125,26 @@ def run():
                     const list = row.parentElement.getBoundingClientRect();
                     return bounds.top >= list.top && bounds.bottom <= list.bottom;
                 }).length''')
-                assert visible >= 3
+                assert visible >= 3, (width, height, visible)
+                assert composer_height < 130, (width, height, composer_height)
+                assert messages.bounding_box()['height'] > height * .4
+                print(f'{width}x{height}: {visible} visible posts, header {header_height:.1f}px, composer {composer_height:.1f}px')
             one_line = draft.bounding_box()['height']
+            draft.fill('日' * 307)
+            expect(loc('#size')).not_to_have_class('near-limit')
+            draft.fill('日' * 308)
+            expect(loc('#size')).to_have_class('near-limit')
+            expect(loc('#send')).to_be_enabled()
             draft.fill('日' * 350)
             expect(loc('#send')).to_be_disabled()
             expect(loc('#size')).to_have_text('1050 / 1024 バイト')
+            expect(loc('#size')).to_have_class('over-limit')
             draft.fill('one\n two\n three')
             assert one_line < draft.bounding_box()['height'] <= height * .3 + 1
             expect(loc('#send')).to_be_in_viewport(ratio=1)
             expect(draft).to_be_focused()
             draft.fill('')
+            expect(loc('#size')).not_to_have_class('near-limit')
             loc('#open-settings').click()
             expect(loc('#settings-dialog')).to_be_visible()
             expect(loc('#room-policy')).to_be_visible()
@@ -143,6 +155,17 @@ def run():
             expect(loc('#settings-dialog')).to_be_hidden()
             expect(loc('#open-settings')).to_be_focused()
         page.set_viewport_size({'width': 1280, 'height': 800})
+        # Measuring a tall draft must not clamp a reader near (but not at) the tail.
+        draft.fill('line\n' * 40)
+        messages.evaluate('(el) => el.scrollTop = el.scrollHeight - el.clientHeight - 24')
+        list_top = messages.evaluate('(el) => el.scrollTop')
+        draft.fill('line\n' * 41)
+        assert abs(messages.evaluate('(el) => el.scrollTop') - list_top) < 2
+        draft.fill('')
+        messages.evaluate('(el) => el.scrollTop = el.scrollHeight')
+        draft.fill('line\n' * 40)
+        assert messages.evaluate('(el) => el.scrollHeight - el.clientHeight - el.scrollTop') < 8
+        draft.fill('')
         loc('#posting-identity').click()
         expect(loc('#handle')).to_be_focused()
         loc('#handle').fill('Layout handle')
@@ -193,7 +216,7 @@ def run():
         page.set_viewport_size({'width': 1280, 'height': 800})
         side_by_side(prompt)
         enter('New layout room')
-        phone = browser.new_page(viewport={'width': 360, 'height': 780}, is_mobile=True, has_touch=True)
+        phone = browser.new_page(viewport={'width': 360, 'height': 803}, is_mobile=True, has_touch=True)
         try:
             phone.goto(invitation)
             phone.locator('#join').click()

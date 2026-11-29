@@ -103,9 +103,11 @@ function resizeDraft() {
   if ($('chat').hidden) return;
   sizedDraft = draft.value;
   const atEnd = messages.scrollHeight - messages.clientHeight - messages.scrollTop < 8;
+  const listTop = messages.scrollTop, draftTop = draft.scrollTop;
   draft.style.height = 'auto';
   draft.style.height = `${draft.scrollHeight + draft.offsetHeight - draft.clientHeight}px`;
-  if (atEnd) messages.scrollTop = messages.scrollHeight;
+  draft.scrollTop = draftTop;
+  messages.scrollTop = atEnd ? messages.scrollHeight : listTop;
 }
 
 messages.addEventListener('scroll', () => {
@@ -513,6 +515,7 @@ function controls() {
   $('chat').hidden = !inRoom;
   const text = $('draft').value, length = utf8.encode(text).length;
   label($('size'), msg('bytes', length));
+  $('size').classList.toggle('near-limit', length >= 922 && length <= 1024);
   $('size').classList.toggle('over-limit', length > 1024);
   draft.setAttribute('aria-invalid', String(length > 1024));
   if (inRoom && (enteringChat || sizedDraft !== text)) resizeDraft();
