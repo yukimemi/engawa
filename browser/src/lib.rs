@@ -4,6 +4,8 @@ mod invite;
 mod lobby_wire;
 #[path = "../../src/protocol.rs"]
 mod protocol;
+#[path = "../../src/scope.rs"]
+mod scope;
 mod session;
 mod storage;
 mod transcript;
@@ -73,7 +75,7 @@ enum Action {
     Send(String),
     Retract(String),
     Enter(TopicId),
-    Create(Room),
+    Create(String, bool),
     Leave,
 }
 
@@ -156,8 +158,7 @@ impl Lobby {
     }
 
     pub async fn create(&self, name: String, history: bool) -> Result<(), JsError> {
-        let room = Room::new(&name, history).map_err(js)?;
-        self.guest.command(Action::Create(room)).await
+        self.guest.command(Action::Create(name, history)).await
     }
 
     pub async fn leave_room(&self) -> Result<(), JsError> {
@@ -214,13 +215,13 @@ async fn start(
     let stop = CancellationToken::new();
     let listener = signal.map(|s| AbortListener::new(s, &stop)).transpose()?;
     let mut router: Option<Router> = None;
-    let public = room.is_none();
+    let lobby = room.is_none();
     let connecting = Session::connect(bootstrap, room, &mut router, &on_update);
     let connected = tokio::select! {
         biased;
         _ = stop.cancelled() => Err(anyhow!("参加を中止しました")),
         result = time::timeout(Duration::from_secs(30), connecting) => {
-            result.unwrap_or_else(|_| Err(anyhow!(if public {
+            result.unwrap_or_else(|_| Err(anyhow!(if lobby {
                 "ロビーに接続できません。招待元がオンラインか確認してください"
             } else {
                 "部屋に接続できません。招待元が同じ部屋にいるか確認してください"
@@ -258,7 +259,7 @@ async fn start(
             |err| format!("接続が終了しました: {err}"),
             |_| "退出しました".into(),
         );
-        let snapshot = if public {
+        let snapshot = if lobby {
             serde_json::json!({"status": status, "connected": false, "room": null, "rooms": [], "messages": []})
         } else {
             serde_json::json!({"status": status, "connected": false, "messages": []})

@@ -17,13 +17,20 @@ function parseInviteUrl(url) {
   const hash = url.hash;
   if (!hash) throw new Error('engawa の「ロビーに招待する」または「この部屋に招待する」から作ったリンクを開いてください。');
   if (hash.length > 2048 || url.search || url.username || url.password) throw new Error(invalid);
-  const params = new URLSearchParams(hash.slice(1)), lobby = params.get('kind') === 'lobby';
+  const params = new URLSearchParams(hash.slice(1)), version = params.get('v');
+  if (version !== '1' && version !== '2') throw new Error(invalid);
+  const lobby = params.get('kind') === 'lobby';
   const keys = lobby ? ['v', 'kind', 'peer', 'relay'] : ['v', 'room', 'name', 'history', 'peer', 'relay'];
-  if ([...params].length !== keys.length || keys.some(key => !params.has(key)) || params.get('v') !== '1') throw new Error(invalid);
-  const peer = params.get('peer'), relay = params.get('relay');
-  if (lobby) return {v: 1, kind: 'lobby', peer, relay};
+  if (version === '2') keys.push('veranda', 'key');
+  if ([...params].length !== keys.length || keys.some(key => !params.has(key))) throw new Error(invalid);
+  const route = {v: Number(version), peer: params.get('peer'), relay: params.get('relay')};
+  if (version === '2') {
+    route.veranda = params.get('veranda');
+    route.key = params.get('key');
+  }
+  if (lobby) return {...route, kind: 'lobby'};
   if (!['0', '1'].includes(params.get('history'))) throw new Error(invalid);
-  return {v: 1, room: params.get('room'), name: params.get('name'), history: params.get('history') === '1', peer, relay};
+  return {...route, room: params.get('room'), name: params.get('name'), history: params.get('history') === '1'};
 }
 
 async function loadRuntime() {
@@ -48,15 +55,21 @@ function controls() {
   const lobby = s ? s.mode === 'lobby' : invite?.data.kind === 'lobby';
   const inRoom = !!s?.guest && (!lobby || !!s.room);
   const info = lobby ? s?.rooms.find(r => r.id === s.room) : invite?.data;
-  label($('room-name'), info ? '#' + info.name : lobby ? '公開ロビー' : 'engawa への招待');
+  const veranda = invite?.data.veranda;
+  label($('veranda-name'), invite ? veranda ?? 'みんなの縁側' : '縁側');
+  label($('room-name'), info ? '#' + info.name : lobby ? veranda ?? 'みんなの縁側' : 'engawa への招待');
+  label($('directory-title'), veranda ? 'この縁側の部屋' : '公開の部屋');
+  label($('visibility'), veranda
+    ? '招待制です。部屋のリンクでも、この縁側全体に入れます。受け取った人はどの招待リンクも転送できます。'
+    : invite ? 'みんなの縁側の部屋は公開です。' : '');
   label($('policy'), info ? policy(info.history) : '');
   $('help').hidden = !invite || !!s;
   $('host-note').hidden = !invite || !!s;
-  label($('host-note'), lobby ? '招待した人の engawa が起動していれば接続できます。参加前には接続しません。'
-    : '部屋に直接参加するには、招待した人がこの部屋を開いている必要があります。「ロビーへ」なら、その人の engawa を経由して別の公開の部屋も選べます。');
+  label($('host-note'), lobby ? 'リンクを作った PC で engawa が起動していれば接続できます。参加前には接続しません。'
+    : '部屋に直接参加するには、リンクを作った PC でこの部屋を開いておく必要があります。「ロビーへ」なら、この縁側の別の部屋も選べます。');
   $('join').hidden = !!s || (!!retryMode && !(retryMode === 'lobby' && invite?.direct));
   $('join').disabled = !invite;
-  label($('join'), lobby ? 'ロビーに参加する' : '参加する');
+  label($('join'), veranda ? 'おじゃまする' : lobby ? 'ロビーに参加する' : '参加する');
   $('open-lobby').hidden = !invite?.direct || lobby || retryMode === 'lobby';
   $('open-lobby').disabled = !!s?.busy;
   label($('open-lobby'), s?.guest ? 'この部屋を退室してロビーへ' : 'ロビーへ');
@@ -110,7 +123,8 @@ async function prepare() {
     const module = await loadRuntime();
     if (revision !== current) return;
     const direct = data.kind !== 'lobby' ? JSON.stringify(data) : null;
-    const lobby = JSON.stringify({v: 1, kind: 'lobby', peer: data.peer, relay: data.relay});
+    const {v, peer, relay, veranda, key} = data;
+    const lobby = JSON.stringify({v, kind: 'lobby', peer, relay, veranda, key});
     try {
       if (direct) module.validate_invite(direct);
       module.validate_lobby_invite(lobby);

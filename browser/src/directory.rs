@@ -8,6 +8,7 @@ use serde::{Serialize, Serializer};
 use crate::{
     lobby_wire::{HINT_TTL, MAX_HINT_ROOMS, MAX_ROOM_PEERS, room_topic},
     protocol::{DEFAULTS, PRESENCE, ROOMS, Room},
+    scope::Scope,
 };
 
 struct Listing {
@@ -26,10 +27,10 @@ fn recent(stamp: u64, now: u64) -> bool {
 }
 
 impl Directory {
-    pub fn new() -> Self {
+    pub fn new(scope: &Scope) -> Self {
         let mut rooms = BTreeMap::new();
         for (name, _, history) in DEFAULTS {
-            let room = Room::new(name, history).expect("valid built-in room");
+            let room = scope.room(name, history).expect("valid built-in room");
             rooms.insert(
                 room_topic(&room.id).expect("valid built-in topic"),
                 Listing {
@@ -185,7 +186,7 @@ mod tests {
 
     #[test]
     fn presence_and_hints_age_from_the_signature_not_the_forwarder() {
-        let mut dir = Directory::new();
+        let mut dir = Directory::new(&Scope::Public);
         let room = Room::new("遠くの部屋", true).unwrap();
         let topic = room_topic(&room.id).unwrap();
         let peer = SecretKey::generate().public();
@@ -203,7 +204,7 @@ mod tests {
 
     #[test]
     fn a_first_occupant_can_still_learn_peers_when_unsolicited_hints_are_full() {
-        let mut dir = Directory::new();
+        let mut dir = Directory::new(&Scope::Public);
         let origin = SecretKey::generate().public();
         for i in 0..ROOMS {
             let room = Room::new(&i.to_string(), false).unwrap();

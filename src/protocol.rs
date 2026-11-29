@@ -1,4 +1,4 @@
-//! Engawa v1 room identities, signed records, and gossip payloads.
+//! Shared room identities, signed records, and gossip payloads.
 
 use anyhow::{Result, ensure};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
@@ -86,7 +86,7 @@ pub(crate) struct Room {
 }
 
 impl Room {
-    fn identity(name: &str, history: bool) -> Result<blake3::Hash> {
+    pub(crate) fn identity(name: &str, history: bool) -> Result<blake3::Hash> {
         ensure!(
             !name.is_empty()
                 && name.len() <= 96

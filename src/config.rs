@@ -1,10 +1,49 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize};
 use teravars::{Engine, discover_config_files, load_merged, system_context};
 
 use crate::protocol::Room;
+use crate::scope::Scope;
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Veranda {
+    name: String,
+    key: String,
+}
+
+impl Veranda {
+    fn validate_name(name: &str) -> Result<()> {
+        ensure!(
+            crate::scope::valid_veranda_name(name),
+            "veranda name must be 1–96 UTF-8 bytes without control characters, template tags or surrounding whitespace"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn into_scope(self) -> Result<(Scope, String)> {
+        Self::validate_name(&self.name)?;
+        Ok((Scope::from_key_hex(&self.key)?, self.name))
+    }
+
+    pub(crate) fn generate(name: String) -> Result<String> {
+        Self::validate_name(&name)?;
+        let mut key = [0u8; 32];
+        getrandom::fill(&mut key)?;
+        #[derive(Serialize)]
+        struct Snippet {
+            veranda: Veranda,
+        }
+        Ok(toml::to_string(&Snippet {
+            veranda: Veranda {
+                name,
+                key: hex::encode(key),
+            },
+        })?)
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -12,6 +51,7 @@ pub(crate) struct Config {
     pub auto_update: bool,
     pub data_dir: Option<PathBuf>,
     pub invite_base: String,
+    pub veranda: Option<Veranda>,
     #[serde(deserialize_with = "favorites")]
     pub favorites: Vec<Room>,
 }
@@ -22,6 +62,7 @@ impl Default for Config {
             auto_update: true,
             data_dir: None,
             invite_base: "https://yukimemi.github.io/engawa/".into(),
+            veranda: None,
             favorites: Vec::new(),
         }
     }
@@ -75,11 +116,22 @@ impl Config {
         if files.is_empty() {
             return Ok(Self::default());
         }
-        let mut table = load_merged(files, &mut Engine::default(), &system_context())?.config;
+        // Parser and template diagnostics can quote the line containing a bearer key.
+        let mut table = load_merged(files, &mut Engine::default(), &system_context())
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "could not load Engawa config in {} (check TOML, includes and templates)",
+                    base.display()
+                )
+            })?
+            .config;
         table.remove("vars");
-        let mut cfg: Self = toml::Value::Table(table)
-            .try_into()
-            .with_context(|| format!("invalid Engawa config in {}", base.display()))?;
+        let mut cfg: Self = toml::Value::Table(table).try_into().map_err(|_| {
+            anyhow::anyhow!(
+                "invalid Engawa configuration fields or values in {}",
+                base.display()
+            )
+        })?;
         if let Some(dir) = &mut cfg.data_dir {
             ensure!(
                 !dir.as_os_str().is_empty(),

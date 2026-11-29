@@ -1,4 +1,4 @@
-//! Mainline bootstraps the public lobby only. Room payloads never enter the DHT.
+//! Mainline bootstraps only the chosen lobby. Room payloads never enter the DHT.
 //! With `ENGAWA_PEER` set, use loopback QUIC instead: an empty value starts a seed;
 //! `<endpoint-id>@127.0.0.1:<port>` connects to a seed's `local peer ...` status.
 
@@ -26,12 +26,21 @@ use iroh_gossip::{
 use tokio::{sync::mpsc, task::JoinSet, time};
 
 use crate::lobby_wire::{
-    HINT_TTL, InviteRelay, MAX_HINT_ROOMS, MAX_ROOM_PEERS, REFRESH, lobby_topic, open_notice,
-    room_topic, signed_notice,
+    HINT_TTL, InviteRelay, MAX_HINT_ROOMS, MAX_ROOM_PEERS, REFRESH, open_notice, room_topic,
+    signed_notice,
 };
-use crate::protocol::{MAX_ROOM_FRAME, ROOM_TRAILER, Room, public_relay};
+use crate::protocol::{MAX_ROOM_FRAME, Room, public_relay};
+use crate::scope::Scope;
 
 const LOBBY: &str = "engawa/public-lobby/v1";
+
+fn tracker_config(scope: &Scope) -> (TrackerId, Vec<u8>) {
+    let topic = TrackerId::from_hash(scope.lobby_topic().as_bytes());
+    let secret = scope
+        .rendezvous_secret()
+        .map_or_else(|| LOBBY.as_bytes().to_vec(), |s| s.to_vec());
+    (topic, secret)
+}
 
 #[derive(Debug)]
 pub enum Cmd {
@@ -103,6 +112,7 @@ fn unix_seconds() -> u64 {
 }
 
 async fn announce(
+    scope: &Scope,
     tx: &GossipSender,
     room: Option<&Subscription>,
     key: &SecretKey,
@@ -110,7 +120,7 @@ async fn announce(
 ) -> Result<()> {
     if let Some(r) = room {
         *seq += 1;
-        tx.broadcast(signed_notice(key, unix_seconds(), *seq, &r.room).into())
+        tx.broadcast(signed_notice(scope, key, unix_seconds(), *seq, &r.room)?.into())
             .await?;
     }
     Ok(())
@@ -147,7 +157,11 @@ async fn emit(tx: &mpsc::Sender<Event>, event: Event) -> Result<()> {
         .map_err(|_| anyhow!("local event receiver closed"))
 }
 
-pub async fn run(mut cmd: mpsc::Receiver<Cmd>, events: mpsc::Sender<Event>) -> Result<()> {
+pub async fn run(
+    mut cmd: mpsc::Receiver<Cmd>,
+    events: mpsc::Sender<Event>,
+    scope: Scope,
+) -> Result<()> {
     let local = env::var_os("ENGAWA_PEER");
     let relay = env::var_os("ENGAWA_INVITE_RELAY");
     ensure!(
@@ -192,8 +206,7 @@ pub async fn run(mut cmd: mpsc::Receiver<Cmd>, events: mpsc::Sender<Event>) -> R
     let router = Router::builder(endpoint.clone())
         .accept(iroh_gossip::ALPN, gossip.clone())
         .spawn();
-    let tracker_topic = TrackerId::from(LOBBY);
-    let lobby_id = lobby_topic();
+    let lobby_id = scope.lobby_topic();
     let (lobby_tx, mut lobby_rx) = gossip
         .subscribe_with_opts(
             lobby_id,
@@ -202,16 +215,14 @@ pub async fn run(mut cmd: mpsc::Receiver<Cmd>, events: mpsc::Sender<Event>) -> R
         .await?
         .split();
 
-    // DHT startup can take a long time. A relay invitation does not need the public lobby.
+    // DHT startup can take a long time. Relay invitations do not depend on it.
     let mut discovery = JoinSet::new();
     let mut tracker = None;
     if discover {
-        let publisher = RecordPublisher::builder(
-            tracker_topic,
-            SigningKey::from_bytes(&key.to_bytes()),
-            LOBBY.as_bytes(),
-        )
-        .build();
+        let (topic, secret) = tracker_config(&scope);
+        let publisher =
+            RecordPublisher::builder(topic, SigningKey::from_bytes(&key.to_bytes()), secret)
+                .build();
         let gossip = gossip.clone();
         discovery.spawn(async move {
             gossip
@@ -220,6 +231,11 @@ pub async fn run(mut cmd: mpsc::Receiver<Cmd>, events: mpsc::Sender<Event>) -> R
         });
     }
     let mut relay_status = endpoint.home_relay_status().stream();
+    let lobby_label = if matches!(scope, Scope::Public) {
+        "公開ロビー"
+    } else {
+        "非公開ロビー"
+    };
     let status = if local.is_some() {
         let addr = endpoint
             .bound_sockets()
@@ -230,7 +246,7 @@ pub async fn run(mut cmd: mpsc::Receiver<Cmd>, events: mpsc::Sender<Event>) -> R
     } else if !discover {
         "招待用リレーに接続中".into()
     } else {
-        "公開ロビーのピアを探索中".into()
+        format!("{lobby_label}のピアを探索中")
     };
     emit(&events, Event::Status(status)).await?;
     let mut room: Option<Subscription> = None;
@@ -241,11 +257,11 @@ pub async fn run(mut cmd: mpsc::Receiver<Cmd>, events: mpsc::Sender<Event>) -> R
     loop {
         tokio::select! {
             Some(result) = discovery.join_next(), if !discovery.is_empty() => {
-                match result.context("public lobby discovery task stopped").and_then(|r| r) {
+                match result.context("lobby discovery task stopped").and_then(|r| r) {
                     Ok(topic) => tracker = Some(topic),
                     Err(e) => {
-                        eprintln!("engawa: public lobby unavailable: {e:#}");
-                        emit(&events, Event::Status("公開ロビーに接続できません（招待で参加できます）".into())).await?;
+                        eprintln!("engawa: lobby unavailable: {e:#}");
+                        emit(&events, Event::Status(format!("{lobby_label}に接続できません（招待で参加できます）"))).await?;
                     }
                 }
             },
@@ -268,29 +284,28 @@ pub async fn run(mut cmd: mpsc::Receiver<Cmd>, events: mpsc::Sender<Event>) -> R
                 None => break,
                 Some(Cmd::Leave) => room = None,
                 Some(Cmd::Join(meta)) => {
+                    ensure!(scope.accepts(&meta), "部屋はこの縁側に属していません");
                     let topic = room_topic(&meta.id).context("invalid room id")?;
+                    ensure!(topic != lobby_id, "ロビーは部屋として開けません");
                     if room.as_ref().is_some_and(|r| r.topic == topic) { continue; }
                     let opts = JoinOptions::with_bootstrap(hints.peers(topic, unix_seconds())).with_subscription_capacity(256);
                     let (tx, rx) = gossip.subscribe_with_opts(topic, opts).await?.split();
                     emit(&events, Event::Subscribed(meta.id.clone())).await?;
                     room = Some(Subscription { topic, room: meta, tx, rx });
-                    announce(&lobby_tx, room.as_ref(), key, &mut seq).await?;
+                    announce(&scope, &lobby_tx, room.as_ref(), key, &mut seq).await?;
                 }
-                Some(Cmd::Send(mut payload)) => {
+                Some(Cmd::Send(payload)) => {
                     if let Some(r) = &room && !payload.is_empty() && payload.len() <= MAX_ROOM_FRAME {
-                        // Identical requests/responses must still pass gossip's content-hash dedup.
                         seq += 1;
-                        payload.reserve(ROOM_TRAILER);
-                        payload.extend_from_slice(&me.as_bytes()[..8]);
-                        payload.extend_from_slice(&seq.to_be_bytes());
-                        r.tx.broadcast(payload.into()).await?;
+                        let wire = scope.seal_room(r.topic, payload, me, seq)?;
+                        r.tx.broadcast(wire.into()).await?;
                     }
                 }
             },
             event = lobby_rx.next() => match event.context("lobby subscription closed")?? {
                 GossipEvent::Received(msg) => {
                     let now = unix_seconds();
-                    if let Some((peer, topic, meta, stamp)) = open_notice(&msg.content, now)
+                    if let Some((peer, topic, meta, stamp)) = open_notice(&scope, &msg.content, now)
                         && peer != me {
                         hints.remember(topic, peer, stamp.min(now));
                         if let Some(r) = &room && r.topic == topic && !r.rx.is_joined() {
@@ -300,19 +315,21 @@ pub async fn run(mut cmd: mpsc::Receiver<Cmd>, events: mpsc::Sender<Event>) -> R
                     }
                 }
                 GossipEvent::NeighborUp(_) => {
-                    announce(&lobby_tx, room.as_ref(), key, &mut seq).await?;
-                    if discover { emit(&events, Event::Status("公開ロビーに接続".into())).await?; }
+                    announce(&scope, &lobby_tx, room.as_ref(), key, &mut seq).await?;
+                    if discover { emit(&events, Event::Status(format!("{lobby_label}に接続"))).await?; }
                 }
                 GossipEvent::NeighborDown(_) if discover && !lobby_rx.is_joined() => {
-                    emit(&events, Event::Status("公開ロビーのピアを探索中".into())).await?;
+                    emit(&events, Event::Status(format!("{lobby_label}のピアを探索中"))).await?;
                 }
                 _ => {}
             },
             event = async { match &mut room { Some(r) => r.rx.next().await, None => pending().await } } => {
                 let r = room.as_ref().expect("room event requires subscription");
                 match event.context("room subscription closed")?? {
-                    GossipEvent::Received(msg) if msg.content.len() > ROOM_TRAILER && msg.content.len() <= MAX_ROOM_FRAME + ROOM_TRAILER => {
-                        emit(&events, Event::Room(r.room.id.clone(), msg.content[..msg.content.len()-ROOM_TRAILER].to_vec())).await?;
+                    GossipEvent::Received(msg) => {
+                        if let Some(payload) = scope.open_room(r.topic, &msg.content) {
+                            emit(&events, Event::Room(r.room.id.clone(), payload.into_owned())).await?;
+                        }
                     }
                     GossipEvent::NeighborUp(_) | GossipEvent::Lagged => {
                         emit(&events, Event::Ready(r.room.id.clone())).await?;
@@ -325,7 +342,7 @@ pub async fn run(mut cmd: mpsc::Receiver<Cmd>, events: mpsc::Sender<Event>) -> R
                 if !lobby_rx.is_joined() && let Some(seed) = seed {
                     lobby_tx.join_peers(vec![seed]).await?;
                 }
-                announce(&lobby_tx, room.as_ref(), key, &mut seq).await?;
+                announce(&scope, &lobby_tx, room.as_ref(), key, &mut seq).await?;
             }
             _ = events.closed() => break,
         }
@@ -342,9 +359,29 @@ mod tests {
     #[test]
     fn lobby_topic_matches_the_native_discovery_tracker() {
         assert_eq!(
-            lobby_topic(),
+            Scope::Public.lobby_topic(),
             TopicId::from_bytes(TrackerId::from(LOBBY).hash())
         );
+        assert_eq!(
+            tracker_config(&Scope::Public),
+            (TrackerId::from(LOBBY), LOBBY.as_bytes().to_vec())
+        );
+    }
+
+    #[test]
+    fn private_discovery_uses_the_scoped_lobby_and_a_separate_rendezvous_secret() {
+        let root = [7; 32];
+        let a = Scope::from_key_hex(&hex::encode(root)).unwrap();
+        let b = Scope::from_key_hex(&"01".repeat(32)).unwrap();
+        let (topic, secret) = tracker_config(&a);
+        assert_eq!(&topic.hash(), a.lobby_topic().as_bytes());
+        assert_ne!(topic, TrackerId::from(LOBBY));
+        assert_ne!(topic.hash(), root);
+        assert_ne!(secret.as_slice(), root.as_slice());
+        assert_ne!(secret.as_slice(), topic.hash().as_slice());
+        let (other_topic, other_secret) = tracker_config(&b);
+        assert_ne!(topic, other_topic);
+        assert_ne!(secret, other_secret);
     }
 
     #[test]
@@ -352,8 +389,8 @@ mod tests {
         let mut hints = Hints::default();
         let room = Room::new("本棚", false).unwrap();
         let key = SecretKey::generate();
-        let wire = signed_notice(&key, 1000, 7, &room);
-        let (peer, topic, _, stamp) = open_notice(&wire, 1119).unwrap();
+        let wire = signed_notice(&Scope::Public, &key, 1000, 7, &room).unwrap();
+        let (peer, topic, _, stamp) = open_notice(&Scope::Public, &wire, 1119).unwrap();
         hints.remember(topic, peer, stamp);
         assert_eq!(hints.peers(topic, 1120).next(), Some(key.public()));
         assert!(hints.peers(topic, 1121).next().is_none());

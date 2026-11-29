@@ -167,6 +167,89 @@ fn lobby_bootstrap_cannot_smuggle_a_room_or_alternate_address() {
 }
 
 #[test]
+fn private_room_invite_binds_the_key_and_policy_but_not_the_display_label() {
+    let key = "ab".repeat(32);
+    let scope = scope::Scope::from_key_hex(&key).unwrap();
+    let room = scope.room("質問", true).unwrap();
+    let fields = json!({
+        "v": 2, "room": room.id, "name": room.name, "history": true,
+        "peer": iroh::SecretKey::generate().public().to_string(),
+        "relay": "https://relay.example.org/", "veranda": "友人の縁側", "key": key,
+    });
+    let direct = Invite::parse(&fields.to_string()).unwrap();
+    let directory = directory::Directory::new(&direct.bootstrap.scope);
+    let topic = room_topic(&direct.room.id).unwrap();
+    assert_eq!(directory.room(topic).unwrap().id, room.id);
+    assert!(
+        directory::Directory::new(&scope::Scope::Public)
+            .room(topic)
+            .is_err()
+    );
+
+    let mut renamed = fields.clone();
+    renamed["veranda"] = json!("同じ鍵の別名");
+    assert_eq!(
+        Invite::parse(&renamed.to_string()).unwrap().room.id,
+        room.id
+    );
+    for (key, value) in [
+        ("key", json!("ce".repeat(32))),
+        ("key", json!("AB".repeat(32))),
+        ("key", json!("ab")),
+        ("room", json!(Room::new("質問", true).unwrap().id)),
+        ("history", json!(false)),
+        ("v", json!(1)),
+        ("veranda", json!("")),
+        ("veranda", json!("改\n行")),
+    ] {
+        let mut invalid = fields.clone();
+        invalid[key] = value;
+        assert!(Invite::parse(&invalid.to_string()).is_err(), "{key}");
+    }
+    let mut stripped = fields;
+    stripped["v"] = json!(1);
+    stripped.as_object_mut().unwrap().remove("key");
+    stripped.as_object_mut().unwrap().remove("veranda");
+    assert!(Invite::parse(&stripped.to_string()).is_err());
+}
+
+#[test]
+fn lobby_parser_never_guesses_the_version_or_ignores_a_present_field() {
+    let public = json!({
+        "v": 1, "kind": "lobby", "peer": iroh::SecretKey::generate().public().to_string(),
+        "relay": "https://relay.example.org/",
+    });
+    let mut private = public.clone();
+    private["v"] = json!(2);
+    private["key"] = json!("ef".repeat(32));
+    private["veranda"] = json!("うちの縁側");
+    assert_ne!(
+        Bootstrap::lobby(&private.to_string())
+            .unwrap()
+            .scope
+            .lobby_topic(),
+        Bootstrap::lobby(&public.to_string())
+            .unwrap()
+            .scope
+            .lobby_topic(),
+    );
+    for field in ["key", "veranda"] {
+        let mut missing = private.clone();
+        missing.as_object_mut().unwrap().remove(field);
+        assert!(Bootstrap::lobby(&missing.to_string()).is_err());
+        for value in [Value::Null, private[field].clone()] {
+            let mut extra = public.clone();
+            extra[field] = value;
+            assert!(Bootstrap::lobby(&extra.to_string()).is_err());
+        }
+    }
+    let duplicate = private.to_string().replacen('{', r#"{"key":"other","#, 1);
+    assert!(Bootstrap::lobby(&duplicate).is_err());
+    private["room"] = Value::Null;
+    assert!(Bootstrap::lobby(&private.to_string()).is_err());
+}
+
+#[test]
 fn switching_discards_live_bodies() {
     let time = 2 * WEEK;
     let mut ledger = new_transcript(Room::new("中継のみ", false).unwrap(), time);

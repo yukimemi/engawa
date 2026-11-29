@@ -3,6 +3,7 @@ mod lobby_wire;
 mod model;
 mod network;
 mod protocol;
+mod scope;
 
 use std::{
     collections::VecDeque,
@@ -45,6 +46,11 @@ struct Cli {
 enum Command {
     /// Open the dashboard in the default browser (also the default command).
     Web,
+    /// Manage a friends-only veranda.
+    Veranda {
+        #[command(subcommand)]
+        command: VerandaCommand,
+    },
     /// Install the latest Engawa release without prompting.
     SelfUpdate {
         /// Check for a newer release without installing it.
@@ -55,6 +61,17 @@ enum Command {
     Serve {
         #[arg(long, required = true)]
         stdio: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum VerandaCommand {
+    /// Generate a TOML section with a fresh bearer key. Keep it private.
+    New {
+        name: String,
+        /// Create a new config file instead of printing the secret to stdout.
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
 }
 
@@ -201,6 +218,29 @@ async fn worker(
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    if let Some(Command::Veranda {
+        command: VerandaCommand::New { name, out },
+    }) = cli.command
+    {
+        let snippet = config::Veranda::generate(name)?;
+        if let Some(path) = out {
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut file = options
+                .open(&path)
+                .with_context(|| format!("creating {}", path.display()))?;
+            file.write_all(snippet.as_bytes())?;
+            eprintln!("Created private veranda config: {}", path.display());
+        } else {
+            print!("{snippet}");
+        }
+        return Ok(());
+    }
     // iroh uses ring; kaishin's HTTP stack can also enable aws-lc in the same build.
     let _ = rustls::crypto::ring::default_provider().install_default();
     let update =
@@ -228,7 +268,14 @@ async fn main() -> Result<()> {
         .or(config.data_dir)
         .or_else(|| dirs::data_local_dir().map(|p| p.join("engawa")))
         .context("no profile directory; specify --data-dir")?;
-    let model = model::Model::open(&dir, config.favorites)?;
+    let (scope, veranda_name) = match config.veranda {
+        Some(veranda) => {
+            let (scope, name) = veranda.into_scope()?;
+            (scope, Some(name))
+        }
+        None => (scope::Scope::Public, None),
+    };
+    let model = model::Model::open(&dir, config.favorites, scope.clone(), veranda_name)?;
     if config.auto_update && std::env::var_os("ENGAWA_NO_AUTOUPDATE").is_none() {
         kaishin::Checker::new("engawa", update).spawn_auto_update();
     }
@@ -239,7 +286,7 @@ async fn main() -> Result<()> {
     let (commands, cmd_rx) = mpsc::channel(64);
     let (events, event_rx) = mpsc::channel(64);
     let network_task = tokio::spawn(async move {
-        if let Err(e) = network::run(cmd_rx, events).await {
+        if let Err(e) = network::run(cmd_rx, events, scope).await {
             eprintln!("engawa: network unavailable: {e:#}");
         }
     });
