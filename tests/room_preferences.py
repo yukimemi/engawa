@@ -13,9 +13,16 @@ def check(host, guest, invite, official, room_id):
     def finish(page):
         if page.locator('#room-prefs').is_visible():
             page.locator('#pref-done').click()
+        if page.locator('#settings-dialog').count() and page.locator('#settings-dialog').is_visible():
+            page.locator('#close-settings').click()
+
+    def open_preferences(page):
+        if page.locator('#open-settings').count():
+            page.locator('#open-settings').click()
+        page.locator('#current-room-prefs').click()
 
     def alias(page, text):
-        page.locator('#current-room-prefs').click()
+        open_preferences(page)
         page.locator('#pref-alias').fill(text)
         page.locator('#pref-save-alias').click()
         finish(page)
@@ -27,7 +34,7 @@ def check(host, guest, invite, official, room_id):
         return page.locator(hidden)
 
     def block(page):
-        page.locator('#current-room-prefs').click()
+        open_preferences(page)
         page.once('dialog', lambda d: d.accept())
         page.locator('#pref-block').click()
         expect(page.locator('#chat')).to_be_hidden(timeout=15000)
@@ -47,7 +54,7 @@ def check(host, guest, invite, official, room_id):
     host.locator('#management > summary').click()
     host.locator('#new-name').fill(new_name)
     host.locator('#rename button').click()
-    guest.locator('#current-room-prefs').click()
+    open_preferences(guest)
     expect(guest.locator('#pref-official-name')).to_contain_text(new_name, timeout=60000)
     expect(guest.locator('#room-name')).to_contain_text(theirs)
     guest.locator('#pref-mute').click()

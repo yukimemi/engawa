@@ -450,7 +450,7 @@ function controls() {
   const revealDirectory = directory && (enteringDirectory || (!inRoom && (settings.open || focused?.closest('#chat'))));
   document.body.classList.toggle('split', split);
   roomSurface(inRoom);
-  label($('connection-indicator'), msg(s?.connected ? 'chatConnected' : 'chatNoPeers'));
+  label($('connection-indicator'), msg(s?.roomConnected ? 'chatConnected' : 'chatNoPeers'));
   $('room-prompt').hidden = !split || inRoom;
   label($('veranda-name'), invite ? display : msg('choose'));
   $('connection').hidden = !invite?.external || !!s;
@@ -1033,6 +1033,7 @@ async function connect(mode, release) {
       if (session !== s) return;
       const snapshot = JSON.parse(data);
       s.connected = snapshot.connected;
+      s.roomConnected = snapshot.roomConnected;
       s.statusDetail = snapshot.statusDetail;
       s.ready = source.builtin ? snapshot.ready : snapshot.connected;
       s.publicInvite = snapshot.publicInvite;

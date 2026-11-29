@@ -287,8 +287,7 @@ def phone_filters(host, guest):
 
 def portable_identity(host, guest, invite, code, native_label, local_label):
     def settings():
-        if not guest.locator('#identity-settings').evaluate('(el) => el.open'):
-            guest.locator('#identity-settings > summary').click()
+        guest.locator('#posting-identity').click()
 
     def post(text, label):
         guest.locator('#draft').fill(text)
@@ -316,6 +315,7 @@ def portable_identity(host, guest, invite, code, native_label, local_label):
     settings()
     guest.locator('#forget-trip').click()
     guest.locator('#portable-status:not(:empty)').wait_for()
+    guest.locator('#close-settings').click()
     post('Back to my original trip', local_label)
     expect(host.locator('#messages li').filter(has_text='Using the desktop trip').locator('small')).to_have_text(native_label)
 

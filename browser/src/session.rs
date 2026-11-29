@@ -472,6 +472,8 @@ impl Session {
             #[serde(rename = "statusDetail")]
             status_detail: bool,
             connected: bool,
+            #[serde(rename = "roomConnected")]
+            room_connected: bool,
             ready: bool,
             #[serde(rename = "currentRoom")]
             current_room: Option<RoomView<'a>>,
@@ -548,6 +550,7 @@ impl Session {
             endpoint: self.key.public(),
             relay,
             connected,
+            room_connected,
             ready: if public { relay.is_some() } else { connected },
             public_invite: relay.filter(|_| public).map(|relay| PublicInvite {
                 v: 1,

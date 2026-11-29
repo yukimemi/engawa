@@ -52,6 +52,8 @@ def run():
 
         side_by_side(prompt)
         enter('雑談')
+        expect(loc('#connection-indicator')).to_have_text('ピアなし')
+        expect(loc('#status')).to_contain_text('他の参加者を待っています')
         expect(prompt).to_be_hidden()
         side_by_side(chat)
         expect(loc('#back-to-lobby')).to_have_text('選択を解除')
@@ -222,6 +224,7 @@ def run():
             phone.locator('#join').click()
             expect(phone.locator('#room-name')).to_have_text('#New layout room', timeout=60000)
             expect(phone.locator('#connection-indicator')).to_have_text('Connected')
+            expect(loc('#connection-indicator')).to_have_text('接続済み')
             for i in range(3):
                 text = f'Mobile post {i}'
                 phone.locator('#draft').fill(text)
