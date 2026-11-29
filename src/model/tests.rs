@@ -13,7 +13,12 @@ fn named(trip: bool) -> Identity {
 }
 
 fn enter(m: &mut Model, name: &str, history: bool) -> Result<String> {
-    m.action("rooms", json!({"name": name, "history": history}))?;
+    // Legacy invitations/advertisements can still be joined by their original deterministic ID.
+    let legacy = m
+        .scope
+        .room(name.trim().trim_start_matches('#').trim(), history)?;
+    m.event(Event::Lobby(legacy.clone(), (now() / 1000) as u64))?;
+    m.action("join", json!({"id": legacy.id}))?;
     Ok(m.joined.as_ref().unwrap().room.id.clone())
 }
 
@@ -575,5 +580,199 @@ fn identity_posts_display_for_peers_and_only_trip_creates_a_key() -> Result<()> 
         stored |= trip;
         assert_eq!(model.durable.table_exists(None, "trip_key")?, stored);
     }
+    Ok(())
+}
+
+#[test]
+fn signed_lifecycle_survives_restart_without_claiming_names_or_erasing_history() -> Result<()> {
+    let a = tempdir()?;
+    let b = tempdir()?;
+    let mut creator = public_model(a.path())?;
+    let mut guest = public_model(b.path())?;
+    let legacy = enter(&mut creator, "本棚", true)?;
+    assert!(
+        creator
+            .action("rename", json!({"id": legacy, "name":"別名"}))
+            .is_err()
+    );
+    assert!(creator.action("close", json!({"id": legacy})).is_err());
+    creator.action("rooms", json!({"name":" #本棚 ", "history":true}))?;
+    let original = creator.joined.as_ref().unwrap().room.clone();
+    let id = &original.id;
+    assert_ne!(id, &legacy);
+    creator.event(Event::InviteEndpoint(Some((
+        "01".repeat(32),
+        "https://relay.example.org/".into(),
+    ))))?;
+    creator.event(Event::Subscribed(id.clone()))?;
+    let invite = creator.state()["invite"].clone();
+    assert_eq!(invite["v"], 3);
+    assert_eq!(invite["owner"], json!(original.owner));
+    let seed: [u8; 32] =
+        creator
+            .durable
+            .query_row("SELECT seed FROM managed_rooms WHERE id=?1", [id], |r| {
+                r.get(0)
+            })?;
+    assert!(!creator.state().to_string().contains(&hex::encode(seed)));
+    let state = creator.state();
+    let own = state["rooms"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == *id)
+        .unwrap();
+    assert_eq!(own["managed"], true);
+    assert_eq!(own["owned"], true);
+    guest.event(Event::Lobby(original.clone(), (now() / 1000) as u64))?;
+    guest.action("join", json!({"id":id}))?;
+    assert!(!guest.listings[id].owned);
+    assert!(
+        guest
+            .action("rename", json!({"id":id,"name":"偽物"}))
+            .is_err()
+    );
+    assert!(guest.action("close", json!({"id":id})).is_err());
+    let packet = sent(creator.action("send", json!({"text":"before rename"}))?)
+        .pop()
+        .unwrap();
+    guest.event(Event::Room(id.clone(), packet))?;
+    let post = guest.state()["messages"][0]["id"].clone();
+    drop(creator);
+    let mut creator = public_model(a.path())?;
+    assert!(creator.listings[id].owned);
+    creator.action("rename", json!({"id":id,"name":"新しい本棚"}))?;
+    let rename = creator.listings[id].room.clone();
+    let mut forged = rename.clone();
+    forged.name = "偽物".into();
+    assert!(guest.event(Event::Metadata(forged))?.is_empty());
+    assert_eq!(guest.joined.as_ref().unwrap().room.name, original.name);
+    assert!(matches!(
+        guest.event(Event::Metadata(rename.clone()))?.as_slice(),
+        [Cmd::Update(_)]
+    ));
+    assert_eq!(guest.joined.as_ref().unwrap().room.name, rename.name);
+    assert_eq!(guest.state()["messages"][0]["id"], post);
+    drop(guest);
+    let mut guest = public_model(b.path())?;
+    let corrections = guest.event(Event::Lobby(original.clone(), (now() / 1000) as u64))?;
+    assert!(matches!(corrections.as_slice(), [Cmd::Metadata(r)] if r.name == rename.name));
+    guest.action("join", json!({"id":id}))?;
+    assert_eq!(guest.joined.as_ref().unwrap().room.name, rename.name);
+    assert_eq!(guest.state()["messages"][0]["id"], post);
+    let cmds = creator.action("close", json!({"id":id}))?;
+    let [Cmd::Metadata(closed)] = cmds.as_slice() else {
+        panic!("offline close was not advertised")
+    };
+    assert!(closed.closed());
+    assert!(matches!(
+        guest.event(Event::Metadata(closed.clone()))?.as_slice(),
+        [Cmd::Leave]
+    ));
+    assert!(guest.state()["room"].is_null());
+    drop((creator, guest));
+    for dir in [a.path(), b.path()] {
+        let mut model = public_model(dir)?;
+        assert!(!model.listings.contains_key(id));
+        for stale in [&original, &rename] {
+            let corrections = model.event(Event::Lobby(stale.clone(), (now() / 1000) as u64))?;
+            assert!(matches!(corrections.as_slice(), [Cmd::Metadata(r)] if r.closed()));
+        }
+        assert!(model.action("join", json!({"id":id})).is_err());
+        assert!(
+            model
+                .action("rename", json!({"id":id,"name":"復活"}))
+                .is_err()
+        );
+        assert!(
+            model
+                .tick()?
+                .iter()
+                .any(|c| matches!(c, Cmd::Metadata(r) if r.closed()))
+        );
+        let stored: i64 = model.durable.query_row(
+            "SELECT count(*) FROM records WHERE room=?1 AND id=?2",
+            params![id, post.as_str().unwrap()],
+            |r| r.get(0),
+        )?;
+        assert_eq!(stored, 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn private_managed_ids_keys_and_direct_invitations_are_scoped() -> Result<()> {
+    let dir = tempdir()?;
+    let key = "76".repeat(32);
+    let mut private = Model::open(
+        dir.path(),
+        vec![],
+        Scope::from_key_hex(&key)?,
+        Some("読書会".into()),
+        None,
+    )?;
+    private.action("rooms", json!({"name":"読書", "history":false}))?;
+    let original = private.joined.as_ref().unwrap().room.clone();
+    let id = original.id.clone();
+    private.event(Event::InviteEndpoint(Some((
+        "01".repeat(32),
+        "https://relay.example.org/".into(),
+    ))))?;
+    private.event(Event::Subscribed(id.clone()))?;
+    let invite = private.state()["invite"].clone();
+    assert_eq!(invite["v"], 4);
+    assert_eq!(invite["key"], key);
+    assert_eq!(invite["veranda"], "読書会");
+    assert_eq!(invite["owner"], json!(original.owner));
+    private.action("send", json!({"text":"ephemeral-body-never-on-disk"}))?;
+    private.action("rooms", json!({"name":"読書", "history":false}))?;
+    let other = &private.joined.as_ref().unwrap().room;
+    assert_ne!(other.id, id);
+    assert_ne!(json!(other.owner)["key"], invite["owner"]["key"]);
+    drop(private);
+    for entry in std::fs::read_dir(dir.path().join("verandas"))? {
+        let bytes = std::fs::read(entry?.path().join("history.sqlite3"))?;
+        let marker = b"ephemeral-body-never-on-disk";
+        assert!(!bytes.windows(marker.len()).any(|s| s == marker));
+    }
+    let mut public = public_model(dir.path())?;
+    public.event(Event::Lobby(original.clone(), (now() / 1000) as u64))?;
+    public.event(Event::Metadata(original))?;
+    assert!(!public.listings.contains_key(&id));
+    assert!(public.action("close", json!({"id":id})).is_err());
+    Ok(())
+}
+
+#[test]
+fn concurrent_owner_sessions_advance_one_revision_and_honor_a_stored_close() -> Result<()> {
+    let dir = tempdir()?;
+    let mut a = public_model(dir.path())?;
+    a.action("rooms", json!({"name":"shared profile","history":true}))?;
+    let id = a.joined.as_ref().unwrap().room.id.clone();
+    let mut b = public_model(dir.path())?;
+    b.action("join", json!({"id":id}))?;
+    a.action("rename", json!({"id":id,"name":"first change"}))?;
+    b.action("rename", json!({"id":id,"name":"second change"}))?;
+    assert_eq!(
+        b.joined
+            .as_ref()
+            .unwrap()
+            .room
+            .owner
+            .as_ref()
+            .unwrap()
+            .revision,
+        3
+    );
+    a.tick()?;
+    assert_eq!(a.joined.as_ref().unwrap().room.name, "second change");
+    b.action("close", json!({"id":id}))?;
+    assert!(a.action("send", json!({"text":"already closed"})).is_err());
+    assert!(
+        a.action("rename", json!({"id":id,"name":"cannot reopen"}))
+            .is_err()
+    );
+    assert!(a.tick()?.iter().any(|cmd| matches!(cmd, Cmd::Leave)));
+    assert!(a.state()["room"].is_null());
     Ok(())
 }
