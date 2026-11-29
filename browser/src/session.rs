@@ -6,7 +6,7 @@ use futures_lite::{StreamExt, stream};
 use iroh::{
     Endpoint, EndpointId, RelayMode, RelayUrl, SecretKey, Watcher,
     address_lookup::{
-        AddrFilter,
+        AddrFilter, AddressLookupBuilder,
         memory::MemoryLookup,
         pkarr::{PkarrPublisher, PkarrResolver},
     },
@@ -22,6 +22,7 @@ use tokio::sync::mpsc;
 use crate::{
     Action, Command,
     directory::{Directory, Rooms},
+    history::LIVE_ROOMS,
     invite::{Bootstrap, Invite},
     lobby_wire::{InviteRelay, REFRESH, open_notice, room_topic, signed_notice},
     notify, now,
@@ -64,6 +65,21 @@ struct Joined {
 }
 
 impl Joined {
+    async fn reload(&mut self) -> Result<()> {
+        let room = self.transcript.room().clone();
+        let stored = storage::load(&room.id, now()).await?;
+        self.transcript = Transcript::restore(room, now(), stored);
+        Ok(())
+    }
+
+    async fn refresh_if_stale(&mut self) -> Result<bool> {
+        if storage::revision(&self.transcript.room().id).await? == self.transcript.revision {
+            return Ok(false);
+        }
+        self.reload().await?;
+        Ok(true)
+    }
+
     async fn commit(
         &mut self,
         record: Record,
@@ -73,9 +89,21 @@ impl Joined {
         let merged = storage::put(&self.transcript.room().id, &record, now).await
             .map_err(|e| anyhow::anyhow!("履歴を保存できません。ブラウザーのサイトデータ設定と空き容量を確認してください: {e}"))?;
         let kept = merged.kept;
-        let result =
-            self.transcript
-                .committed(record, merged, outgoing && self.sub.rx.is_joined())?;
+        let send = outgoing && kept && self.sub.rx.is_joined();
+        let result = if merged.base != self.transcript.revision
+            || merged.floor.as_ref() > self.transcript.floor()
+        {
+            self.reload().await?;
+            let wire = if send {
+                self.transcript
+                    .current_wire(&record.id(&self.transcript.room().id), crate::now())?
+            } else {
+                None
+            };
+            (true, wire)
+        } else {
+            self.transcript.committed(record, merged, now, send)?
+        };
         ensure!(
             !outgoing || kept,
             "履歴の保持範囲外です。端末の時計を確認してください"
@@ -91,15 +119,13 @@ struct LobbyState {
 }
 
 impl LobbyState {
-    fn park(&mut self, mut transcript: Transcript) {
+    fn park(&mut self, transcript: Transcript) {
         // Retained rooms always reopen the store, including changes made by other tabs.
-        // Live-only rooms cache only their in-memory withdrawal receipts on leave.
+        // A parked live transcript has no subscription and never reaches IndexedDB.
         if transcript.retained() {
             return;
         }
-        const CACHED_ROOMS: usize = 8;
-        transcript.leave();
-        if self.cache.len() == CACHED_ROOMS {
+        if self.cache.len() == LIVE_ROOMS {
             self.cache.pop_front();
         }
         self.cache.push_back(transcript);
@@ -176,7 +202,8 @@ impl Session {
                 let seed = bootstrap.host.id;
                 (
                     invited(&bootstrap.relay)
-                        .address_lookup(MemoryLookup::from_endpoint_info([bootstrap.host])),
+                        .address_lookup(MemoryLookup::from_endpoint_info([bootstrap.host]))
+                        .address_lookup(InviteRelay(bootstrap.relay)),
                     bootstrap.scope,
                     Some(seed),
                     Some(room),
@@ -271,6 +298,7 @@ impl Session {
             #[serde(flatten)]
             lobby: Option<LobbyView<'a>>,
             messages: Messages<'a>,
+            archive: Option<crate::history::History>,
         }
         let room = self.room.as_ref();
         let room_connected = room.is_some_and(|r| r.sub.rx.is_joined());
@@ -309,6 +337,9 @@ impl Session {
                 rooms: Rooms(&p.directory, self.current()),
             }),
             messages: Messages(room.map(|r| &r.transcript)),
+            archive: room
+                .filter(|r| r.transcript.retained())
+                .map(|r| r.transcript.history()),
         };
         notify(callback, &serde_json::to_string(&snapshot)?)
     }
@@ -349,6 +380,9 @@ impl Session {
             }
             if let Some(old) = self.room.take() {
                 p.park(old.transcript);
+            }
+            if !room.history && p.cache.len() == LIVE_ROOMS {
+                p.cache.pop_front(); // Count the live room we are entering, too.
             }
         }
         let transcript = if let Some(stored) = retained {
@@ -396,6 +430,7 @@ impl Session {
 
     async fn hello(&mut self) -> Result<()> {
         if let Some(r) = self.room.as_mut().filter(|r| r.transcript.retained()) {
+            r.refresh_if_stale().await?;
             // Announce our inventory to a new neighbor even if its Hello is rate-limited.
             for offer in r.transcript.inventory(now())? {
                 self.broadcast(offer).await?;
@@ -406,7 +441,7 @@ impl Session {
         Ok(())
     }
 
-    async fn action(&mut self, action: Action) -> Result<bool> {
+    async fn action(&mut self, action: Action, endpoint: &Endpoint) -> Result<bool> {
         let t = now();
         let packet = match action {
             Action::Enter(topic) => {
@@ -424,10 +459,38 @@ impl Session {
                 return self.enter(room).await;
             }
             Action::Leave => {
-                let p = self.lobby.as_mut().context("ロビーではありません")?;
+                if self.lobby.is_none() {
+                    // A direct invitation starts with only the inviter's room. Upgrade the same
+                    // session on demand rather than discarding its live records or signing key.
+                    let sub =
+                        Subscription::new(&self.gossip, self.scope.lobby_topic(), self.seed, 128)
+                            .await?;
+                    let mut directory = Directory::new(&self.scope);
+                    if let Some(r) = &self.room {
+                        directory.select(r.sub.topic, r.transcript.room(), seconds())?;
+                    }
+                    let routes = endpoint.address_lookup()?;
+                    let publisher = PkarrPublisher::n0_dns().into_address_lookup(endpoint)?;
+                    let resolver = PkarrResolver::n0_dns().into_address_lookup(endpoint)?;
+                    routes.add(publisher);
+                    routes.add(resolver);
+                    self.lobby = Some(LobbyState {
+                        sub,
+                        directory,
+                        cache: VecDeque::new(),
+                    });
+                }
+                let p = self.lobby.as_mut().expect("opened directory");
                 if let Some(r) = self.room.take() {
                     p.park(r.transcript);
                     self.notice = None;
+                    return Ok(true);
+                }
+                return Ok(false);
+            }
+            Action::ReloadHistory => {
+                if let Some(r) = self.room.as_mut().filter(|r| r.transcript.retained()) {
+                    r.reload().await?;
                     return Ok(true);
                 }
                 return Ok(false);
@@ -546,8 +609,15 @@ impl Session {
                 let Ok(packet) = serde_json::from_slice(&wire) else {
                     return Ok(false);
                 };
+                let reloaded = if r.transcript.retained()
+                    && matches!(packet, Packet::Hello | Packet::Need(_))
+                {
+                    r.refresh_if_stale().await?
+                } else {
+                    false
+                };
                 let t = now();
-                let changed = r.transcript.expire(t);
+                let changed = r.transcript.expire(t) || reloaded;
                 match r.transcript.receive(packet, t)? {
                     Incoming::Verified(record) if r.transcript.retained() => {
                         match r.commit(record, t, false).await {
@@ -649,7 +719,7 @@ impl Session {
                 }
                 cmd = commands.recv() => {
                     let Some(Command(action, reply)) = cmd else { return Ok(()) };
-                    let result = self.action(action).await;
+                    let result = self.action(action, endpoint).await;
                     let changed = !matches!(result, Ok(false));
                     let _ = reply.send(result.map(|_| ()));
                     changed

@@ -94,6 +94,9 @@ def check_retention(writer, reader, lobby_url, phone_label):
 
     enter(reader, 'もくもく')
     post(reader, 'Live only, never restored')
+    reader.locator('#back-to-lobby').click()
+    enter(reader, 'もくもく')
+    expect(reader.get_by_text('Live only, never restored', exact=True)).to_be_visible()
     reconnect(reader)
     enter(reader, 'もくもく')
     expect(reader.locator('#empty')).to_be_visible()

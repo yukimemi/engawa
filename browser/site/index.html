@@ -63,6 +63,15 @@
         </li>
       </ul>
       <p id="no-verandas" class="muted" hidden>この端末に保存した招待制の縁側はありません。</p>
+      <details id="device-history"><summary>この端末の履歴設定</summary>
+        <form id="archive-form" autocomplete="off">
+          <p class="muted">履歴ありの部屋ごとに、このブラウザーに残す範囲を選べます。初期値は7日・200件。同期は常に直近7日・最大200件と取り消し通知だけです。短くすると範囲外のコピーを削除します。</p>
+          <label for="archive-days">保存期間（日）</label><input id="archive-days" type="number" min="7" max="365" required>
+          <label for="archive-posts">部屋ごとの最大件数</label><input id="archive-posts" type="number" min="200" max="5000" required>
+          <button id="save-archive" type="submit" disabled>履歴設定を保存</button>
+          <p id="archive-status" role="status"></p>
+        </form>
+      </details>
       <h2>招待制の縁側を作る</h2>
       <form id="new-veranda" autocomplete="off">
         <label for="new-veranda-name">縁側の名前（96バイト以内）</label>
@@ -92,7 +101,7 @@
         <form id="create" autocomplete="off">
           <label for="name">部屋の名前（96バイト以内）</label><input id="name" maxlength="96" required spellcheck="false">
           <label for="history">履歴（作成後は変更できません）</label>
-          <select id="history"><option value="off">その場だけ · 履歴なし</option><option value="on">あとから読める · 直近7日・最大200件</option></select>
+          <select id="history"><option value="off">その場だけ · 履歴なし</option><option value="on">履歴あり · 同期は直近7日・最大200件</option></select>
           <button class="primary" type="submit" disabled>作成して入室</button>
         </form>
       </details>
@@ -101,7 +110,7 @@
       <button id="back-to-lobby" type="button">← 部屋一覧</button>
       <h1 id="room-name" dir="auto" tabindex="-1"></h1>
       <p id="room-policy" class="muted"></p>
-      <p id="live-exit-note" class="muted" hidden>退室すると、ここに届いた発言は読み返せません。</p>
+      <p id="live-exit-note" class="muted" hidden>同じ縁側で部屋を移っても、入室中に届いた発言はメモリーに残ります（最近の16部屋、各7日・200件まで）。不在中は受信せず、縁側の切断・切り替え・再読み込みで消えます。</p>
       <h2 id="messages-title">この端末に届いた発言</h2>
       <ol id="messages" aria-label="発言一覧" tabindex="0"></ol>
       <p id="empty" class="muted">まだ発言は届いていません。</p>

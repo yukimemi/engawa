@@ -309,16 +309,20 @@ fn lobby_parser_never_guesses_the_version_or_ignores_a_present_field() {
 }
 
 #[test]
-fn switching_discards_live_bodies() {
+fn live_reentry_keeps_local_posts_without_serving_them() {
     let time = 2 * WEEK;
     let mut ledger = new_transcript(Room::new("中継のみ", false).unwrap(), time);
     let packet = ledger.post("切り替え前", time, None, None).unwrap();
     incoming(&mut ledger, packet, time);
     let id = messages(&ledger)[0]["id"].as_str().unwrap().to_owned();
-    ledger.leave();
-    ledger.resume(time + 1);
+    let rejoined = time + SKEW + 1;
+    ledger.resume(rejoined);
+    assert_eq!(messages(&ledger)[0]["id"], id);
+    let receipt = ledger.retract(&id, rejoined).unwrap();
+    assert!(incoming(&mut ledger, Packet::Need(vec![(id, false)]), rejoined).is_empty());
+    assert!(ledger.inventory(rejoined).unwrap().is_empty());
+    incoming(&mut ledger, receipt, rejoined);
     assert!(messages(&ledger).is_empty());
-    assert!(ledger.retract(&id, time + 1).is_err());
     assert_eq!(
         serde_json::to_value(transcript::Messages(None)).unwrap(),
         json!([])
@@ -340,6 +344,8 @@ fn restored_signer_can_withdraw_its_post_and_sync_offline_work() {
         room.clone(),
         time + 1,
         storage::Stored {
+            revision: 0,
+            history: history::History::default(),
             key: secret,
             records: vec![own],
             floor: None,
@@ -359,6 +365,71 @@ fn restored_signer_can_withdraw_its_post_and_sync_offline_work() {
     let withdrawal = guest.retract(&id, time + 1).unwrap();
     incoming(&mut peer, withdrawal, time + 1);
     assert!(messages(&peer).is_empty());
+}
+
+#[test]
+fn private_archive_is_readable_but_hello_and_explicit_need_only_serve_the_wire_window() {
+    let time = 3 * WEEK;
+    let room = scope::Scope::from_key_hex(&"73".repeat(32))
+        .unwrap()
+        .room("個人用", true)
+        .unwrap();
+    let secret = [45; 32];
+    let key = ed25519_dalek::SigningKey::from_bytes(&secret);
+    let old = protocol::Record::new(&key, &room.id, time - WEEK, "端末のみ").unwrap();
+    let mut records = vec![old.clone()];
+    for i in 0..=protocol::POSTS {
+        records.push(protocol::Record::new(&key, &room.id, time - 500 + i as i64, "投稿").unwrap());
+    }
+    let excess = records[1].clone();
+    let recent = records.last().unwrap().clone();
+    let id = |r: &protocol::Record| r.id(&room.id);
+    let mut t = Transcript::restore(
+        room.clone(),
+        time,
+        storage::Stored {
+            revision: 0,
+            key: secret,
+            records,
+            floor: None,
+            history: history::History {
+                days: 30,
+                posts: 1000,
+            },
+        },
+    );
+    let view = messages(&t);
+    assert_eq!(view.len(), protocol::POSTS + 2);
+    assert_eq!(view[0]["id"], id(&old));
+    assert_eq!(view[1]["id"], id(&excess));
+    assert_eq!(view[0]["mine"], true);
+    assert_eq!(view[0]["retractable"], false);
+    assert!(t.retract(&id(&old), time).is_err());
+    let offered: std::collections::BTreeSet<_> = incoming(&mut t, Packet::Hello, time)
+        .into_iter()
+        .flat_map(|p| {
+            let Packet::Offer(items) = p else {
+                panic!("expected inventory")
+            };
+            items
+        })
+        .collect();
+    assert_eq!(offered.len(), protocol::POSTS);
+    for r in [&old, &excess] {
+        assert!(!offered.contains(&(id(r), false)));
+        assert!(incoming(&mut t, Packet::Need(vec![(id(r), false)]), time).is_empty());
+    }
+    assert_eq!(
+        incoming(&mut t, Packet::Need(vec![(id(&recent), false)]), time).len(),
+        1
+    );
+    let mut receipt = excess.clone();
+    receipt.erase(&key, &room.id).unwrap();
+    incoming(&mut t, Packet::Item(receipt), time);
+    incoming(&mut t, Packet::Item(excess.clone()), time);
+    assert!(!messages(&t).iter().any(|m| m["id"] == id(&excess)));
+    let replies = incoming(&mut t, Packet::Need(vec![(id(&excess), true)]), time);
+    assert!(matches!(&replies[..], [Packet::Item(r)] if r.dead()));
 }
 
 #[test]
@@ -404,6 +475,8 @@ fn restore_floor_and_unseen_withdrawal_prevent_peer_replays() {
         room,
         time,
         storage::Stored {
+            revision: 0,
+            history: history::History::default(),
             key: secret,
             records: vec![old.clone(), receipt],
             floor,
@@ -431,10 +504,14 @@ fn stale_tab_adopts_transaction_winner_and_does_not_forward_replayed_body() {
         .committed(
             post.clone(),
             storage::Merge {
+                base: 0,
+                revision: 1,
+                history: history::History::default(),
                 kept: false,
                 withdrawal: Some(receipt),
                 floor: None,
             },
+            time,
             true,
         )
         .unwrap();

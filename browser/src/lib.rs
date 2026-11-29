@@ -1,4 +1,6 @@
 mod directory;
+#[path = "../../src/history.rs"]
+mod history;
 mod invite;
 #[path = "../../src/lobby_wire.rs"]
 mod lobby_wire;
@@ -63,6 +65,18 @@ fn now() -> i64 {
 
 fn js(err: impl std::fmt::Display) -> JsError {
     JsError::new(&err.to_string())
+}
+
+#[wasm_bindgen]
+pub async fn history_settings() -> Result<String, JsError> {
+    serde_json::to_string(&storage::settings().await.map_err(js)?).map_err(js)
+}
+
+#[wasm_bindgen]
+pub async fn save_history(json: &str) -> Result<(), JsError> {
+    storage::configure(serde_json::from_str(json).map_err(js)?)
+        .await
+        .map_err(js)
 }
 
 #[wasm_bindgen]
@@ -133,6 +147,7 @@ enum Action {
     Retract(String),
     Enter(TopicId),
     Create(String, bool),
+    ReloadHistory,
     Leave,
 }
 
@@ -166,6 +181,23 @@ impl Guest {
 
 #[wasm_bindgen]
 impl Guest {
+    pub async fn enter(&self, id: String) -> Result<(), JsError> {
+        let topic = room_topic(&id).ok_or_else(|| js("部屋IDが不正です"))?;
+        self.command(Action::Enter(topic)).await
+    }
+
+    pub async fn create(&self, name: String, history: bool) -> Result<(), JsError> {
+        self.command(Action::Create(name, history)).await
+    }
+
+    pub async fn leave_room(&self) -> Result<(), JsError> {
+        self.command(Action::Leave).await
+    }
+
+    pub async fn reload_history(&self) -> Result<(), JsError> {
+        self.command(Action::ReloadHistory).await
+    }
+
     pub async fn send(
         &self,
         text: String,
@@ -212,50 +244,11 @@ impl Drop for Guest {
 }
 
 #[wasm_bindgen]
-pub struct Lobby {
-    guest: Guest,
-}
-
-#[wasm_bindgen]
-impl Lobby {
-    pub async fn enter(&self, id: String) -> Result<(), JsError> {
-        let topic = room_topic(&id).ok_or_else(|| js("部屋IDが不正です"))?;
-        self.guest.command(Action::Enter(topic)).await
-    }
-
-    pub async fn create(&self, name: String, history: bool) -> Result<(), JsError> {
-        self.guest.command(Action::Create(name, history)).await
-    }
-
-    pub async fn leave_room(&self) -> Result<(), JsError> {
-        self.guest.command(Action::Leave).await
-    }
-
-    pub async fn send(
-        &self,
-        text: String,
-        handle: Option<String>,
-        trip: Option<bool>,
-    ) -> Result<(), JsError> {
-        self.guest.send(text, handle, trip).await
-    }
-
-    pub async fn retract(&self, id: String) -> Result<(), JsError> {
-        self.guest.retract(id).await
-    }
-
-    pub async fn close(&self) -> Result<(), JsError> {
-        self.guest.close().await
-    }
-}
-
-#[wasm_bindgen]
 pub async fn join_public(
     on_update: Function,
     signal: Option<AbortSignal>,
-) -> Result<Lobby, JsError> {
-    let guest = start(Entry::Public, on_update, signal).await?;
-    Ok(Lobby { guest })
+) -> Result<Guest, JsError> {
+    start(Entry::Public, on_update, signal).await
 }
 
 #[wasm_bindgen]
@@ -263,10 +256,9 @@ pub async fn join_lobby(
     json: String,
     on_update: Function,
     signal: Option<AbortSignal>,
-) -> Result<Lobby, JsError> {
+) -> Result<Guest, JsError> {
     let bootstrap = Bootstrap::lobby(&json).map_err(js)?;
-    let guest = start(Entry::JoinLobby(bootstrap), on_update, signal).await?;
-    Ok(Lobby { guest })
+    start(Entry::JoinLobby(bootstrap), on_update, signal).await
 }
 
 #[wasm_bindgen]
@@ -275,10 +267,9 @@ pub async fn host_lobby(
     host_seed_hex: String,
     on_update: Function,
     signal: Option<AbortSignal>,
-) -> Result<Lobby, JsError> {
+) -> Result<Guest, JsError> {
     let (bootstrap, key) = Bootstrap::owned(&json, &host_seed_hex).map_err(js)?;
-    let guest = start(Entry::HostLobby(bootstrap, key), on_update, signal).await?;
-    Ok(Lobby { guest })
+    start(Entry::HostLobby(bootstrap, key), on_update, signal).await
 }
 
 #[wasm_bindgen]
@@ -357,11 +348,7 @@ async fn start(
             |err| format!("接続が終了しました: {err}"),
             |_| "退出しました".into(),
         );
-        let snapshot = if lobby {
-            serde_json::json!({"status": status, "connected": false, "ready": false, "publicInvite": null, "room": null, "rooms": [], "messages": []})
-        } else {
-            serde_json::json!({"status": status, "connected": false, "messages": []})
-        };
+        let snapshot = serde_json::json!({"status": status, "closed": true, "connected": false, "ready": false, "publicInvite": null, "room": null, "rooms": [], "messages": []});
         let _ = notify(&on_update, &snapshot.to_string());
         complete.send_replace(Some(result.map_err(|err| err.to_string())));
     });
