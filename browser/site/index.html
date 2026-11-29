@@ -36,7 +36,8 @@
     :focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; } .actions { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; }
     #messages { overflow: auto; max-height: 45vh; padding: 0; margin: 0; list-style: none; } #messages li { padding: .55rem 0; border-top: 1px solid var(--line); } #messages p { margin: .2rem 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
     .retract { margin-left: .6rem; font-size: .85rem; } label { display: block; margin-top: .8rem; } textarea { display: block; width: 100%; padding: .6rem; margin: .25rem 0; resize: vertical; } #compose .actions { justify-content: space-between; } footer { font-size: .86rem; }
-    #rooms { list-style: none; margin: 0; padding: 0; } #rooms button { display: grid; width: 100%; gap: .15rem; text-align: start; overflow-wrap: anywhere; margin: .4rem 0; }
+    .rooms { list-style: none; margin: 0; padding: 0; } .rooms button[data-room-id] { display: grid; width: 100%; gap: .15rem; text-align: start; overflow-wrap: anywhere; margin: .4rem 0; } .room-settings { font-size: .85rem; padding: .2rem .65rem; }
+    #room-prefs { padding: 1rem; } #room-prefs p, #invite-official { overflow-wrap: anywhere; }
     details { margin-top: 1rem; border-top: 1px solid var(--line); padding-top: .75rem; } summary { cursor: pointer; }
     input, select { width: 100%; min-height: 44px; padding: .45rem; margin: .2rem 0 .65rem; }
     #trip { width: auto; min-height: auto; margin: 0 .45rem 0 0; } #messages small, #posting-as { overflow-wrap: anywhere; }
@@ -45,7 +46,7 @@
     .sender-actions summary { width: fit-content; min-height: 44px; padding-block: .55rem; color: var(--muted); }
     .sender-actions code, #moderation-rules bdi { overflow-wrap: anywhere; white-space: pre-wrap; }
     #moderation-rules { list-style: none; padding: 0; } #moderation-rules li { padding-block: .5rem; border-top: 1px solid var(--line); }
-    #rooms button[aria-current="true"] { border-color: var(--accent); box-shadow: inset .25rem 0 var(--accent); background: color-mix(in srgb, var(--accent) 16%, var(--panel)); }
+    .rooms button[aria-current="true"] { border-color: var(--accent); box-shadow: inset .25rem 0 var(--accent); background: color-mix(in srgb, var(--accent) 16%, var(--panel)); }
     body.split { max-width: 100rem; }
     .split #room-layout { display: grid; grid-template-columns: clamp(16rem, 26vw, 22rem) minmax(0, 1fr); gap: 1rem; align-items: stretch; }
     .split #directory, .split #chat, .split #room-prompt { min-width: 0; height: max(32rem, calc(100dvh - 14rem)); margin-bottom: 0; }
@@ -104,6 +105,11 @@
     <section id="connection" aria-labelledby="invite-title" hidden>
       <h1 id="invite-title" data-ja="縁側への招待">Veranda invitation</h1>
       <p><strong id="invite-target" dir="auto"></strong></p>
+      <p id="invite-official" class="muted" hidden></p>
+      <div id="invite-blocked" hidden>
+        <p data-ja="この部屋はこの端末でブロック中です。解除するまで、招待からも入室できません。">This room is blocked on this device. Invitations cannot open it until you restore it.</p>
+        <button id="restore-invite" type="button" data-ja="ブロックを解除（入室はしない）">Unblock without joining</button>
+      </div>
       <p id="policy" class="muted"></p>
       <p id="visibility" class="muted"></p>
       <p id="help" data-ja="参加するまで接続しません。招待元がオンラインの間に参加できます。">You will not connect until you join. Join while the person who invited you is online.</p>
@@ -113,12 +119,33 @@
         <button id="open-lobby" type="button" hidden data-ja="部屋一覧に参加する">Open the room list</button>
       </div>
     </section>
+    <dialog id="room-prefs" aria-labelledby="pref-title">
+      <h2 id="pref-title" data-ja="自分用の表示設定">My display settings</h2>
+      <p><strong data-ja="正式な部屋名：">Official room name:</strong> <bdi id="pref-official-name"></bdi><br><small>ID: <bdi id="pref-room-id"></bdi></small></p>
+      <p class="muted" data-ja="この縁側の、このブラウザーだけの設定です。ミュートした部屋には「非表示の部屋」から入れます。ブロックすると退室し、解除するまでその部屋の通信を止めます。保存済みの発言は消えません。">These settings are only for this veranda in this browser. Muted rooms stay available in Hidden rooms. Blocking also leaves the room and stops room traffic until you restore it. Saved posts are kept.</p>
+      <form id="pref-alias-form" autocomplete="off">
+        <label for="pref-alias" data-ja="自分用の部屋名（空欄で正式名に戻す）">My room name (blank to use the official name)</label>
+        <input id="pref-alias" dir="auto" maxlength="96" spellcheck="false">
+        <button id="pref-save-alias" type="submit" data-ja="表示名を保存">Save name</button>
+      </form>
+      <p id="pref-visibility"></p>
+      <div class="actions">
+        <button id="pref-mute" type="button" data-ja="部屋をミュート">Mute room</button>
+        <button id="pref-block" type="button" data-ja="部屋をブロック">Block room</button>
+        <button id="pref-show" type="button" data-ja="部屋一覧に戻す">Restore to room list</button>
+      </div>
+      <p id="pref-notice" role="status"></p>
+      <button id="pref-done" type="button" data-ja="閉じる">Done</button>
+    </dialog>
     <div id="room-layout">
     <section id="directory" hidden aria-labelledby="directory-title">
       <h1 id="directory-title" tabindex="-1" data-ja="部屋一覧">Rooms</h1>
       <p class="muted" data-ja="履歴の設定を確認してから入室してください。最近の活動がない部屋にも、最初のひとりとして入れます。">Check the history policy before entering. You can be the first to enter a room with no recent activity.</p>
-      <ul id="rooms" aria-labelledby="directory-title"></ul>
+      <ul id="rooms" class="rooms" aria-labelledby="directory-title"></ul>
       <p id="no-rooms" class="muted" data-ja="部屋を探しています。">Looking for rooms…</p>
+      <details id="hidden-room-list"><summary data-ja="この端末で非表示の部屋">Hidden rooms on this device</summary>
+        <ul id="hidden-rooms" class="rooms"></ul><p id="no-hidden-rooms" class="muted" data-ja="ミュート・ブロック中の部屋はありません。">No muted or blocked rooms.</p>
+      </details>
       <details><summary data-ja="部屋を作る">Create a room</summary>
         <form id="create" autocomplete="off">
           <label for="name" data-ja="部屋の名前（96バイト以内）">Room name (up to 96 bytes)</label><input id="name" maxlength="96" required spellcheck="false">
@@ -134,10 +161,12 @@
       <button id="back-to-lobby" type="button" data-ja="← 部屋一覧">← Rooms</button>
       <h1 id="room-name" dir="auto" tabindex="-1"></h1>
       <p id="room-policy" class="muted"></p>
+      <button type="button" id="current-room-prefs" aria-haspopup="dialog" data-ja="自分用の表示設定">My display settings</button>
       <p id="live-exit-note" class="muted" hidden data-ja="同じ縁側で部屋を移っても、入室中に届いた発言はメモリーに残ります（最近の16部屋、各7日・200件まで）。不在中は受信せず、縁側の切断・切り替え・再読み込みで消えます。">Posts received while you are in a room stay in memory when you visit other rooms on this veranda (the last 16 rooms, up to 7 days and 200 posts each). You receive nothing while away. Disconnecting, switching verandas, or reloading clears these posts.</p>
       <button id="share-room" type="button" hidden data-ja="この部屋の招待リンクをコピー">Copy room invitation</button>
       <input id="room-link" aria-label="Room invitation link" data-ja-aria-label="部屋の招待リンク" readonly spellcheck="false" hidden>
       <section id="room-management" aria-label="Room owner controls" data-ja-aria-label="作成者の部屋管理" hidden>
+        <h2 data-ja="作成者の部屋管理">Room owner controls</h2>
         <form id="rename-form" autocomplete="off">
           <label for="rename-name" data-ja="新しい部屋名（96バイト以内）">New room name (up to 96 bytes)</label>
           <input id="rename-name" maxlength="96" required dir="auto">

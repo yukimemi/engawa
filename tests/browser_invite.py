@@ -125,7 +125,7 @@ def check_lobby(engine, host, guest, room_url, lobby_url, desktop_room, phone_la
         # Create the room on a phone: its advertised endpoint is not the inviting PC.
         phone_room = 'from-phone-' + secrets.token_hex(5)
         if not guest.locator('#name').is_visible():
-            guest.locator('#directory details > summary').click()
+            guest.locator('#create').locator('..').locator('summary').click()
         guest.locator('#name').fill(phone_room)
         guest.locator('#history').select_option('on')
         guest.locator('#create button[type=submit]').click()
@@ -275,7 +275,7 @@ def phone_filters(host, guest):
     expect(row).to_be_visible()
 
 
-def smoke(binary, relay, base=None, private=False):
+def smoke(binary, relay, base=None, private=False, *, check_preferences=False):
     with ExitStack() as stack:
         if not base:
             site = Path(__file__).resolve().parents[1] / 'target/invite-site'
@@ -308,7 +308,9 @@ def smoke(binary, relay, base=None, private=False):
         engine = pw.webkit.launch()
         stack.callback(engine.close)
         host = engine.new_page()
-        guest = engine.new_page(viewport={'width': 390, 'height': 844}, is_mobile=True, has_touch=True)
+        phone_profile = engine.new_context(viewport={'width': 390, 'height': 844}, is_mobile=True, has_touch=True)
+        stack.callback(phone_profile.close)
+        guest = phone_profile.new_page()
         guest.set_default_timeout(60000)
         requests = []
         guest.on('request', lambda req: requests.append(req.url))
@@ -339,7 +341,7 @@ def smoke(binary, relay, base=None, private=False):
         fields = parse_qs(urlsplit(invite).fragment)
         assert fields['v'] == ['4' if private else '3']
         assert set(json.loads(fields['owner'][0])) == {'key', 'revision', 'closed', 'signature'}
-        if private:
+        if private and not check_preferences:
             check_private_invite(engine, invite, lobby_url, key, veranda)
         guest.goto(invite)
         expect(guest.locator('#language')).to_have_value('en')
@@ -357,6 +359,11 @@ def smoke(binary, relay, base=None, private=False):
         expect(guest.locator('#chat')).to_be_hidden()
         guest.locator('#join').click()
         expect(guest.locator('#messages')).to_contain_text('Before the phone joined', timeout=60000)
+        if check_preferences:
+            from room_preferences import check
+            check(host, guest, invite, name, fields['room'][0])
+            print('PASS: private room aliases, mute, block, hidden list, cross-tab exit and invite recovery')
+            return
         guest.locator('#draft').fill('こんにちは from the phone')
         guest.locator('#send').click()
         remote = host.locator('#messages li').filter(has_text='こんにちは from the phone')
@@ -409,5 +416,7 @@ if __name__ == '__main__':
     parser.add_argument('--relay', default='https://aps1-1.relay.n0.iroh.link/')
     parser.add_argument('--site', help='Test an already-deployed invite site instead of the local bundle')
     parser.add_argument('--private', action='store_true', help='Use a new private veranda and test membership isolation')
+    parser.add_argument('--room-preferences', action='store_true', help='Check private room preferences on a desktop and two phone tabs')
     args = parser.parse_args()
-    smoke(args.binary, args.relay, args.site, args.private)
+    smoke(args.binary, args.relay, args.site, args.private or args.room_preferences,
+          check_preferences=args.room_preferences)

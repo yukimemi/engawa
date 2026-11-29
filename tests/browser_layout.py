@@ -94,7 +94,7 @@ def run():
         enter('雑談')
         expect(draft).to_have_value('')
         assert messages.evaluate('(el) => el.scrollHeight - el.clientHeight - el.scrollTop') < 8
-        loc('#directory details summary').click()
+        loc('#create').locator('..').locator('summary').click()
         loc('#name').fill('New layout room')
         loc('#history').select_option('on')
         loc('#create button').click()

@@ -1082,3 +1082,4 @@ fn concurrent_owner_sessions_advance_one_revision_and_honor_a_stored_close() -> 
 }
 
 mod moderation;
+mod room_preferences;

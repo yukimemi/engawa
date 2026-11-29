@@ -18,6 +18,9 @@ pub(super) use session::Profile;
 pub(super) enum Chat {
     /// List rooms currently known to the foreground CLI peer (discovery is asynchronous).
     Rooms {
+        /// List only muted and blocked rooms.
+        #[arg(long)]
+        hidden: bool,
         #[arg(long)]
         json: bool,
     },
@@ -42,7 +45,15 @@ pub(super) enum Chat {
         #[arg(long, required = true)]
         jsonl: bool,
     },
-    /// Manage this CLI profile's local filters for one exact room id or name.
+    /// Change a local room preference by exact id, official name, or alias.
+    RoomPref {
+        room: String,
+        #[command(subcommand)]
+        action: RoomPrefAction,
+        #[arg(long, global = true)]
+        json: bool,
+    },
+    /// Manage this CLI profile's local filters by exact room id, name, or alias.
     Moderate {
         room: String,
         #[command(subcommand)]
@@ -50,6 +61,19 @@ pub(super) enum Chat {
         #[arg(long, global = true)]
         json: bool,
     },
+}
+
+#[derive(Subcommand, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum RoomPrefAction {
+    /// Hide the room from the directory without preventing explicit access.
+    Mute,
+    /// Leave the room, end its watches, and prevent access.
+    Block,
+    /// Restore normal visibility and access, keeping any alias.
+    Show,
+    /// Set a private display name. Pass an empty string to clear it.
+    Alias { text: String },
 }
 
 #[derive(Subcommand, Deserialize, Serialize)]
@@ -106,7 +130,13 @@ fn parse_limit(s: &str) -> Result<usize, String> {
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Operation {
-    Rooms,
+    Rooms {
+        hidden: bool,
+    },
+    RoomPref {
+        room: String,
+        action: RoomPrefAction,
+    },
     Read {
         room: String,
         limit: usize,
@@ -146,7 +176,8 @@ impl Reply {
 impl Chat {
     fn split(self) -> (Operation, bool) {
         match self {
-            Self::Rooms { json } => (Operation::Rooms, json),
+            Self::Rooms { hidden, json } => (Operation::Rooms { hidden }, json),
+            Self::RoomPref { room, action, json } => (Operation::RoomPref { room, action }, json),
             Self::Read { room, limit, json } => (Operation::Read { room, limit }, json),
             Self::Send { room, text, json } => (Operation::Send { room, text }, json),
             Self::Watch { room, jsonl } => (Operation::Watch { room }, jsonl),
@@ -165,19 +196,32 @@ pub(super) fn display(op: &Operation, value: &Value, json: bool) -> Result<()> {
         writeln!(out)?;
     } else {
         match op {
-            Operation::Rooms => {
+            Operation::Rooms { hidden } => {
                 for r in value["rooms"].as_array().context("invalid room listing")? {
-                    writeln!(
+                    let name = r["name"].as_str().context("invalid room name")?;
+                    write!(out, "{}\t#", r["id"].as_str().context("invalid room id")?)?;
+                    if let Some(alias) = r["alias"].as_str() {
+                        write!(out, "{alias} (#{name})")?;
+                    } else {
+                        write!(out, "{name}")?;
+                    }
+                    write!(
                         out,
-                        "{}\t#{}\t{}",
-                        r["id"].as_str().unwrap_or_default(),
-                        r["name"].as_str().unwrap_or_default(),
+                        "\t{}",
                         if r["history"] == true {
                             "history"
                         } else {
                             "ephemeral"
                         }
                     )?;
+                    if *hidden {
+                        write!(
+                            out,
+                            "\t{}",
+                            r["visibility"].as_str().context("invalid visibility")?
+                        )?;
+                    }
+                    writeln!(out)?;
                 }
                 writeln!(out, "(locally known rooms; discovery continues)")?;
             }
@@ -196,7 +240,7 @@ pub(super) fn display(op: &Operation, value: &Value, json: bool) -> Result<()> {
                 writeln!(out, "Queued locally; peer delivery is not confirmed.")?
             }
             Operation::Watch { .. } => ensure!(false, "watch requires --jsonl"),
-            Operation::Moderate { .. } => {
+            Operation::Moderate { .. } | Operation::RoomPref { .. } => {
                 serde_json::to_writer_pretty(&mut out, value)?;
                 writeln!(out)?;
             }

@@ -112,6 +112,7 @@ pub(super) fn sync(
 
 impl Model {
     pub(crate) fn sync_policy(&mut self) -> Result<()> {
+        self.sync_room_block()?;
         if let Some(j) = &mut self.joined {
             sync(&self.durable, j, &mut self.watchers)?;
         }
@@ -131,6 +132,7 @@ impl Model {
         let tx = self
             .durable
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        ensure!(!preferences::blocked(&tx, room)?, changed_room);
         if j.room.owner.is_some() {
             ensure!(
                 !tx.query_row(
@@ -168,6 +170,7 @@ pub(super) enum Admission {
     Accepted,
     Duplicate,
     Blocked,
+    RoomBlocked,
     Rate,
     RoomFull,
     ProfileFull,
@@ -177,6 +180,7 @@ impl Admission {
     pub(super) fn require_send(self, lang: Language) -> Result<()> {
         let error = match self {
             Self::Accepted | Self::Duplicate => return Ok(()),
+            Self::RoomBlocked => lang.text("Restore this blocked room first.", "先に部屋のブロックを解除してください。"),
             Self::Blocked => lang.text("Unblock your posting key in this room before sending.", "送信するには、この部屋で自分の投稿鍵のブロックを解除してください。"),
             Self::Rate => lang.text("Posting limit reached (5 per 10 seconds, 30 per 10 minutes). Wait for the next UTC window and retry.", "投稿上限に達しました（10秒に5件、10分に30件）。次のUTC時間枠まで待って再送してください。"),
             Self::RoomFull => lang.text("This room's local posting budget store is full. Wait for older entries to expire before retrying.", "この部屋のローカル投稿記録が上限に達しました。古い記録の期限が切れてから再送してください。"),
@@ -238,19 +242,55 @@ pub(super) fn charge(db: &Connection, room: &str, id: &str, rec: &Record) -> Res
 pub(crate) struct DispatchPolicy(Option<(String, Policy)>);
 
 impl DispatchPolicy {
+    // A rapid restore must not release chat/requests queued before the block.
+    // Preserve other rooms' FIFO transitions; untagged Send belongs to the last Join.
+    pub(crate) fn cancel_room(&mut self, id: &str, pending: &mut VecDeque<Cmd>) {
+        let subscribed = self.0.as_ref().is_some_and(|(room, _)| room == id);
+        let mut blocked = subscribed;
+        pending.retain_mut(|cmd| match cmd {
+            Cmd::Join(room) => {
+                blocked = room.id == id;
+                if blocked {
+                    *cmd = Cmd::Leave;
+                }
+                true
+            }
+            Cmd::Leave => {
+                blocked = false;
+                true
+            }
+            Cmd::Send(_) => !blocked,
+            Cmd::Update(room) | Cmd::Metadata(room) => room.id != id,
+        });
+        if subscribed {
+            self.0 = None;
+            pending.push_front(Cmd::Leave);
+        }
+    }
+
     pub(crate) fn permits(&mut self, model: &Model, cmd: &mut Cmd) -> Result<bool> {
         match cmd {
-            Cmd::Join(room) => self.0 = Some((room.id.clone(), Policy::default())),
+            Cmd::Join(room) => {
+                if preferences::blocked(&model.durable, &room.id)? {
+                    self.0 = None;
+                    *cmd = Cmd::Leave;
+                } else {
+                    self.0 = Some((room.id.clone(), Policy::default()));
+                }
+            }
             Cmd::Leave => self.0 = None,
             Cmd::Send(bytes) => {
                 let Some((room, policy)) = &mut self.0 else {
                     return Ok(false);
                 };
+                let tx = model.durable.unchecked_transaction()?;
+                if preferences::blocked(&tx, room)? {
+                    return Ok(false);
+                }
                 let packet: Packet = serde_json::from_slice(bytes)?;
                 if matches!(&packet, Packet::Item(rec) if rec.dead()) {
                     return Ok(true);
                 }
-                let tx = model.durable.unchecked_transaction()?;
                 policy.sync(&tx, room)?;
                 if !policy.rules.blocked_authors().is_empty() {
                     match packet {
@@ -293,7 +333,9 @@ impl DispatchPolicy {
                     }
                 }
             }
-            _ => {}
+            Cmd::Update(room) | Cmd::Metadata(room) => {
+                return Ok(!preferences::blocked(&model.durable, &room.id)?);
+            }
         }
         Ok(true)
     }

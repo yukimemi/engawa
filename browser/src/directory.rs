@@ -9,6 +9,7 @@ use serde::{Serialize, Serializer};
 
 use crate::{
     lobby_wire::{HINT_TTL, MAX_HINT_ROOMS, MAX_ROOM_PEERS, room_topic},
+    preferences::{Preferences, Visibility},
     protocol::{DEFAULTS, PRESENCE, ROOMS, Room},
     scope::Scope,
 };
@@ -199,20 +200,38 @@ impl Directory {
     }
 }
 
-pub struct Rooms<'a>(pub &'a Directory, pub Option<TopicId>);
+pub struct Rooms<'a> {
+    pub directory: Option<&'a Directory>,
+    pub prefs: &'a Preferences,
+    pub current: Option<TopicId>,
+    pub hidden: bool,
+}
 
 impl Serialize for Rooms<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        #[derive(Serialize)]
-        struct View<'a> {
-            #[serde(flatten)]
-            room: &'a Room,
-            active: bool,
-        }
-        serializer.collect_seq(self.0.rooms.iter().map(|(id, l)| View {
-            room: &l.room,
-            active: self.1 == Some(*id) || l.seen.is_some(),
-        }))
+        let listed = self
+            .directory
+            .into_iter()
+            .flat_map(|d| &d.rooms)
+            .map(|(id, listing)| {
+                self.prefs.view(
+                    *id,
+                    &listing.room,
+                    self.current == Some(*id) || listing.seen.is_some(),
+                )
+            });
+        // Preference metadata also represents live-only rooms after their hints expire.
+        let remembered = self
+            .prefs
+            .rows
+            .iter()
+            .filter(|(id, _)| !self.directory.is_some_and(|d| d.rooms.contains_key(*id)))
+            .map(|(id, p)| self.prefs.view(*id, &p.room, self.current == Some(*id)));
+        serializer.collect_seq(
+            listed
+                .chain(remembered)
+                .filter(|row| (row.visibility != Visibility::Normal) == self.hidden),
+        )
     }
 }
 

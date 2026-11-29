@@ -176,7 +176,7 @@ pub(crate) struct RoomOwner {
 }
 
 impl Room {
-    fn validate_name(name: &str) -> Result<()> {
+    pub(crate) fn validate_name(name: &str) -> Result<()> {
         ensure!(
             !name.is_empty()
                 && name.len() <= 96

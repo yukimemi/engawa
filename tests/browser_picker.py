@@ -282,7 +282,7 @@ def run(base):
         enter(home, '雑談')
         expect(home.locator('#messages')).to_contain_text(retained)
         back.click()
-        home.locator('#directory details > summary').click()
+        home.locator('#create').locator('..').locator('summary').click()
         empty_room = '発言のない部屋'
         home.locator('#name').fill(empty_room)
         home.locator('#history').select_option('off')

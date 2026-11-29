@@ -225,7 +225,15 @@ async fn action(
 ) -> Result<StatusCode, ApiError> {
     if !matches!(
         op.as_str(),
-        "rooms" | "join" | "leave" | "send" | "retract" | "rename" | "close" | "moderate"
+        "rooms"
+            | "join"
+            | "leave"
+            | "send"
+            | "retract"
+            | "rename"
+            | "close"
+            | "moderate"
+            | "room-pref"
     ) {
         return Err((
             StatusCode::NOT_FOUND,
@@ -286,10 +294,25 @@ async fn worker(
     let mut dispatch = model::DispatchPolicy::default();
     let mut ticks = tokio::time::interval(Duration::from_secs(10));
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // A different process can edit the same profile even while this peer is idle.
+    let mut pref_ticks = tokio::time::interval(Duration::from_millis(500));
+    pref_ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut online = true;
     let mut failure = None;
     loop {
+        if model.take_pref_leave() && online {
+            pending.push_back(network::Cmd::Leave);
+        }
+        if let Some(id) = model.cancel_queued_room.take() {
+            dispatch.cancel_room(&id, &mut pending);
+        }
         tokio::select! {
+            _ = pref_ticks.tick() => {
+                if let Err(error) = model.sync_room_block() {
+                    model.close_watches();
+                    eprintln!("engawa: could not check current room preference: {error}");
+                }
+            }
             permit = commands.reserve(), if online && !pending.is_empty() => match permit {
                 Ok(p) => {
                     let mut cmd = pending.pop_front().unwrap();
@@ -325,15 +348,16 @@ async fn worker(
                         continue;
                     }
                     RequestJob::Peer { op, reply } => {
-                        let local = matches!(op, cli_peer::Operation::Moderate { .. });
-                        let result = if local && (!online || commands.is_closed()) {
+                        let prefs = matches!(op, cli_peer::Operation::Rooms { .. } | cli_peer::Operation::RoomPref { .. });
+                        let offline = !online || commands.is_closed();
+                        let result = if offline && (prefs || matches!(op, cli_peer::Operation::Moderate { .. })) {
                             model.peer_command(op, &mut VecDeque::new())
-                        } else if !online || commands.is_closed() || pending.len() > 2048 {
+                        } else if offline || (!prefs && pending.len() > 2048) {
                             Err(anyhow::anyhow!("network unavailable or busy"))
                         } else {
-                            model.peer_command(op, &mut pending).map_err(|e| config::Language::En.localize(e))
+                            model.peer_command(op, &mut pending)
                         };
-                        let _ = reply.send(result);
+                        let _ = reply.send(result.map_err(|e| config::Language::En.localize(e)));
                         continue;
                     }
                 };
@@ -347,8 +371,11 @@ async fn worker(
                     if let Some(error) = failure { state["status"] = json!(error); }
                     state
                     })
-                } else if op == "moderate" || (!online && matches!(op.as_str(), "rename" | "close")) {
-                    model.action(&op, data).map(|_| Value::Null)
+                } else if matches!(op.as_str(), "moderate" | "room-pref") || (!online && matches!(op.as_str(), "rename" | "close")) {
+                    model.action(&op, data).map(|batch| {
+                        if online && !commands.is_closed() { pending.extend(batch); }
+                        Value::Null
+                    })
                 } else if !online || pending.len() > 2048 {
                     Err(anyhow::anyhow!(model.language.text("Network unavailable or busy.", "ネットワークが利用できないか混雑しています。")))
                 } else {
@@ -470,7 +497,8 @@ async fn main() -> Result<()> {
         kaishin::Checker::new("engawa", update).spawn_auto_update();
     }
     let (jobs, requests) = mpsc::channel(32);
-    let (commands, cmd_rx) = mpsc::channel(64);
+    // Leave backpressure in the model's policy-checked FIFO, not in the transport.
+    let (commands, cmd_rx) = mpsc::channel(1);
     let (events, event_rx) = mpsc::channel(64);
     let network_task = tokio::spawn(async move {
         if let Err(e) = network::run(cmd_rx, events, scope, language).await {

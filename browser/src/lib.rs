@@ -7,6 +7,7 @@ mod lobby_wire;
 mod management;
 #[path = "../../src/moderation.rs"]
 mod moderation;
+mod preferences;
 #[path = "../../src/protocol.rs"]
 mod protocol;
 #[path = "../../src/public_lobby.rs"]
@@ -130,6 +131,25 @@ pub fn validate_invite(json: &str) -> Result<(), JsError> {
 }
 
 #[wasm_bindgen]
+pub async fn invite_room_view(json: &str) -> Result<String, JsError> {
+    let invite = Invite::parse(json).map_err(app_error)?;
+    let scope = &invite.bootstrap.scope;
+    let mut prefs = preferences::Preferences::new(scope);
+    prefs.refresh(scope).await.map_err(app_error)?;
+    let topic = room_topic(&invite.room.id).expect("validated invite");
+    serde_json::to_string(&prefs.view(topic, &invite.room, false)).map_err(js)
+}
+
+#[wasm_bindgen]
+pub async fn restore_invited_room(json: &str) -> Result<(), JsError> {
+    let invite = Invite::parse(json).map_err(app_error)?;
+    preferences::Preferences::new(&invite.bootstrap.scope)
+        .change(&invite.room, "show", None)
+        .await
+        .map_err(app_error)
+}
+
+#[wasm_bindgen]
 pub fn validate_lobby_invite(json: &str) -> Result<(), JsError> {
     Bootstrap::lobby(json).map(drop).map_err(app_error)
 }
@@ -196,6 +216,7 @@ enum Action {
     Create(String, bool),
     ReloadHistory,
     Manage(TopicId, Option<String>),
+    RoomPref(TopicId, String, Option<String>),
     Moderate(TopicId, String, String),
     Leave,
 }
@@ -290,6 +311,16 @@ impl Guest {
         let topic =
             room_topic(&room_id).ok_or_else(|| js(tr("Invalid room ID", "部屋IDが不正です")))?;
         self.command(Action::Moderate(topic, action, value)).await
+    }
+
+    pub async fn room_pref(
+        &self,
+        id: String,
+        action: String,
+        value: Option<String>,
+    ) -> Result<(), JsError> {
+        let topic = room_topic(&id).ok_or_else(|| js(tr("Invalid room ID", "部屋IDが不正です")))?;
+        self.command(Action::RoomPref(topic, action, value)).await
     }
 
     pub async fn rename_room(&self, id: String, name: String) -> Result<(), JsError> {
@@ -446,7 +477,7 @@ async fn start(
             },
             |_| tr("You have left", "退出しました").into(),
         );
-        let snapshot = serde_json::json!({"status": status, "closed": true, "connected": false, "ready": false, "publicInvite": null, "room": null, "rooms": [], "messages": []});
+        let snapshot = serde_json::json!({"status": status, "closed": true, "connected": false, "ready": false, "publicInvite": null, "room": null, "currentRoom": null, "rooms": [], "hiddenRooms": [], "messages": []});
         let _ = notify(&on_update, &snapshot.to_string());
         complete.send_replace(Some(result.map_err(|err| diagnostic(&err))));
     });

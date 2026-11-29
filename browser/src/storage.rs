@@ -190,6 +190,12 @@ pub(crate) fn storage_error(error: JsValue) -> anyhow::Error {
             .and_then(|value| value.as_string())
     };
     let message = match field("engawaCode").or_else(|| field("name")).as_deref() {
+        Some("RoomBlocked") => crate::preferences::blocked_message(),
+        Some("PrefLimit") => tr(
+            "The room preference limit has been reached",
+            "部屋設定の保存上限に達しました",
+        ),
+        Some("RoomClosed") => tr("This room is closed", "この部屋は閉じられています"),
         Some("HistoryInUse") => tr(
             "Another tab is using the history database",
             "履歴データベースが別のタブで使用中です",
