@@ -20,6 +20,7 @@ let viewUrl = location.href, routeRequest = 0;
 let pickerRevision = 0, pickerBusy = false, pendingClose;
 const identityKey = 'engawa.posting-identity.v1';
 let postingHandle = '', postingTrip = false;
+const wide = matchMedia('(min-width: 48rem)');
 
 $('language').value = language;
 function changeLanguage(value) {
@@ -201,8 +202,14 @@ function controls() {
   const room = s?.currentRoom;
   const inRoom = !!s?.guest && !!room;
   const display = verandaName();
-  const directory = !!s?.guest && lobby && !s.room;
+  const split = wide.matches && !!s?.guest && lobby;
+  const directory = !!s?.guest && lobby && (split || !s.room);
+  const focused = document.activeElement;
   const enteringChat = inRoom && $('chat').hidden, enteringDirectory = directory && $('directory').hidden;
+  const revealChat = inRoom && (enteringChat || (focused?.closest('#directory') && !directory));
+  const revealDirectory = directory && (enteringDirectory || (focused?.closest('#chat') && !inRoom));
+  document.body.classList.toggle('split', split);
+  $('room-prompt').hidden = !split || inRoom;
   label($('veranda-name'), invite ? display : msg('choose'));
   $('connection').hidden = !invite?.external || !!s;
   label($('room-name'), room?.name ? '#' + room.name : msg('room'));
@@ -234,12 +241,17 @@ function controls() {
   $('retry').hidden = s ? !s.guest || s.connected : !retryMode;
   label($('retry'), msg((s?.mode || retryMode) === 'lobby' ? 'retryVeranda' : 'retryRoom'));
   const live = inRoom && room?.history === false;
-  label($('back-to-lobby'), msg(live ? 'leaveRoom' : 'backRooms'));
+  label($('back-to-lobby'), msg(split ? (live ? 'leaveDeselect' : 'deselect') : (live ? 'leaveRoom' : 'backRooms')));
   $('live-exit-note').hidden = !live;
   $('back-to-lobby').disabled = !!s?.busy;
   $('directory').hidden = !directory;
-  const browsing = ready && lobby && !s.room && !s.busy;
-  for (const b of $('rooms').querySelectorAll('button')) b.disabled = !browsing;
+  const browsing = ready && lobby && (split || !s.room) && !s.busy;
+  for (const b of $('rooms').querySelectorAll('button')) {
+    const current = b.dataset.roomId === s?.room;
+    if (current) b.setAttribute('aria-current', 'true');
+    else b.removeAttribute('aria-current');
+    b.disabled = !browsing;
+  }
   $('create').querySelector('button').disabled = !browsing || !$('name').value.trim();
   $('chat').hidden = !inRoom;
   const text = $('draft').value, length = utf8.encode(text).length;
@@ -250,10 +262,21 @@ function controls() {
   $('filter-word').disabled = filtersBusy;
   $('add-word').disabled = filtersBusy || !$('filter-word').value;
   for (const b of $('chat').querySelectorAll('button[data-action]')) b.disabled = filtersBusy;
-  if ((enteringChat || enteringDirectory) && !dialog.open &&
-      (document.activeElement === document.body || document.activeElement?.closest('[hidden]'))) {
-    $(enteringChat ? 'room-name' : 'directory-title').focus();
+  if (!dialog.open && (revealChat || revealDirectory) &&
+      (document.activeElement === document.body || focused?.closest('[hidden]'))) {
+    $(revealChat ? 'room-name' : 'directory-title').focus();
   }
+  if (inRoom && (enteringChat || s.scrollEnd)) {
+    $('messages').scrollTop = $('messages').scrollHeight;
+    s.scrollEnd = false;
+  }
+}
+
+wide.addEventListener('change', controls);
+
+function confirmRoomChange() {
+  return session?.rooms.find(r => r.id === session.room)?.history !== false ||
+    confirm(msg('switchLiveRoom'));
 }
 
 function stop() {
@@ -665,7 +688,11 @@ function renderRooms(records) {
       const title = document.createElement('strong'); title.dir = 'auto';
       b.append(title, document.createElement('small')); row.append(b);
       const owner = session;
-      b.onclick = () => { if (owner === session && row.isConnected) mutate(s => s.guest.enter(r.id)); };
+      b.onclick = () => {
+        if (owner === session && row.isConnected && !b.disabled && r.id !== session.room && confirmRoomChange()) {
+          mutate(s => s.guest.enter(r.id));
+        }
+      };
     }
     nodes.delete(r.id);
     const b = row.firstElementChild;
@@ -738,6 +765,7 @@ async function connect(mode, release) {
         $('messages').replaceChildren();
         resetModeration();
         s.moderation = null;
+        s.scrollEnd = true;
       }
       s.currentRoom = active;
       if (active) renderRules(s, snapshot.moderation);
@@ -745,8 +773,6 @@ async function connect(mode, release) {
       s.endpoint = snapshot.endpoint;
       s.relay = snapshot.relay;
       if (Array.isArray(snapshot.rooms)) {
-        s.mode = 'lobby';
-        if (s.room !== snapshot.room) $('draft').value = '';
         s.room = snapshot.room;
         s.rooms = snapshot.rooms;
         renderRooms(s.rooms);
@@ -774,7 +800,7 @@ async function mutate(action, accepted, needsConnection = true) {
   s.busy = true; error(); controls();
   try {
     await action(s);
-    if (session === s && accepted) accepted();
+    if (session === s && accepted) accepted(s);
   } catch (e) {
     if (session === s) error(diagnostic(e));
   } finally {
@@ -877,7 +903,7 @@ $('share-veranda').onclick = async () => {
 $('join').onclick = () => connect(invite?.direct ? 'direct' : 'lobby');
 $('retry').onclick = () => { if (confirmDisconnect()) connect(session?.mode || retryMode); };
 $('open-lobby').onclick = () => connect('lobby');
-$('back-to-lobby').onclick = () => mutate(s => s.guest.leave_room(), undefined, false);
+$('back-to-lobby').onclick = () => mutate(s => s.guest.leave_room(), s => { s.mode = 'lobby'; }, false);
 $('leave').onclick = () => {
   if (!confirmDisconnect()) return;
   history.replaceState(null, '', cleanBase());
@@ -888,7 +914,7 @@ $('name').oninput = controls;
 $('create').onsubmit = e => {
   e.preventDefault();
   const name = $('name').value.trim(), history = $('history').value === 'on';
-  if (!name) return;
+  if (!name || $('create').querySelector('button').disabled || !confirmRoomChange()) return;
   mutate(s => s.guest.create(name, history), () => { $('create').reset(); $('create').closest('details').open = false; });
 };
 $('draft').oninput = controls;

@@ -376,6 +376,19 @@ fn retained_posts_are_trimmed_by_time_then_id_without_evicting_withdrawals() -> 
         let post = Record::new(&key, &room, base + (i as i64 + 1) * 30_000, &i.to_string())?;
         m.event(Event::Room(room.clone(), Packet::Item(post).encode()?))?;
     }
+    let mut watch = m.peer_command(
+        crate::cli_peer::Operation::Watch { room: room.clone() },
+        &mut VecDeque::new(),
+    )?;
+    let events = watch.events.as_mut().unwrap();
+    let old = Packet::Item(Record::new(&key, &room, base, "too old")?).encode()?;
+    for _ in 0..2 {
+        m.event(Event::Room(room.clone(), old.clone()))?;
+        assert!(matches!(
+            events.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+    }
     m.event(Event::Room(room.clone(), original))?;
     assert_eq!(m.joined.as_ref().unwrap().visible.len(), POSTS);
     assert_eq!(m.state()?["messages"][0]["text"], "1");
@@ -387,6 +400,9 @@ fn retained_posts_are_trimmed_by_time_then_id_without_evicting_withdrawals() -> 
     assert_eq!(counts, (POSTS as i64 + 1, 1));
     assert!(m.action("send", json!({"text": "x".repeat(1025)})).is_err());
     let worst = sent(m.action("send", json!({"text": "\"".repeat(1024)}))?);
+    let event = events.try_recv()?;
+    assert_eq!(event["type"], "message");
+    assert_eq!(event["message"]["text"], "\"".repeat(1024));
     assert!(worst[0].len() <= FRAME);
     assert!(m.event(Event::Room(room, vec![0; FRAME + 1]))?.is_empty());
     // Age every stored row out to exercise the global (not only current room) cleanup path.

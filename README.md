@@ -13,6 +13,8 @@ engawa web
 
 Select a room in the dashboard, or create one and choose whether it keeps history. Stop the process with Ctrl-C. The browser UI runs on your own machine, not on a hosted website. For Neovim, see [engawa.nvim](https://github.com/yukimemi/engawa.nvim).
 
+If the default browser cannot open, `engawa web` prints a private recovery URL when run in a terminal. Open it yourself; never share it. Redirected diagnostics omit the session credential.
+
 Engawa uses [kaishin](https://github.com/yukimemi/kaishin) to check for a binary update in the background when you open the dashboard or start an editor session. Checks are throttled to once per day. Updates do not interrupt chat; the new executable takes effect on the next launch. Run `engawa self-update` to update immediately without a prompt, or `engawa self-update --check` to check only. Set `ENGAWA_NO_AUTOUPDATE=1` to disable background updates. Mobile guests load the deployed web client instead; they do not install a CLI.
 
 ### Use Engawa from a shell or an agent
@@ -100,6 +102,8 @@ On the creating phone, keep the tab open while someone joins. A locked phone, a 
 The desktop dashboard offers two links. A **veranda invitation** works even when the desktop has not joined a room. A **room invitation** opens one particular room. Share the link from the dashboard, not the address bar. No CLI, VPN, or shared Wi-Fi is required on the phone.
 
 An invitation shows the destination before it connects. A direct room invitation also shows the room name and history policy. Once inside, use the room-list control to leave just the room and stay on the veranda. Already received live-only messages stay in session memory if you visit another room on that veranda. Disconnecting from the veranda is a separate action that ends the session.
+
+On a wide browser window (48rem or more), the lobby shows the room list alongside the conversation. Select another room or create one from the list; switching out of a live-only room asks for confirmation. On narrower screens, use **部屋一覧** to return to the list. Resizing does not leave the room or discard a draft. Direct room invitations retain the single-room view until you open the lobby.
 
 The phone runs its own iroh endpoint and signs its own posts; it never receives a native peer's local API token. Both link types carry a bootstrap endpoint and relay; private invitations also contain a veranda membership key. Keep the inviter online for a link's initial connection. The permanent public entry, unlike a link, can start with zero other participants and discover arrivals.
 
