@@ -1,3 +1,5 @@
+mod peer;
+
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -118,6 +120,7 @@ pub struct Model {
     favorites: Vec<String>,
     joined: Option<Joined>,
     invite_endpoint: Option<(String, String)>,
+    watchers: Option<tokio::sync::broadcast::Sender<std::sync::Arc<Value>>>,
     status: String,
     version: i64,
 }
@@ -244,19 +247,25 @@ impl Model {
             favorites: favorite_ids,
             joined: None,
             invite_endpoint: None,
+            watchers: None,
             status: "ロビーで参加者を探しています".into(),
             version,
         })
     }
 
+    fn known_rooms(&self, time: i64) -> Vec<Value> {
+        let current = self.joined.as_ref().map(|j| &j.room.id);
+        let favorites = self.favorites.iter().map(|id| &self.listings[id]);
+        favorites.chain(self.listings.values().filter(|r| !r.favorite)).map(|r| json!({
+            "id": r.room.id, "name": r.room.name, "history": r.room.history,
+            "active": Some(&r.room.id) == current || r.seen.is_some_and(|s| s > time - PRESENCE)
+        })).collect()
+    }
+
     pub fn state(&self) -> Value {
         let time = now();
         let current = self.joined.as_ref().map(|j| &j.room.id);
-        let favorites = self.favorites.iter().map(|id| &self.listings[id]);
-        let rooms: Vec<_> = favorites.chain(self.listings.values().filter(|r| !r.favorite)).map(|r| json!({
-            "id": r.room.id, "name": r.room.name, "history": r.room.history,
-            "active": Some(&r.room.id) == current || r.seen.is_some_and(|s| s > time - PRESENCE)
-        })).collect();
+        let rooms = self.known_rooms(time);
         let messages: Vec<_> = self
             .joined
             .iter()
@@ -511,8 +520,20 @@ impl Model {
             j.ephemeral_floor = Some((stamp, id));
         }
         if rec.dead() {
+            if let Some(tx) = &self.watchers
+                && tx.receiver_count() > 0
+                && j.visible.iter().any(|v| v.id == id)
+            {
+                let _ = tx.send(json!({"type":"removed","room":j.room,"id":id}).into());
+            }
             j.visible.retain(|v| v.id != id);
         } else if let Some(v) = View::from_record(id, &j.author, rec) {
+            if let Some(tx) = &self.watchers
+                && tx.receiver_count() > 0
+            {
+                let _ =
+                    tx.send(json!({"type":"message","room":j.room,"message":v.peer_json()}).into());
+            }
             match j
                 .visible
                 .binary_search_by(|o| (o.stamp, &o.id).cmp(&(v.stamp, &v.id)))

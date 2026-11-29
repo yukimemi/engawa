@@ -108,7 +108,7 @@ async fn transport_failure_invalidates_even_an_already_issued_invite() -> Result
     let (send, jobs) = mpsc::channel(1);
     let (reply, response) = oneshot::channel();
     assert!(
-        send.try_send(crate::RequestJob {
+        send.try_send(crate::RequestJob::Editor {
             op: "state".into(),
             data: Value::Null,
             reply,

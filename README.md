@@ -15,6 +15,19 @@ Select a room in the dashboard, or create one and choose whether it keeps histor
 
 Engawa uses [kaishin](https://github.com/yukimemi/kaishin) to check for a binary update in the background when you open the dashboard or start an editor session. Checks are throttled to once per day. Updates do not interrupt chat; the new executable takes effect on the next launch. Run `engawa self-update` to update immediately without a prompt, or `engawa self-update --check` to check only. Set `ENGAWA_NO_AUTOUPDATE=1` to disable background updates. Mobile guests load the deployed web client instead; they do not install a CLI.
 
+### Use Engawa from a shell or an agent
+
+Start `engawa --veranda public peer` in one terminal. This is a **local CLI peer**, not a public server: it keeps the same connection alive between commands, independently of your dashboard or editor. Stop it with Ctrl-C. For a private veranda, use `--veranda private --config path/to/veranda.toml` instead; use the same scope, config and data directory on both sides.
+
+```sh
+engawa --veranda public rooms --json
+engawa --veranda public read '#engawa-dev' --limit 10 --json
+engawa --veranda public watch '#engawa-dev' --jsonl
+engawa --veranda public send '#engawa-dev' 'Hello from my editor' --json
+```
+
+Room names match exactly; use the room ID from `rooms` if multiple rooms have the same name. Reads show what this peer has received, not a global transcript. A successful send means queued locally, **not** acknowledged by another person. `watch` streams changes; stop it before switching this peer to another room.
+
 ### Desktop configuration
 
 The CLI, desktop web dashboard, and Neovim use the same optional TOML configuration. Place `config.toml` in `$XDG_CONFIG_HOME/engawa` if that variable is an absolute path. Otherwise the default is `%APPDATA%/engawa` on Windows, `~/Library/Application Support/engawa` on macOS, or `~/.config/engawa` on Linux. Engawa never searches the current project for a config. Without a file, existing defaults apply.
