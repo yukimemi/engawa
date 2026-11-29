@@ -1,6 +1,11 @@
 // Imported by wasm-bindgen only; loading the module does not open a database.
 let connection;
 
+// Rust translates these application-owned codes. Browser/IndexedDB errors retain their native names.
+function storageFailure(code) {
+  return Object.assign(new Error(code), {engawaCode: code});
+}
+
 function connect() {
   if (connection) return connection;
   const opening = new Promise((resolve, reject) => {
@@ -8,7 +13,7 @@ function connect() {
     let blocked = false;
     request.onblocked = () => {
       blocked = true;
-      reject(new Error('履歴データベースが別のタブで使用中です'));
+      reject(storageFailure('HistoryInUse'));
     };
     request.onerror = () => reject(request.error);
     request.onupgradeneeded = () => {
@@ -59,7 +64,7 @@ async function transaction(stores, work, mode = 'readwrite') {
     const tx = db.transaction(stores, mode);
     let result, failure;
     tx.oncomplete = () => resolve(result);
-    tx.onabort = () => reject(failure ?? tx.error ?? new Error('保存処理が中断されました'));
+    tx.onabort = () => reject(failure ?? tx.error ?? storageFailure('HistoryAborted'));
     // Queue dependent requests directly in success events, while the transaction is active.
     const on = (request, next) => {
       request.onsuccess = () => {
@@ -83,14 +88,14 @@ function readPolicy(keys, on, next) {
     const policy = saved === undefined ? {days: 7, posts: 200} : saved;
     if (!Number.isInteger(policy?.days) || policy.days < 7 || policy.days > 365 ||
         !Number.isInteger(policy.posts) || policy.posts < 200 || policy.posts > 5000) {
-      throw new Error('保存した履歴設定が不正です');
+      throw storageFailure('InvalidHistory');
     }
     next(policy);
   });
 }
 
 export function getHistory() {
-  return transaction(['keys'], (tx, on, finish) => readPolicy(tx.objectStore('keys'), on, finish));
+  return transaction(['keys'], (tx, on, finish) => readPolicy(tx.objectStore('keys'), on, finish), 'readonly');
 }
 
 function sweep(tx, on, now, policy, work) {
@@ -134,7 +139,7 @@ function getOrCreateKey(keys, id, on, next) {
       key = crypto.getRandomValues(new Uint8Array(32));
       keys.add(key, id);
     } else if (!(key instanceof Uint8Array) || key.length !== 32) {
-      throw new Error('保存した署名鍵が不正です');
+      throw storageFailure('InvalidKey');
     }
     next(key);
   });
@@ -161,6 +166,21 @@ export function listManaged(scope, since) {
       finish(rows);
       for (const id of ids) on(keys.get(['managed', scope, id]), value => rows.push(value));
     });
+  }, 'readonly');
+}
+
+function storeManaged(keys, on, scope, id, row, finish) {
+  const clockKey = ['managed-clock', scope];
+  on(keys.get(clockKey), prior => {
+    const clock = (prior ?? 0) + 1;
+    if (!Number.isSafeInteger(clock)) throw storageFailure('ManagementClock');
+    if (row.clock) keys.delete(['managed-change', scope, row.clock]);
+    row.clock = clock;
+    const value = JSON.stringify(row);
+    keys.put(id, ['managed-change', scope, clock]); // One change index per room, including visits.
+    keys.put(clock, clockKey);
+    keys.put(value, ['managed', scope, id]);
+    finish(value);
   });
 }
 
@@ -168,17 +188,15 @@ export function getManaged(scope, id, signature, visit) {
   return transaction(['keys'], (tx, on, finish) => {
     const keys = tx.objectStore('keys'), key = ['managed', scope, id];
     on(keys.get(key), value => {
-      if (!value) throw new Error('保存した部屋の管理情報が失われました');
+      if (!value) throw storageFailure('MissingManagement');
       const row = JSON.parse(value);
       if (visit && !row.visited && !row.room.owner.closed) {
         row.visited = true;
-        value = JSON.stringify(row);
-        keys.put(value, key);
-        return finish(value);
+        return storeManaged(keys, on, scope, id, row, finish);
       }
       finish(row.room.owner.signature === signature ? null : value);
     });
-  });
+  }, visit ? 'readwrite' : 'readonly');
 }
 
 export function saveManaged(scope, id, expected, room, seed, capacity) {
@@ -187,17 +205,10 @@ export function saveManaged(scope, id, expected, room, seed, capacity) {
     on(keys.get(key), previous => {
       const old = previous && JSON.parse(previous);
       if ((old?.room.owner.signature ?? null) !== (expected ?? null)) return finish(previous ?? null);
-      const clockKey = ['managed-clock', scope];
-      const write = () => on(keys.get(clockKey), previousClock => {
-        const clock = (previousClock ?? 0) + 1;
-        if (!Number.isSafeInteger(clock)) throw new Error('部屋の管理情報を更新できません');
-        const row = JSON.stringify({room: JSON.parse(room), seed: old?.seed ?? seed ?? null, visited: old?.visited ?? false, clock});
-        if (old) keys.delete(['managed-change', scope, old.clock]);
-        keys.put(id, ['managed-change', scope, clock]); // One change index per room, never an unbounded log.
-        keys.put(clock, clockKey);
-        keys.put(row, key);
-        finish(row);
-      });
+      const write = () => storeManaged(keys, on, scope, id, {
+        room: JSON.parse(room), seed: old?.seed ?? seed ?? null,
+        visited: old?.visited ?? false, clock: old?.clock,
+      }, finish);
       if (old) write();
       else on(keys.count(prefix(['managed', scope])), count => {
         if (count < capacity) write(); else finish(null);
@@ -210,13 +221,19 @@ function encodeFloor(floor) {
   return floor ? JSON.stringify([floor.stamp, floor.id]) : null;
 }
 
+function pruneWithdrawals(records, room, on, now, policy, done) {
+  if (policy.days === 7) return done(); // Already removed by the global age sweep.
+  const expired = IDBKeyRange.bound([room, 1], [room, 1, now - 7 * day, []]);
+  erase(records.index('rank'), expired, on, done);
+}
+
 export function loadRoom(room, now) {
-  return historyTransaction(room, now, (keys, records, floors, on, finish) => {
+  return historyTransaction(room, now, (keys, records, floors, on, finish, policy) => {
     getOrCreateKey(keys, room, on, key => {
       on(floors.get(room), floor => {
-        on(records.getAll(prefix([room])), rows => {
-          finish({ key, floor: encodeFloor(floor), records: rows.filter(r => !r.dead || r.stamp > now - 7 * day).map(row => row.wire) });
-        });
+        pruneWithdrawals(records, room, on, now, policy, () => on(records.getAll(prefix([room])), rows => {
+          finish({ key, floor: encodeFloor(floor), records: rows.map(row => row.wire) });
+        }));
       });
     });
   });
@@ -252,13 +269,15 @@ export function setHistory(days, posts, now) {
   return transaction(['keys', 'records', 'floors'], (tx, on, finish) => {
     tx.objectStore('keys').put(policy, policyKey);
     sweep(tx, on, now, policy, (keys, records, floors) => {
-      on(keys.openKeyCursor(), cursor => {
+      // Room signing keys are strings; metadata, revisions and trip keys are arrays.
+      on(keys.openKeyCursor(IDBKeyRange.bound('', [], false, true)), cursor => {
         if (!cursor) return finish();
         const room = cursor.key;
         if (typeof room !== 'string') return cursor.continue();
         readRevision(keys, room, on, (base, key) => keys.put(base + 1, key));
-        trim(records, floors, on, room, 0, posts, () =>
-          trim(records, floors, on, room, 1, posts, () => cursor.continue()));
+        pruneWithdrawals(records, room, on, now, policy, () =>
+          trim(records, floors, on, room, 0, posts, () =>
+            trim(records, floors, on, room, 1, posts, () => cursor.continue())));
       });
     });
   });
@@ -267,7 +286,7 @@ export function setHistory(days, posts, now) {
 export function putRecord(room, id, stamp, withdrawn, wire, now) {
   return historyTransaction(room, now, (keys, records, floors, on, finish, policy) => {
     on(keys.getKey(room), key => {
-      if (key === undefined) throw new Error('保存した部屋の署名鍵が見つかりません');
+      if (key === undefined) throw storageFailure('MissingRoomKey');
       on(floors.get(room), floor => {
         let modified = false;
         const result = (bound, kept, withdrawal = null) =>

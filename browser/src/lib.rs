@@ -59,6 +59,40 @@ mod nostr_clock {
 
     define_time_provider!(BrowserClock);
 }
+thread_local! {
+    static JAPANESE: watch::Sender<bool> = watch::Sender::new(false);
+}
+
+#[wasm_bindgen(js_name = setLanguage)]
+pub fn set_language(code: &str) {
+    let japanese = code == "ja";
+    JAPANESE.with(|lang| {
+        lang.send_if_modified(|old| {
+            let changed = *old != japanese;
+            *old = japanese;
+            changed
+        })
+    });
+}
+
+fn japanese() -> bool {
+    JAPANESE.with(|lang| *lang.borrow())
+}
+
+fn tr(en: &'static str, ja: &'static str) -> &'static str {
+    if japanese() { ja } else { en }
+}
+
+fn diagnostic(error: &anyhow::Error) -> String {
+    match error.downcast_ref::<protocol::Validation>() {
+        Some(reason) => reason.text(japanese()).into(),
+        None => error.to_string(),
+    }
+}
+
+fn app_error(error: anyhow::Error) -> JsError {
+    JsError::new(&diagnostic(&error))
+}
 
 fn now() -> i64 {
     js_sys::Date::now() as i64
@@ -70,14 +104,17 @@ fn js(err: impl std::fmt::Display) -> JsError {
 
 #[wasm_bindgen]
 pub async fn history_settings() -> Result<String, JsError> {
-    serde_json::to_string(&storage::settings().await.map_err(js)?).map_err(js)
+    serde_json::to_string(&storage::settings().await.map_err(app_error)?).map_err(js)
 }
 
 #[wasm_bindgen]
 pub async fn save_history(json: &str) -> Result<(), JsError> {
-    storage::configure(serde_json::from_str(json).map_err(js)?)
-        .await
-        .map_err(js)
+    storage::configure(
+        serde_json::from_str(json)
+            .map_err(|_| js(tr("Invalid history settings", "履歴設定が不正です")))?,
+    )
+    .await
+    .map_err(app_error)
 }
 
 #[wasm_bindgen]
@@ -87,27 +124,29 @@ pub fn valid_handle(handle: &str) -> bool {
 
 #[wasm_bindgen]
 pub fn validate_invite(json: &str) -> Result<(), JsError> {
-    Invite::parse(json).map(drop).map_err(js)
+    Invite::parse(json).map(drop).map_err(app_error)
 }
 
 #[wasm_bindgen]
 pub fn validate_lobby_invite(json: &str) -> Result<(), JsError> {
-    Bootstrap::lobby(json).map(drop).map_err(js)
+    Bootstrap::lobby(json).map(drop).map_err(app_error)
 }
 
 #[wasm_bindgen]
 pub fn validate_owned_lobby(json: &str, host_seed_hex: &str) -> Result<(), JsError> {
-    Bootstrap::owned(json, host_seed_hex).map(drop).map_err(js)
+    Bootstrap::owned(json, host_seed_hex)
+        .map(drop)
+        .map_err(app_error)
 }
 
 #[wasm_bindgen]
 pub fn new_veranda(name: &str) -> Result<String, JsError> {
-    invite::new_veranda(name).map_err(js)
+    invite::new_veranda(name).map_err(app_error)
 }
 
 #[wasm_bindgen]
 pub fn veranda_id(json: &str) -> Result<String, JsError> {
-    let bootstrap = Bootstrap::lobby(json).map_err(js)?;
+    let bootstrap = Bootstrap::lobby(json).map_err(app_error)?;
     Ok(bootstrap
         .scope
         .scope_id()
@@ -120,13 +159,18 @@ struct AbortListener(AbortSignal, Closure<dyn FnMut()>);
 impl AbortListener {
     fn new(signal: AbortSignal, stop: &CancellationToken) -> Result<Self, JsError> {
         if signal.aborted() {
-            return Err(js("参加を中止しました"));
+            return Err(js(tr("Join cancelled", "参加を中止しました")));
         }
         let stop = stop.clone();
         let callback = Closure::wrap(Box::new(move || stop.cancel()) as Box<dyn FnMut()>);
         signal
             .add_event_listener_with_callback("abort", callback.as_ref().unchecked_ref())
-            .map_err(|_| js("中止通知を登録できません"))?;
+            .map_err(|_| {
+                js(tr(
+                    "Could not register the cancellation listener",
+                    "中止通知を登録できません",
+                ))
+            })?;
         Ok(Self(signal, callback))
     }
 }
@@ -165,26 +209,31 @@ pub struct Guest {
 impl Guest {
     async fn command(&self, action: Action) -> Result<(), JsError> {
         if self.stop.is_cancelled() {
-            return Err(js("退出済みです"));
+            return Err(js(tr("You have already left", "退出済みです")));
         }
         let (ack, reply) = oneshot::channel();
         self.commands
             .try_send(Command(action, ack))
             .map_err(|e| match e {
-                mpsc::error::TrySendError::Closed(_) => js("退出済みです"),
-                mpsc::error::TrySendError::Full(_) => js("送信中です。しばらくお待ちください"),
+                mpsc::error::TrySendError::Closed(_) => {
+                    js(tr("You have already left", "退出済みです"))
+                }
+                mpsc::error::TrySendError::Full(_) => js(tr(
+                    "Sending. Please wait a moment.",
+                    "送信中です。しばらくお待ちください",
+                )),
             })?;
         reply
             .await
-            .map_err(|_| js("接続が終了しました"))?
-            .map_err(js)
+            .map_err(|_| js(tr("Connection closed", "接続が終了しました")))?
+            .map_err(app_error)
     }
 }
 
 #[wasm_bindgen]
 impl Guest {
     pub async fn enter(&self, id: String) -> Result<(), JsError> {
-        let topic = room_topic(&id).ok_or_else(|| js("部屋IDが不正です"))?;
+        let topic = room_topic(&id).ok_or_else(|| js(tr("Invalid room ID", "部屋IDが不正です")))?;
         self.command(Action::Enter(topic)).await
     }
 
@@ -207,39 +256,47 @@ impl Guest {
         trip: Option<bool>,
     ) -> Result<(), JsError> {
         if text.len() > 1024 {
-            return Err(js("本文は1024バイト以内で入力してください"));
+            return Err(js(tr(
+                "Posts must be at most 1,024 bytes",
+                "本文は1024バイト以内で入力してください",
+            )));
         }
         let trip = trip.unwrap_or(false);
         if handle.as_deref().is_some_and(|name| !valid_handle(name)) || (trip && handle.is_none()) {
-            return Err(js("有効な投稿名を指定してください"));
+            return Err(js(tr(
+                "Enter a valid posting name",
+                "有効な投稿名を指定してください",
+            )));
         }
         self.command(Action::Send { text, handle, trip }).await
     }
 
     pub async fn retract(&self, id: String) -> Result<(), JsError> {
         if !is_hex(&id, 64) {
-            return Err(js("不正な発言IDです"));
+            return Err(js(tr("Invalid post ID", "不正な発言IDです")));
         }
         self.command(Action::Retract(id)).await
     }
 
     pub async fn rename_room(&self, id: String, name: String) -> Result<(), JsError> {
-        let topic = room_topic(&id).ok_or_else(|| js("部屋IDが不正です"))?;
+        let topic = room_topic(&id).ok_or_else(|| js(tr("Invalid room ID", "部屋IDが不正です")))?;
         self.command(Action::Manage(topic, Some(name))).await
     }
 
     pub async fn close_room(&self, id: String) -> Result<(), JsError> {
-        let topic = room_topic(&id).ok_or_else(|| js("部屋IDが不正です"))?;
+        let topic = room_topic(&id).ok_or_else(|| js(tr("Invalid room ID", "部屋IDが不正です")))?;
         self.command(Action::Manage(topic, None)).await
     }
 
     pub async fn close(&self) -> Result<(), JsError> {
         self.stop.cancel();
         let mut finished = self.finished.clone();
-        let result = finished
-            .wait_for(Option::is_some)
-            .await
-            .map_err(|_| js("終了通知を受信できません"))?;
+        let result = finished.wait_for(Option::is_some).await.map_err(|_| {
+            js(tr(
+                "Could not receive the shutdown notification",
+                "終了通知を受信できません",
+            ))
+        })?;
         result
             .as_ref()
             .expect("waited for shutdown")
@@ -269,7 +326,7 @@ pub async fn join_lobby(
     on_update: Function,
     signal: Option<AbortSignal>,
 ) -> Result<Guest, JsError> {
-    let bootstrap = Bootstrap::lobby(&json).map_err(js)?;
+    let bootstrap = Bootstrap::lobby(&json).map_err(app_error)?;
     start(Entry::JoinLobby(bootstrap), on_update, signal).await
 }
 
@@ -280,7 +337,7 @@ pub async fn host_lobby(
     on_update: Function,
     signal: Option<AbortSignal>,
 ) -> Result<Guest, JsError> {
-    let (bootstrap, key) = Bootstrap::owned(&json, &host_seed_hex).map_err(js)?;
+    let (bootstrap, key) = Bootstrap::owned(&json, &host_seed_hex).map_err(app_error)?;
     start(Entry::HostLobby(bootstrap, key), on_update, signal).await
 }
 
@@ -290,7 +347,7 @@ pub async fn join(
     on_update: Function,
     signal: Option<AbortSignal>,
 ) -> Result<Guest, JsError> {
-    let invite = Invite::parse(&json).map_err(js)?;
+    let invite = Invite::parse(&json).map_err(app_error)?;
     start(Entry::Room(invite), on_update, signal).await
 }
 
@@ -299,29 +356,38 @@ async fn start(
     on_update: Function,
     signal: Option<AbortSignal>,
 ) -> Result<Guest, JsError> {
-    let window = web_sys::window().ok_or_else(|| js("ブラウザーで開いてください"))?;
+    let window = web_sys::window().ok_or_else(|| {
+        js(tr(
+            "Open this page in a browser",
+            "ブラウザーで開いてください",
+        ))
+    })?;
     if !window.is_secure_context() {
-        return Err(js("HTTPSで開いてください"));
+        return Err(js(tr(
+            "Open this page using HTTPS",
+            "HTTPSで開いてください",
+        )));
     }
     if !window.navigator().on_line() {
-        return Err(js("ネットワークに接続していません"));
+        return Err(js(tr("You are offline", "ネットワークに接続していません")));
     }
     let stop = CancellationToken::new();
     let listener = signal.map(|s| AbortListener::new(s, &stop)).transpose()?;
     let mut router: Option<Router> = None;
     let lobby = !matches!(entry, Entry::Room(_));
     let hosting = matches!(entry, Entry::HostLobby(..) | Entry::Public);
+    let language = JAPANESE.with(|lang| lang.subscribe());
     let connecting = Session::connect(entry, &mut router, &on_update);
     let connected = tokio::select! {
         biased;
-        _ = stop.cancelled() => Err(anyhow!("参加を中止しました")),
+        _ = stop.cancelled() => Err(anyhow!(tr("Join cancelled", "参加を中止しました"))),
         result = time::timeout(Duration::from_secs(30), connecting) => {
             result.unwrap_or_else(|_| Err(anyhow!(if hosting {
-                "招待用リレーに接続できません。ネットワークを確認してください"
+                tr("Could not reach the invitation relay. Check your network connection.", "招待用リレーに接続できません。ネットワークを確認してください")
             } else if lobby {
-                "ロビーに接続できません。招待元がオンラインか確認してください"
+                tr("Could not reach the veranda. Check that the inviter is online.", "縁側に接続できません。招待元がオンラインか確認してください")
             } else {
-                "部屋に接続できません。招待元が同じ部屋にいるか確認してください"
+                tr("Could not reach the room. Check that the inviter is still in the room.", "部屋に接続できません。招待元が同じ部屋にいるか確認してください")
             })))
         }
     };
@@ -331,7 +397,7 @@ async fn start(
             if let Some(router) = router {
                 router.shutdown().await.map_err(js)?;
             }
-            return Err(js(err));
+            return Err(app_error(err));
         }
     };
     let router = router.expect("connected session has a router");
@@ -346,7 +412,7 @@ async fn start(
         let serving = tokio::select! {
             biased;
             _ = stop.cancelled() => Ok(()),
-            result = session.serve(input, &on_update, router.endpoint()) => result,
+            result = session.serve(input, language, &on_update, router.endpoint()) => result,
         };
         stop.cancel();
         drop(session);
@@ -357,12 +423,18 @@ async fn start(
             .map_err(anyhow::Error::from)
             .and(serving);
         let status = result.as_ref().map_or_else(
-            |err| format!("接続が終了しました: {err}"),
-            |_| "退出しました".into(),
+            |err| {
+                format!(
+                    "{}: {}",
+                    tr("Connection closed", "接続が終了しました"),
+                    diagnostic(err)
+                )
+            },
+            |_| tr("You have left", "退出しました").into(),
         );
         let snapshot = serde_json::json!({"status": status, "closed": true, "connected": false, "ready": false, "publicInvite": null, "room": null, "rooms": [], "messages": []});
         let _ = notify(&on_update, &snapshot.to_string());
-        complete.send_replace(Some(result.map_err(|err| err.to_string())));
+        complete.send_replace(Some(result.map_err(|err| diagnostic(&err))));
     });
     Ok(guest)
 }
@@ -370,7 +442,7 @@ async fn start(
 fn notify(callback: &Function, json: &str) -> Result<()> {
     callback
         .call1(&JsValue::UNDEFINED, &JsValue::from_str(json))
-        .map_err(|_| anyhow!("画面を更新できません"))?;
+        .map_err(|_| anyhow!(tr("Could not update the screen", "画面を更新できません")))?;
     Ok(())
 }
 

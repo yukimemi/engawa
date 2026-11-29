@@ -1,7 +1,7 @@
 """Opt-in real relay smoke: python tests/browser_invite.py <engawa executable>.
 
 Requires a built invite site, Python Playwright with WebKit, and relay access.
-The host uses a random room and does not announce it to the public lobby.
+The host uses a random room and does not announce it to the public veranda.
 """
 import argparse
 from contextlib import ExitStack
@@ -117,6 +117,7 @@ def check_lobby(engine, host, guest, room_url, lobby_url, desktop_room, phone_la
     other = engine.new_page(viewport={'width': 390, 'height': 844}, is_mobile=True, has_touch=True)
     try:
         other.goto(room_url)
+        other.locator('#language').select_option('ja')
         expect(other.locator('#invite-target')).to_contain_text(parse_qs(urlsplit(room_url).fragment)['name'][0])
         other.locator('#open-lobby').click()
         expect(other.locator('#directory')).to_be_visible(timeout=60000)
@@ -234,8 +235,9 @@ def smoke(binary, relay, base=None, private=False):
             key = tomllib.loads(conf.read_text(encoding='utf-8'))['veranda']['key']
         else:
             conf.touch()
-        with conf.open('a', encoding='utf-8') as f:
-            f.write('\n[identity]\nname = "ゆき"\ntrip = true\n')
+        conf.write_text('language = "ja"\n' + conf.read_text(encoding='utf-8') +
+                        '\n[identity]\nname = "ゆき"\ntrip = true\n', encoding='utf-8')
+        env.pop('ENGAWA_LANGUAGE', None)
         node = subprocess.Popen([str(binary.resolve()), '--config', str(conf), '--data-dir', profile, 'serve', '--stdio'],
                                 env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         stack.callback(stop_node, node)
@@ -268,7 +270,7 @@ def smoke(binary, relay, base=None, private=False):
         host.locator('#create button').click()
         host.locator('#draft').fill('Before the phone joined')
         host.locator('#compose button').click()
-        host.locator('#chat details:not(#management) > summary').click()
+        host.locator('#invite-link').locator('xpath=ancestor::details[1]').locator('summary').click()
         expect(host.locator('#invite-link')).to_have_value(invite_pattern, timeout=60000)
         invite = host.locator('#invite-link').input_value()
         assert invite.startswith(base + '#') and session['token'] not in invite
@@ -278,6 +280,9 @@ def smoke(binary, relay, base=None, private=False):
         if private:
             check_private_invite(engine, invite, lobby_url, key, veranda)
         guest.goto(invite)
+        expect(guest.locator('#language')).to_have_value('en')
+        expect(guest.locator('#invite-title')).to_have_text('Veranda invitation')
+        guest.locator('#language').select_option('ja')
         target = guest.locator('#invite-target')
         expect(target).to_be_visible(timeout=30000)
         expect(target).to_contain_text(name)
@@ -331,7 +336,7 @@ def smoke(binary, relay, base=None, private=False):
         assert not any(urlsplit(url).netloc == urlsplit(session['url']).netloc for url in requests)
         if private:
             assert all(key not in u.split('#')[0] for u in requests)
-    print('PASS: mobile lobby, solo posts after reload, offline histories merge once, withdrawal survives restart, live-only isolation, cross-peer chat')
+    print('PASS: mobile veranda,  solo posts after reload, offline histories merge once, withdrawal survives restart, live-only isolation, cross-peer chat')
 
 
 if __name__ == '__main__':

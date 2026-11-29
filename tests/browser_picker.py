@@ -41,9 +41,11 @@ def run(base):
         browser = pw.webkit.launch()
         stack.callback(browser.close)
         def phone():
-            page = browser.new_page(viewport={'width': 390, 'height': 844}, is_mobile=True, has_touch=True)
-            page.set_default_timeout(60000)
-            return page
+            context = browser.new_context(viewport={'width': 390, 'height': 844}, is_mobile=True,
+                                          has_touch=True, locale='ja-JP')
+            stack.callback(context.close)
+            context.set_default_timeout(60000)
+            return context.new_page()
 
         def row(page, name):
             return page.locator('#verandas li').filter(has_text=name)
@@ -76,6 +78,12 @@ def run(base):
         home, friend = phone(), phone()
         home.goto(base)
         expect(home.locator('#picker')).to_be_visible()
+        expect(home.locator('#language')).to_have_value('en')
+        expect(home.locator('html')).to_have_attribute('lang', 'en')
+        expect(home.get_by_role('heading', name='Choose a veranda')).to_be_visible()
+        expect(home.get_by_role('button', name='Join みんなの縁側')).to_be_visible()
+        home.get_by_label('Language', exact=True).select_option('ja')
+        expect(home.get_by_role('heading', name='縁側を選ぶ')).to_be_visible()
         permanent_public(home)
         settings = home.locator('#device-history')
         settings.locator('summary').click()
@@ -86,7 +94,10 @@ def run(base):
         assert not days.evaluate('(el) => el.validity.valid') and not posts.evaluate('(el) => el.validity.valid')
         days.fill('30'); posts.fill('1000'); home.locator('#save-archive').click()
         expect(home.locator('#archive-status')).to_contain_text('保存しました')
-        home.reload(); settings.locator('summary').click()
+        home.reload()
+        expect(home.locator('#language')).to_have_value('ja')
+        expect(home.get_by_label('言語', exact=True)).to_be_visible()
+        settings.locator('summary').click()
         expect(days).to_have_value('30'); expect(posts).to_have_value('1000')
         settings.locator('summary').click()
         home.locator('#new-veranda-name').fill('海の縁側')
@@ -114,6 +125,8 @@ def run(base):
         expect(current).to_contain_text('庭の縁側')
         expect(current).to_contain_text('この端末がホスト')
         friend.goto(invite)
+        expect(friend.locator('#visibility')).to_contain_text('entire veranda')
+        friend.locator('#language').select_option('ja')
         expect(friend.locator('#connection')).to_be_visible()
         expect(friend.locator('#invite-target')).to_contain_text('庭の縁側')
         expect(friend.locator('#visibility')).to_contain_text('招待制')
@@ -134,6 +147,10 @@ def run(base):
         enter(friend, 'もくもく')
         # A live-only post made before the room peers meet is not replayed.
         expect(friend.locator('#status')).to_contain_text('部屋に接続しました', timeout=60000)
+        # This signed handle is also the Japanese anonymous fallback. It is user data.
+        friend.locator('#identity-settings > summary').click()
+        friend.locator('#handle').fill('名無しさん')
+        friend.locator('#save-identity').click()
         post(friend, incoming)
         home.bring_to_front()
         expect(home.locator('#messages')).to_contain_text(incoming, timeout=30000)
@@ -147,8 +164,17 @@ def run(base):
             expect(home.locator('#draft')).to_have_value(draft)
             assert home.locator('#share-link').input_value() == invite
 
+        home.locator('#language').select_option('en')
+        expect(current).to_contain_text('Hosting on this device')
         home.keyboard.press('Escape')
         still_hosting()
+        expect(home.locator('#send')).to_have_text('Send')
+        expect(home.locator('#status')).to_have_text(re.compile(r'^[A-Za-z]'), timeout=30000)
+        received = home.locator('#messages li').filter(has_text=incoming)
+        expect(received.locator('small')).to_have_text('名無しさん')
+        home.locator('#language').select_option('ja')
+        still_hosting()
+        expect(home.locator('#send')).to_have_text('送信')
         open_picker(home)
         current.locator('[data-action=open]').click()
         still_hosting()
@@ -196,7 +222,26 @@ def run(base):
             probe.locator('#join').click()
             post(probe, '直接招待での発言')
             expect(probe.locator('#messages')).to_contain_text('直接招待での発言')
-            assert probe.evaluate("async () => !(await indexedDB.databases()).some(db => db.name === 'engawa-guest-history')")
+            # An absent history DB or an initialized DB with no entries for this room
+            # are both valid. Do not create an empty database just to inspect it.
+            assert probe.evaluate('''room => new Promise((resolve, reject) => {
+                const open = indexedDB.open('engawa-guest-history');
+                open.onupgradeneeded = () => { open.transaction.abort(); resolve(true); };
+                open.onblocked = () => reject(new Error('History inspection blocked'));
+                open.onerror = () => reject(open.error);
+                open.onsuccess = () => {
+                    const db = open.result;
+                    if (!['records', 'floors', 'keys'].every(s => db.objectStoreNames.contains(s))) {
+                        db.close(); reject(new Error('Unexpected history schema')); return;
+                    }
+                    const tx = db.transaction(['records', 'floors', 'keys']);
+                    const posts = tx.objectStore('records').count(IDBKeyRange.bound([room], [room, []]));
+                    const floor = tx.objectStore('floors').count(room);
+                    const key = tx.objectStore('keys').count(room);
+                    tx.oncomplete = () => { db.close(); resolve(!posts.result && !floor.result && !key.result); };
+                    tx.onabort = () => { db.close(); reject(tx.error); };
+                };
+            })''', live_id)
             probe.locator('#back-to-lobby').click()
             expect(probe.locator('#directory')).to_be_visible()
             enter(probe, 'もくもく')
@@ -271,6 +316,11 @@ def run(base):
         expect(home.locator('#room-management')).to_be_visible()
         expect(home.locator('#empty')).to_be_visible()
         home.locator('#rename-name').fill('再開した部屋')
+        home.locator('#language').select_option('en')
+        expect(home.get_by_role('region', name='Room owner controls')).to_be_visible()
+        expect(home.get_by_label('New room name (up to 96 bytes)')).to_have_value('再開した部屋')
+        expect(home.locator('#room-name')).to_have_text('#' + empty_room)
+        home.locator('#language').select_option('ja')
         home.locator('#rename-room').click()
         expect(home.locator('#room-name')).to_have_text('#再開した部屋')
         home.locator('#share-room').click()
@@ -323,6 +373,11 @@ def run(base):
         post(home, '名乗らずに投稿')
         anon = friend.locator('#messages li').filter(has_text='名乗らずに投稿').locator('small')
         expect(anon).to_have_text('名無しさん', timeout=30000)
+        friend.locator('#language').select_option('en')
+        expect(anon).to_have_text('Anonymous')
+        expect(verified).to_have_text(garden_mark)
+        friend.locator('#language').select_option('ja')
+        expect(anon).to_have_text('名無しさん')
         expect(verified).to_have_text(garden_mark)
         friend.bring_to_front()
         open_picker(friend)

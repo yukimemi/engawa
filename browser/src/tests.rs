@@ -30,6 +30,51 @@ fn messages(ledger: &Transcript) -> Vec<Value> {
 }
 
 #[test]
+fn language_switch_only_changes_trusted_labels_and_errors() {
+    assert!(!japanese());
+    let time = 2 * WEEK;
+    let (room, owner) = scope::Scope::Public
+        .create_room("名無しさん", false)
+        .unwrap();
+    let mut t = new_transcript(room.clone(), time);
+    let anonymous = t.post("ロビーに接続しました", time, None, None).unwrap();
+    let named = t
+        .post("Anonymous", time + 1, Some("名無しさん"), None)
+        .unwrap();
+    incoming(&mut t, anonymous, time + 1);
+    incoming(&mut t, named, time + 1);
+    let original = messages(&t);
+    assert_eq!(original[0]["author"], "Anonymous");
+    assert_eq!(original[0]["anonymous"], true);
+    assert_eq!(original[1]["anonymous"], false);
+    let invalid = Room::new("", false).unwrap_err();
+    let english = diagnostic(&invalid);
+    let mut changes = JAPANESE.with(|lang| lang.subscribe());
+    set_language("ja");
+    assert!(changes.has_changed().unwrap());
+    changes.borrow_and_update();
+    let mut translated = messages(&t);
+    assert_eq!(translated[0]["author"], "名無しさん");
+    translated[0]["author"] = original[0]["author"].clone();
+    assert_eq!(translated, original);
+    assert_ne!(diagnostic(&invalid), english);
+    assert_eq!(t.room().name, "名無しさん");
+    let renamed = scope::Scope::Public
+        .revise_room(&room, &owner, "Anonymous", false)
+        .unwrap();
+    t.update_room(&renamed);
+    t.resume(time + 2);
+    assert_eq!(t.room().name, "Anonymous");
+    assert_eq!(messages(&t)[1]["author"], "名無しさん");
+    assert!(t.inventory(time + 2).unwrap().is_empty());
+    set_language("ja");
+    assert!(!changes.has_changed().unwrap());
+    set_language("unsupported");
+    assert_eq!(diagnostic(&invalid), english);
+    assert_eq!(messages(&t), original);
+}
+
+#[test]
 fn retained_room_reconciles_posts_and_receipts_across_ephemeral_signers() {
     let room = Room::new("テスト", true).unwrap();
     let now = 2 * WEEK;
@@ -46,7 +91,7 @@ fn retained_room_reconciles_posts_and_receipts_across_ephemeral_signers() {
     assert_eq!(view.len(), 1);
     assert_eq!(view[0]["text"], "履歴");
     assert_eq!(view[0]["mine"], false);
-    assert_eq!(view[0]["author"], "名無しさん");
+    assert_eq!(view[0]["author"], "Anonymous");
     let id = view[0]["id"].as_str().unwrap();
     assert!(newcomer.retract(id, now).is_err());
     let deletion = incumbent.retract(id, now).unwrap();
@@ -84,7 +129,7 @@ fn live_room_ignores_reconciliation_and_old_or_tampered_posts() {
     let view = messages(&guest);
     assert_eq!(view.len(), 1);
     assert_eq!(view[0]["mine"], true);
-    assert_eq!(view[0]["author"], "名無しさん");
+    assert_eq!(view[0]["author"], "Anonymous");
     let key = view[0]["id"].as_str().unwrap().to_owned();
     for packet in [
         Packet::Hello,
@@ -500,10 +545,10 @@ fn handle_changes_and_equal_names_never_change_old_labels_or_ownership() {
     }
     let view = messages(&me);
     let expected = [
-        ("名無しさん", true),
+        ("Anonymous", true),
         ("同じ名", true),
         ("同じ名", false),
-        ("名無しさん", true),
+        ("Anonymous", true),
     ];
     assert_eq!(view.len(), expected.len());
     for (post, (label, mine)) in view.iter().zip(expected) {

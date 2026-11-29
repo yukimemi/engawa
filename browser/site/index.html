@@ -1,11 +1,11 @@
 <!doctype html>
-<html lang="ja">
+<html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="referrer" content="no-referrer">
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'unsafe-inline'; img-src 'self'; connect-src 'self' https: wss:; base-uri 'none'; form-action 'none'">
-  <title>縁側 — engawa</title>
+  <title data-ja="縁側 — engawa">Verandas — engawa</title>
   <link rel="icon" href="./assets/icon.svg" type="image/svg+xml">
   <style>
     :root { color-scheme: light dark; --paper: #f8f6ef; --panel: #fffdf7; --ink: #292f27; --muted: #515f54; --line: #cbd0c4; --accent: #315d46; --on-accent: white; --danger: #993b35; font: 100%/1.6 system-ui, sans-serif; }
@@ -14,6 +14,8 @@
     body { margin: auto; max-width: 43rem; padding: 1rem max(1rem, env(safe-area-inset-right)) max(1rem, env(safe-area-inset-bottom)) max(1rem, env(safe-area-inset-left)); background: var(--paper); color: var(--ink); }
     header { display: flex; align-items: center; gap: .8rem; margin: .5rem 0 1.2rem; }
     #show-picker { margin-inline-start: auto; min-width: 0; overflow-wrap: anywhere; }
+    #language-setting label, #language { display: inline-block; width: auto; }
+    #language-setting { margin-bottom: .75rem; } dialog #language-setting { padding-inline: 1rem; }
     header img { width: min(36vw, 165px); height: auto; }
     dialog { width: min(38rem, calc(100% - 1rem)); max-height: 85dvh; overscroll-behavior: contain; padding: 0; border: 1px solid var(--line); border-radius: 1rem; background: var(--panel); color: var(--ink); }
     dialog::backdrop { background: rgb(0 0 0 / .55); }
@@ -42,125 +44,126 @@
   </style>
 </head>
 <body>
-  <header><img src="./assets/logo.svg" width="165" height="44" alt="Engawa"><button id="show-picker" type="button" aria-haspopup="dialog" aria-controls="picker-dialog" aria-expanded="false" hidden><bdi id="veranda-name">縁側を選ぶ</bdi> <span aria-hidden="true">▾</span></button></header>
+  <header><img src="./assets/logo.svg" width="165" height="44" alt="Engawa"><button id="show-picker" type="button" aria-haspopup="dialog" aria-controls="picker-dialog" aria-expanded="false" hidden><bdi id="veranda-name" data-ja="縁側を選ぶ">Choose a veranda</bdi> <span aria-hidden="true">▾</span></button></header>
   <main>
-    <noscript>縁側を開くには JavaScript を有効にしてください。</noscript>
-    <p id="status" role="status">読み込み中…</p>
+    <noscript>Enable JavaScript to open a veranda. <span lang="ja">縁側を開くには JavaScript を有効にしてください。</span></noscript>
+    <div id="language-setting"><label for="language" data-ja="言語">Language</label> <select id="language"><option value="en" lang="en">English</option><option value="ja" lang="ja">日本語</option></select><small id="language-notice" role="status"></small></div>
+    <p id="status" role="status" data-ja="読み込み中…">Loading…</p>
     <p id="error" role="alert" hidden></p>
     <dialog id="picker-dialog" aria-labelledby="picker-title"></dialog>
     <section id="picker" aria-labelledby="picker-title" hidden>
-      <button id="close-picker" type="button" hidden>閉じる</button>
+      <button id="close-picker" type="button" hidden data-ja="閉じる">Close</button>
       <p class="kicker" lang="en">ENGAWA / VERANDAS</p>
-      <h1 id="picker-title" tabindex="-1">縁側を選ぶ</h1>
+      <h1 id="picker-title" tabindex="-1" data-ja="縁側を選ぶ">Choose a veranda</h1>
       <p id="picker-hint" class="muted"></p>
       <p id="picker-error" role="alert" hidden></p>
       <ul id="verandas" aria-labelledby="picker-title">
         <li data-id="public">
           <strong id="public-title"></strong>
-          <small id="public-meta">公開 · 誰でも参加できます</small>
-          <p id="public-discovery-note" class="muted">参加すると、参加者を見つけるための一時的な接続先を公開リレーで知らせます。参加中であることは他の人やリレーの運営者から見えます。部屋名や発言はこのリレーに送りません。</p>
-          <button type="button" class="primary" data-action="open" aria-describedby="public-discovery-note">みんなの縁側に参加する</button>
+          <small id="public-meta" data-ja="公開 · 誰でも参加できます">Public · Anyone can join</small>
+          <p id="public-discovery-note" class="muted" data-ja="参加すると、参加者を見つけるための一時的な接続先を公開リレーで知らせます。参加中であることは他の人やリレーの運営者から見えます。部屋名や発言はこのリレーに送りません。">Joining announces a temporary address on public relays so participants can find you. Others, including relay operators, can see that you joined. Room names and posts are not sent to these relays.</p>
+          <button type="button" class="primary" data-action="open" aria-describedby="public-discovery-note" data-ja="みんなの縁側に参加する">Join みんなの縁側</button>
         </li>
       </ul>
-      <p id="no-verandas" class="muted" hidden>この端末に保存した招待制の縁側はありません。</p>
-      <details id="device-history"><summary>この端末の履歴設定</summary>
+      <p id="no-verandas" class="muted" hidden data-ja="この端末に保存した招待制の縁側はありません。">No invite-only verandas are saved on this device.</p>
+      <details id="device-history"><summary data-ja="この端末の履歴設定">History on this device</summary>
         <form id="archive-form" autocomplete="off">
-          <p class="muted">履歴ありの部屋ごとに、このブラウザーに残す範囲を選べます。初期値は7日・200件。同期は常に直近7日・最大200件と取り消し通知だけです。短くすると範囲外のコピーを削除します。</p>
-          <label for="archive-days">保存期間（日）</label><input id="archive-days" type="number" min="7" max="365" required>
-          <label for="archive-posts">部屋ごとの最大件数</label><input id="archive-posts" type="number" min="200" max="5000" required>
-          <button id="save-archive" type="submit" disabled>履歴設定を保存</button>
+          <p class="muted" data-ja="履歴ありの部屋ごとに、このブラウザーに残す範囲を選べます。初期値は7日・200件。同期は常に直近7日・最大200件と取り消し通知だけです。短くすると範囲外のコピーを削除します。">Choose how much history this browser keeps per room. The default is 7 days and 200 posts. Only the last 7 days (up to 200 posts) and withdrawal notices are synced. Reducing a limit deletes older local copies.</p>
+          <label for="archive-days" data-ja="保存期間（日）">Days to keep</label><input id="archive-days" type="number" min="7" max="365" required>
+          <label for="archive-posts" data-ja="部屋ごとの最大件数">Maximum posts per room</label><input id="archive-posts" type="number" min="200" max="5000" required>
+          <button id="save-archive" type="submit" disabled data-ja="履歴設定を保存">Save history settings</button>
           <p id="archive-status" role="status"></p>
         </form>
       </details>
-      <h2>招待制の縁側を作る</h2>
+      <h2 data-ja="招待制の縁側を作る">Create an invite-only veranda</h2>
       <form id="new-veranda" autocomplete="off">
-        <label for="new-veranda-name">縁側の名前（96バイト以内）</label>
-        <input id="new-veranda-name" maxlength="96" required spellcheck="false" placeholder="放課後の縁側">
-        <button type="submit">作成して開く</button>
+        <label for="new-veranda-name" data-ja="縁側の名前（96バイト以内）">Veranda name (up to 96 bytes)</label>
+        <input id="new-veranda-name" maxlength="96" required spellcheck="false" placeholder="After-school veranda" data-ja-placeholder="放課後の縁側">
+        <button type="submit" data-ja="作成して開く">Create and open</button>
       </form>
-      <p class="muted">作成すると招待情報と、この端末だけのホスト鍵を保存します。友だちを迎えるには、この端末で縁側を開いたままにしてください。</p>
-      <p class="muted">保存した招待情報があれば次回も参加できます。共有端末での保存には注意してください。プライベートブラウズの終了やサイトデータの消去で失われます。</p>
+      <p class="muted" data-ja="作成すると招待情報と、この端末だけのホスト鍵を保存します。友だちを迎えるには、この端末で縁側を開いたままにしてください。">Creating a veranda saves its invitation and a host key on this device. Keep it open here so friends can join.</p>
+      <p class="muted" data-ja="保存した招待情報があれば次回も参加できます。共有端末での保存には注意してください。プライベートブラウズの終了やサイトデータの消去で失われます。">Saved invitations let you return later. Be careful on shared devices. Clearing site data or ending a private browsing session removes saved invitations.</p>
     </section>
     <section id="connection" aria-labelledby="invite-title" hidden>
-      <h1 id="invite-title">縁側への招待</h1>
+      <h1 id="invite-title" data-ja="縁側への招待">Veranda invitation</h1>
       <p><strong id="invite-target" dir="auto"></strong></p>
       <p id="policy" class="muted"></p>
       <p id="visibility" class="muted"></p>
-      <p id="help">参加するまで接続しません。招待元がオンラインの間に参加できます。</p>
-      <p class="muted">旧形式の部屋は管理できません。招待の部屋名は発行時のものです。変更や閉鎖は対応する参加者との接続時に伝わり、オフライン端末にはすぐには届きません。</p>
+      <p id="help" data-ja="参加するまで接続しません。招待元がオンラインの間に参加できます。">You will not connect until you join. Join while the person who invited you is online.</p>
+      <p class="muted" data-ja="旧形式の部屋は管理できません。招待の部屋名は発行時のものです。変更や閉鎖は対応する参加者との接続時に伝わり、オフライン端末にはすぐには届きません。">Legacy rooms cannot be managed. An invitation shows the room name at the time it was shared. Name changes and closures reach compatible participants when they connect, not while they are offline.</p>
       <div class="actions">
-        <button id="join" class="primary" type="button" disabled>参加する</button>
-        <button id="open-lobby" type="button" hidden>部屋一覧に参加する</button>
+        <button id="join" class="primary" type="button" disabled data-ja="参加する">Join</button>
+        <button id="open-lobby" type="button" hidden data-ja="部屋一覧に参加する">Open the room list</button>
       </div>
     </section>
     <section id="directory" hidden aria-labelledby="directory-title">
-      <h1 id="directory-title" tabindex="-1">部屋一覧</h1>
-      <p class="muted">履歴の設定を確認してから入室してください。最近の活動がない部屋にも、最初のひとりとして入れます。</p>
+      <h1 id="directory-title" tabindex="-1" data-ja="部屋一覧">Rooms</h1>
+      <p class="muted" data-ja="履歴の設定を確認してから入室してください。最近の活動がない部屋にも、最初のひとりとして入れます。">Check the history policy before entering. You can be the first to enter a room with no recent activity.</p>
       <ul id="rooms" aria-labelledby="directory-title"></ul>
-      <p id="no-rooms" class="muted">部屋を探しています。</p>
-      <details><summary>部屋を作る</summary>
+      <p id="no-rooms" class="muted" data-ja="部屋を探しています。">Looking for rooms…</p>
+      <details><summary data-ja="部屋を作る">Create a room</summary>
         <form id="create" autocomplete="off">
-          <label for="name">部屋の名前（96バイト以内）</label><input id="name" maxlength="96" required spellcheck="false">
-          <label for="history">履歴（作成後は変更できません）</label>
-          <select id="history"><option value="off">その場だけ · 履歴なし</option><option value="on">履歴あり · 同期は直近7日・最大200件</option></select>
-          <button class="primary" type="submit" disabled>作成して入室</button>
+          <label for="name" data-ja="部屋の名前（96バイト以内）">Room name (up to 96 bytes)</label><input id="name" maxlength="96" required spellcheck="false">
+          <label for="history" data-ja="履歴（作成後は変更できません）">History (cannot be changed later)</label>
+          <select id="history"><option value="off" data-ja="その場だけ · 履歴なし">Live only · No history</option><option value="on" data-ja="履歴あり · 同期は直近7日・最大200件">With history · Syncs up to 200 posts from the last 7 days</option></select>
+          <button class="primary" type="submit" disabled data-ja="作成して入室">Create and enter</button>
         </form>
-        <p class="muted">作成した部屋はこのブラウザーだけで改名・閉鎖できます。サイトデータを消すと管理鍵も失われます。</p>
+        <p class="muted" data-ja="作成した部屋はこのブラウザーだけで改名・閉鎖できます。サイトデータを消すと管理鍵も失われます。">Only this browser can rename or close a room you create here. Clearing site data also removes its management key.</p>
       </details>
     </section>
     <section id="chat" hidden aria-labelledby="room-name">
-      <button id="back-to-lobby" type="button">← 部屋一覧</button>
+      <button id="back-to-lobby" type="button" data-ja="← 部屋一覧">← Rooms</button>
       <h1 id="room-name" dir="auto" tabindex="-1"></h1>
       <p id="room-policy" class="muted"></p>
-      <p id="live-exit-note" class="muted" hidden>同じ縁側で部屋を移っても、入室中に届いた発言はメモリーに残ります（最近の16部屋、各7日・200件まで）。不在中は受信せず、縁側の切断・切り替え・再読み込みで消えます。</p>
-      <button id="share-room" type="button" hidden>この部屋の招待リンクをコピー</button>
-      <input id="room-link" aria-label="部屋の招待リンク" readonly spellcheck="false" hidden>
-      <section id="room-management" aria-label="作成者の部屋管理" hidden>
+      <p id="live-exit-note" class="muted" hidden data-ja="同じ縁側で部屋を移っても、入室中に届いた発言はメモリーに残ります（最近の16部屋、各7日・200件まで）。不在中は受信せず、縁側の切断・切り替え・再読み込みで消えます。">Posts received while you are in a room stay in memory when you visit other rooms on this veranda (the last 16 rooms, up to 7 days and 200 posts each). You receive nothing while away. Disconnecting, switching verandas, or reloading clears these posts.</p>
+      <button id="share-room" type="button" hidden data-ja="この部屋の招待リンクをコピー">Copy room invitation</button>
+      <input id="room-link" aria-label="Room invitation link" data-ja-aria-label="部屋の招待リンク" readonly spellcheck="false" hidden>
+      <section id="room-management" aria-label="Room owner controls" data-ja-aria-label="作成者の部屋管理" hidden>
         <form id="rename-form" autocomplete="off">
-          <label for="rename-name">新しい部屋名（96バイト以内）</label>
+          <label for="rename-name" data-ja="新しい部屋名（96バイト以内）">New room name (up to 96 bytes)</label>
           <input id="rename-name" maxlength="96" required dir="auto">
-          <button id="rename-room" type="submit">部屋名を変更</button>
+          <button id="rename-room" type="submit" data-ja="部屋名を変更">Rename room</button>
         </form>
-        <button id="close-room" type="button">部屋を閉じる</button>
-        <p class="muted">閉鎖は取り消せません。参加者が保存した発言までは消えず、閉鎖を知らない端末や未対応の端末を強制的に退出させることはできません。</p>
+        <button id="close-room" type="button" data-ja="部屋を閉じる">Close room</button>
+        <p class="muted" data-ja="閉鎖は取り消せません。参加者が保存した発言までは消えず、閉鎖を知らない端末や未対応の端末を強制的に退出させることはできません。">Closing a room is permanent. It does not erase saved posts or force out devices that have not received the closure or do not support it.</p>
       </section>
-      <h2 id="messages-title">この端末に届いた発言</h2>
-      <ol id="messages" aria-label="発言一覧" tabindex="0"></ol>
-      <p id="empty" class="muted">まだ発言は届いていません。</p>
-      <details id="identity-settings"><summary>投稿名：<bdi id="posting-as">名無しさん</bdi>（変更）</summary>
+      <h2 id="messages-title" data-ja="この端末に届いた発言">Posts received on this device</h2>
+      <ol id="messages" aria-label="Posts" data-ja-aria-label="発言一覧" tabindex="0"></ol>
+      <p id="empty" class="muted" data-ja="まだ発言は届いていません。">No posts have arrived yet.</p>
+      <details id="identity-settings"><summary><span data-ja="投稿名：">Posting as:</span> <bdi id="posting-as" data-ja="名無しさん">Anonymous</bdi> <span data-ja="（変更）">(change)</span></summary>
         <form id="identity-form" autocomplete="off">
-          <label for="handle">固定ハンドル（48バイト以内・空欄で匿名）</label>
-          <input id="handle" maxlength="48" dir="auto" spellcheck="false" placeholder="名無しさん">
-          <label><input id="trip" type="checkbox" disabled>縁側ごとのトリップを付ける</label>
-          <p class="muted">名前だけなら誰でも名乗れます。トリップを付けると、同じ縁側の別の部屋でも、このブラウザーからの投稿だと見分けられます。別の縁側では印が変わります。</p>
-          <p class="muted">保存した設定はこのブラウザーのすべての縁側で、次の投稿から使われます。過去の投稿名は変わりません。</p>
-          <button id="save-identity" type="submit">投稿名を保存</button>
+          <label for="handle" data-ja="固定ハンドル（48バイト以内・空欄で匿名）">Handle (up to 48 bytes; leave blank to post anonymously)</label>
+          <input id="handle" maxlength="48" dir="auto" spellcheck="false" placeholder="Anonymous" data-ja-placeholder="名無しさん">
+          <label><input id="trip" type="checkbox" disabled><span data-ja="縁側ごとのトリップを付ける">Use a veranda-specific tripcode</span></label>
+          <p class="muted" data-ja="名前だけなら誰でも名乗れます。トリップを付けると、同じ縁側の別の部屋でも、このブラウザーからの投稿だと見分けられます。別の縁側では印が変わります。">Anyone can use the same handle. A tripcode identifies posts from this browser across rooms on the same veranda. Each veranda gets a different tripcode.</p>
+          <p class="muted" data-ja="保存した設定はこのブラウザーのすべての縁側で、次の投稿から使われます。過去の投稿名は変わりません。">These settings apply to future posts on all verandas in this browser. Earlier posts keep their original names.</p>
+          <button id="save-identity" type="submit" data-ja="投稿名を保存">Save posting identity</button>
           <p id="identity-status" role="status"></p>
         </form>
       </details>
       <form id="compose" autocomplete="off">
-        <label for="draft">発言を書く</label>
+        <label for="draft" data-ja="発言を書く">Write a post</label>
         <textarea id="draft" rows="3" maxlength="1024" spellcheck="false" required></textarea>
-        <div class="actions"><small id="size">0 / 1024 バイト</small><button id="send" type="submit" class="primary" disabled>送信</button></div>
+        <div class="actions"><small id="size" data-ja="0 / 1024 バイト">0 / 1024 bytes</small><button id="send" type="submit" class="primary" disabled data-ja="送信">Send</button></div>
       </form>
     </section>
-    <button id="closed-room-lobby" type="button" hidden>部屋一覧へ</button>
-    <button id="retry" type="button" hidden>接続し直す</button>
-    <section id="session-tools" aria-label="縁側の操作" hidden>
-      <p id="host-note" class="muted" hidden>この端末がホストです。友だちを迎える間は、この縁側を開いたままにしてください。</p>
+    <button id="closed-room-lobby" type="button" hidden data-ja="部屋一覧へ">Go to rooms</button>
+    <button id="retry" type="button" hidden data-ja="接続し直す">Reconnect</button>
+    <section id="session-tools" aria-label="Veranda actions" data-ja-aria-label="縁側の操作" hidden>
+      <p id="host-note" class="muted" hidden data-ja="この端末がホストです。友だちを迎える間は、この縁側を開いたままにしてください。">This device is hosting. Leave this veranda open while friends join.</p>
       <div class="actions">
-        <button id="save-veranda" type="button" hidden>この縁側を端末に保存・更新</button>
-        <button id="share-veranda" type="button" hidden>縁側の招待リンクをコピー</button>
+        <button id="save-veranda" type="button" hidden data-ja="この縁側を端末に保存・更新">Save or update this veranda on this device</button>
+        <button id="share-veranda" type="button" hidden data-ja="縁側の招待リンクをコピー">Copy veranda invitation</button>
       </div>
-      <p id="saving-note" class="muted" hidden>招待情報はこのブラウザーに保存されます。共有端末では保存せずに使えます。</p>
+      <p id="saving-note" class="muted" hidden data-ja="招待情報はこのブラウザーに保存されます。共有端末では保存せずに使えます。">Invitations are saved in this browser. On a shared device, you can join without saving.</p>
       <p id="veranda-notice" role="status"></p>
-      <div id="manual-share" hidden><label for="share-link">手動でコピーする招待リンク</label><input id="share-link" readonly spellcheck="false" autocomplete="off"></div>
-      <details id="session-menu"><summary>接続の管理・切断</summary>
-        <button id="leave" type="button">切断して自分の縁側へ</button>
+      <div id="manual-share" hidden><label for="share-link" data-ja="手動でコピーする招待リンク">Invitation link to copy manually</label><input id="share-link" readonly spellcheck="false" autocomplete="off"></div>
+      <details id="session-menu"><summary data-ja="接続の管理・切断">Manage connection or disconnect</summary>
+        <button id="leave" type="button" data-ja="切断して自分の縁側へ">Disconnect and return to my verandas</button>
       </details>
     </section>
   </main>
-  <footer>投稿を取り消しても、他の人が保存したコピーまでは消せません。</footer>
+  <footer data-ja="投稿を取り消しても、他の人が保存したコピーまでは消せません。">Withdrawing a post cannot erase copies saved by others.</footer>
   <script type="module" src="./app.js"></script>
 </body>
 </html>

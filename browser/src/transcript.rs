@@ -1,3 +1,5 @@
+use crate::tr;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, ensure};
@@ -134,11 +136,11 @@ impl Transcript {
         let record = self
             .entries
             .get(id)
-            .context("発言が見つかりません")?
+            .with_context(|| tr("Post not found", "発言が見つかりません"))?
             .record();
         ensure!(
             record.stamp > now - WEEK && !record.dead(),
-            "発言が見つかりません"
+            tr("Post not found", "発言が見つかりません")
         );
         let mut withdrawal = record.clone();
         withdrawal.erase(&self.key, &self.room.id)?;
@@ -383,10 +385,12 @@ impl Serialize for Messages<'_> {
             mine: bool,
             retractable: bool,
             author: &'a str,
+            anonymous: bool,
         }
         let Some(t) = self.0 else {
             return serializer.collect_seq(std::iter::empty::<Message>());
         };
+        let anonymous = tr("Anonymous", "名無しさん");
         serializer.collect_seq(t.posts.iter().map(|(_, id)| {
             let entry = &t.entries[id];
             let record = entry.record();
@@ -398,7 +402,8 @@ impl Serialize for Messages<'_> {
                 text,
                 mine: record.author == t.author,
                 retractable: record.author == t.author && record.stamp > t.clock - WEEK,
-                author: entry.label.as_deref().unwrap_or("名無しさん"),
+                anonymous: entry.label.is_none(),
+                author: entry.label.as_deref().unwrap_or(anonymous),
             }
         }))
     }

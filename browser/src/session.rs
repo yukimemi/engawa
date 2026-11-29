@@ -1,3 +1,5 @@
+use crate::tr;
+
 use std::{collections::VecDeque, future::pending, time::Duration};
 
 use anyhow::{Context, Result, ensure};
@@ -54,7 +56,11 @@ impl Subscription {
 
     async fn next(sub: Option<&mut Self>) -> Result<Event> {
         match sub {
-            Some(s) => Ok(s.rx.next().await.context("購読が終了しました")??),
+            Some(s) => Ok(s
+                .rx
+                .next()
+                .await
+                .with_context(|| tr("The subscription ended", "購読が終了しました"))??),
             None => pending().await,
         }
     }
@@ -88,7 +94,7 @@ impl Joined {
         outgoing: bool,
     ) -> Result<(bool, Option<Vec<u8>>)> {
         let merged = storage::put(&self.transcript.room().id, &record, now).await
-            .map_err(|e| anyhow::anyhow!("履歴を保存できません。ブラウザーのサイトデータ設定と空き容量を確認してください: {e}"))?;
+            .map_err(|e| anyhow::anyhow!("{}: {e}", tr("Could not save history. Check site data permissions and free space", "履歴を保存できません。ブラウザーのサイトデータ設定と空き容量を確認してください")))?;
         let kept = merged.kept;
         let send = outgoing && kept && self.sub.rx.is_joined();
         let result = if merged.base != self.transcript.revision
@@ -107,7 +113,10 @@ impl Joined {
         };
         ensure!(
             !outgoing || kept,
-            "履歴の保持範囲外です。端末の時計を確認してください"
+            tr(
+                "The post is outside the retention window. Check this device’s clock.",
+                "履歴の保持範囲外です。端末の時計を確認してください"
+            )
         );
         Ok(result)
     }
@@ -140,6 +149,37 @@ pub enum Entry {
     HostLobby(Bootstrap, SecretKey),
 }
 
+#[derive(Clone, Copy)]
+enum Notice {
+    Closed,
+    MetadataSaved,
+    HistorySaved,
+    HistoryFailed,
+}
+
+impl Notice {
+    fn text(self) -> &'static str {
+        match self {
+            Self::Closed => tr(
+                "The creator closed this room",
+                "作成者がこの部屋を閉じました",
+            ),
+            Self::MetadataSaved => tr(
+                "Room changes saved on this device. They will sync on reconnection.",
+                "変更はこの端末に保存しました。再接続時に他の参加者と同期します",
+            ),
+            Self::HistorySaved => tr(
+                "History saved on this device. It will sync when a peer reconnects.",
+                "履歴は保存しました。ピアに再接続したときに同期します",
+            ),
+            Self::HistoryFailed => tr(
+                "Left the room because history could not be saved. Check site data permissions and free space.",
+                "履歴を保存できず、部屋を退出しました。サイトデータ設定と空き容量を確認してください",
+            ),
+        }
+    }
+}
+
 pub struct Session {
     gossip: Gossip,
     key: SecretKey,
@@ -157,7 +197,7 @@ pub struct Session {
     lobby: Option<LobbyState>,
     room: Option<Joined>,
     last_hello: time::Instant,
-    notice: Option<String>,
+    notice: Option<Notice>,
 }
 
 fn seconds() -> u64 {
@@ -215,15 +255,29 @@ impl Session {
                 )
             }
         };
-        let mut management = Registry::load(&scope).await?;
+        // Legacy direct invites need neither directory metadata nor a management database.
+        let mut management = if direct.as_ref().is_some_and(|room| room.owner.is_none()) {
+            Registry::empty(&scope)
+        } else {
+            Registry::load(&scope).await?
+        };
         let direct = match direct {
             Some(room) if room.owner.is_some() => {
-                let topic = room_topic(&room.id).context("部屋IDが不正です")?;
+                let topic = room_topic(&room.id)
+                    .with_context(|| tr("Invalid room ID", "部屋IDが不正です"))?;
                 let winner = management
                     .merge(topic, &room, None)
                     .await?
-                    .context("管理する部屋の上限に達しました")?;
-                ensure!(!winner.room.closed(), "この部屋は閉じられています");
+                    .with_context(|| {
+                        tr(
+                            "The managed room limit has been reached",
+                            "管理する部屋の上限に達しました",
+                        )
+                    })?;
+                ensure!(
+                    !winner.room.closed(),
+                    tr("This room is closed", "この部屋は閉じられています")
+                );
                 Some(winner.room.clone())
             }
             other => other,
@@ -231,7 +285,10 @@ impl Session {
         let builder = builder.addr_filter(AddrFilter::relay_only());
         #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
         let builder = builder.clear_ip_transports();
-        let ep = builder.bind().await.context("ピアを起動できません")?;
+        let ep = builder
+            .bind()
+            .await
+            .with_context(|| tr("Could not start the peer", "ピアを起動できません"))?;
         let key = ep.secret_key().clone();
         let gossip = Gossip::builder()
             .max_message_size(MAX_ROOM_FRAME + 128)
@@ -265,27 +322,14 @@ impl Session {
             let mut sub =
                 Subscription::new(&session.gossip, session.scope.lobby_topic(), seed, 128).await?;
             if seed.is_some() {
-                sub.rx
-                    .joined()
-                    .await
-                    .context("ロビーのピアに接続できません")?;
+                sub.rx.joined().await.with_context(|| {
+                    tr(
+                        "Could not connect to a peer on the veranda",
+                        "縁側のピアに接続できません",
+                    )
+                })?;
             }
-            let mut directory = Directory::new(&session.scope);
-            for (topic, entry) in session
-                .management
-                .entries
-                .iter()
-                .filter(|(_, e)| e.key.is_some())
-                .chain(
-                    session
-                        .management
-                        .entries
-                        .iter()
-                        .filter(|(_, e)| e.key.is_none() && e.visited),
-                )
-            {
-                directory.metadata(*topic, &entry.room, true);
-            }
+            let directory = session.directory();
             session.lobby = Some(LobbyState {
                 sub,
                 directory,
@@ -303,13 +347,43 @@ impl Session {
                     .rx
                     .joined()
                     .await
-                    .context("部屋のピアに接続できません")?;
+                    .with_context(|| {
+                        tr(
+                            "Could not connect to a peer in the room",
+                            "部屋のピアに接続できません",
+                        )
+                    })?;
                 session.hello().await?;
             }
         }
         session.relay = live_relay(&ep.home_relay_status().get()).cloned();
         session.update(callback)?;
         Ok(session)
+    }
+
+    fn directory(&self) -> Directory {
+        let mut directory = Directory::new(&self.scope);
+        let entries = &self.management.entries;
+        for (topic, entry) in entries
+            .iter()
+            .filter(|(_, e)| e.key.is_some())
+            .chain(entries.iter().filter(|(_, e)| e.key.is_none() && e.visited))
+        {
+            directory.metadata(*topic, &entry.room, true);
+        }
+        directory
+    }
+
+    fn enable_directory_routes(&mut self, endpoint: &Endpoint) -> Result<()> {
+        if self.direct {
+            let routes = endpoint.address_lookup()?;
+            let publisher = PkarrPublisher::n0_dns().into_address_lookup(endpoint)?;
+            let resolver = PkarrResolver::n0_dns().into_address_lookup(endpoint)?;
+            routes.add(publisher);
+            routes.add(resolver);
+            self.direct = false;
+        }
+        Ok(())
     }
 
     fn current(&self) -> Option<TopicId> {
@@ -352,26 +426,36 @@ impl Session {
         let public = self.public_routes.is_some();
         let relay = self.relay.as_ref();
         let connected = match (&self.lobby, self.seed) {
-            _ if self.direct => room_connected,
+            _ if self.direct && room.is_some() => room_connected,
             (Some(_), None) if !public => relay.is_some(),
             (Some(lobby), _) => lobby.sub.rx.is_joined(),
             (None, _) => room_connected,
         };
         let status = match (&self.lobby, connected, room, room_connected) {
-            _ if public && relay.is_none() => "公開の縁側のリレーに再接続中",
+            _ if public && relay.is_none() => tr(
+                "Reconnecting to the public veranda relay",
+                "公開の縁側のリレーに再接続中",
+            ),
             _ if public
                 && (!connected || self.discovery_available == Some(false) || room.is_none()) =>
             {
-                public_lobby::status(connected, self.discovery_available)
+                if crate::japanese() {
+                    public_lobby::status(connected, self.discovery_available)
+                } else {
+                    public_lobby::status_pair(connected, self.discovery_available).0
+                }
             }
-            (Some(_), false, _, _) => "ロビーに再接続中",
-            (Some(_), true, None, _) => "ロビーに接続しました",
-            (_, _, _, true) => "部屋に接続しました",
-            (Some(_), _, Some(_), false) => "入室しました。他の参加者を待っています",
-            _ => "ピアとの接続が切れました",
+            (Some(_), false, _, _) => tr("Reconnecting to the veranda", "縁側に再接続中"),
+            (Some(_), true, None, _) => tr("Connected to the veranda", "縁側に接続しました"),
+            (_, _, _, true) => tr("Connected to the room", "部屋に接続しました"),
+            (Some(_), _, Some(_), false) => tr(
+                "Joined the room. Waiting for other participants.",
+                "入室しました。他の参加者を待っています",
+            ),
+            _ => tr("Disconnected from the peer", "ピアとの接続が切れました"),
         };
         let snapshot = Snapshot {
-            status: self.notice.as_deref().unwrap_or(status),
+            status: self.notice.map_or(status, Notice::text),
             current_room: room.map(|r| r.transcript.room()),
             can_manage: self
                 .current()
@@ -416,23 +500,31 @@ impl Session {
     }
 
     async fn enter(&mut self, room: Room) -> Result<bool> {
-        let topic = room_topic(&room.id).context("部屋IDが不正です")?;
+        let topic =
+            room_topic(&room.id).with_context(|| tr("Invalid room ID", "部屋IDが不正です"))?;
         let room = if room.owner.is_some() {
             self.management.reload(&room, room.history).await?;
             self.apply_metadata(topic);
-            let entry = self
-                .management
-                .entries
-                .get(&topic)
-                .context("部屋の管理情報がありません")?;
-            ensure!(!entry.room.closed(), "この部屋は閉じられています");
+            let entry = self.management.entries.get(&topic).with_context(|| {
+                tr(
+                    "Room management information is missing",
+                    "部屋の管理情報がありません",
+                )
+            })?;
+            ensure!(
+                !entry.room.closed(),
+                tr("This room is closed", "この部屋は閉じられています")
+            );
             entry.room.clone()
         } else {
             room
         };
         ensure!(
             topic != self.scope.lobby_topic(),
-            "ロビーは部屋として開けません"
+            tr(
+                "A veranda cannot be opened as a room",
+                "縁側は部屋として開けません"
+            )
         );
         if self.current() == Some(topic) {
             return Ok(false);
@@ -443,7 +535,7 @@ impl Session {
         let sub = Subscription::new(&self.gossip, topic, peers, 256).await?;
         let retained = if room.history {
             Some(storage::load(&room.id, now()).await.map_err(|e| anyhow::anyhow!(
-                "履歴を開けません。ブラウザーのサイトデータ設定を確認するか、履歴なしの部屋を選んでください: {e}"
+                "{}: {e}", tr("Could not open history. Check site data permissions or choose a live-only room", "履歴を開けません。ブラウザーのサイトデータ設定を確認するか、履歴なしの部屋を選んでください")
             ))?)
         } else {
             None
@@ -506,7 +598,7 @@ impl Session {
         {
             if room.closed() {
                 self.room = None;
-                self.notice = Some("作成者がこの部屋を閉じました".into());
+                self.notice = Some(Notice::Closed);
                 changed = true;
             } else if active.transcript.room().owner != room.owner {
                 active.transcript.update_room(room);
@@ -565,7 +657,10 @@ impl Session {
     }
 
     async fn broadcast(&mut self, bytes: Vec<u8>) -> Result<()> {
-        let room = self.room.as_ref().context("入室していません")?;
+        let room = self
+            .room
+            .as_ref()
+            .with_context(|| tr("Join a room first", "入室していません"))?;
         self.sequence += 1;
         let bytes =
             self.scope
@@ -574,7 +669,7 @@ impl Session {
             .tx
             .broadcast(bytes.into())
             .await
-            .context("送信できません")
+            .with_context(|| tr("Could not send", "送信できません"))
     }
 
     async fn hello(&mut self) -> Result<()> {
@@ -597,41 +692,52 @@ impl Session {
                 let room = self
                     .lobby
                     .as_ref()
-                    .context("ロビーではありません")?
+                    .with_context(|| tr("Join a veranda first", "縁側ではありません"))?
                     .directory
                     .room(topic)?
                     .clone();
+                self.enable_directory_routes(endpoint)?;
                 return self.enter(room).await;
             }
             Action::Create(name, history) => {
                 ensure!(
                     self.lobby.as_ref().is_some_and(|p| p.directory.has_space()),
-                    "部屋の登録上限に達しました"
+                    tr("The room directory is full", "部屋の登録上限に達しました")
                 );
+                self.enable_directory_routes(endpoint)?;
                 let (room, key) = self.scope.create_room(&name, history)?;
-                let topic = room_topic(&room.id).context("部屋IDが不正です")?;
+                let topic = room_topic(&room.id)
+                    .with_context(|| tr("Invalid room ID", "部屋IDが不正です"))?;
                 self.management
                     .merge(topic, &room, Some(&key))
                     .await?
-                    .context("管理する部屋の上限に達しました")?;
+                    .with_context(|| {
+                        tr(
+                            "The managed room limit has been reached",
+                            "管理する部屋の上限に達しました",
+                        )
+                    })?;
                 self.apply_metadata(topic);
                 return self.enter(room).await;
             }
             Action::Manage(topic, name) => {
                 ensure!(
                     self.current() == Some(topic),
-                    "管理する部屋に入室してください"
+                    tr(
+                        "Enter the room you want to manage",
+                        "管理する部屋に入室してください"
+                    )
                 );
                 self.sync_active().await?;
-                let entry = self
-                    .management
-                    .entries
-                    .get(&topic)
-                    .context("この部屋は管理できません")?;
-                let key = entry
-                    .key
-                    .as_ref()
-                    .context("部屋の作成者だけが変更できます")?;
+                let entry = self.management.entries.get(&topic).with_context(|| {
+                    tr("This room cannot be managed", "この部屋は管理できません")
+                })?;
+                let key = entry.key.as_ref().with_context(|| {
+                    tr(
+                        "Only the room creator can change it",
+                        "部屋の作成者だけが変更できます",
+                    )
+                })?;
                 let room = self.scope.revise_room(
                     &entry.room,
                     key,
@@ -642,14 +748,23 @@ impl Session {
                     .management
                     .merge(topic, &room, None)
                     .await?
-                    .context("部屋の管理情報を保存できません")?;
+                    .with_context(|| {
+                        tr(
+                            "Could not save room management information",
+                            "部屋の管理情報を保存できません",
+                        )
+                    })?;
                 let accepted = winner.room.owner == room.owner;
                 self.apply_metadata(topic);
-                ensure!(accepted, "別のタブで部屋が変更されました");
+                ensure!(
+                    accepted,
+                    tr(
+                        "The room was changed in another tab",
+                        "別のタブで部屋が変更されました"
+                    )
+                );
                 if self.publish_metadata(topic).await.is_err() || self.announce().await.is_err() {
-                    self.notice = Some(
-                        "変更はこの端末に保存しました。再接続時に他の参加者と同期します".into(),
-                    );
+                    self.notice = Some(Notice::MetadataSaved);
                 }
                 return Ok(true);
             }
@@ -660,21 +775,18 @@ impl Session {
                     let sub =
                         Subscription::new(&self.gossip, self.scope.lobby_topic(), self.seed, 128)
                             .await?;
-                    let mut directory = Directory::new(&self.scope);
+                    self.management = Registry::load(&self.scope).await?;
+                    let mut directory = self.directory();
                     if let Some(r) = &self.room {
                         directory.select(r.sub.topic, r.transcript.room(), seconds())?;
                     }
-                    let routes = endpoint.address_lookup()?;
-                    let publisher = PkarrPublisher::n0_dns().into_address_lookup(endpoint)?;
-                    let resolver = PkarrResolver::n0_dns().into_address_lookup(endpoint)?;
-                    routes.add(publisher);
-                    routes.add(resolver);
                     self.lobby = Some(LobbyState {
                         sub,
                         directory,
                         cache: VecDeque::new(),
                     });
                 }
+                self.enable_directory_routes(endpoint)?;
                 let p = self.lobby.as_mut().expect("opened directory");
                 if let Some(r) = self.room.take() {
                     p.park(r.transcript);
@@ -719,7 +831,7 @@ impl Session {
             if let Some(wire) = wire
                 && self.broadcast(wire).await.is_err()
             {
-                self.notice = Some("履歴は保存しました。ピアに再接続したときに同期します".into());
+                self.notice = Some(Notice::HistorySaved);
                 return Ok(true);
             }
             return Ok(changed || cleared);
@@ -748,10 +860,13 @@ impl Session {
     }
 
     fn writable(&self) -> Result<&Transcript> {
-        let r = self.room.as_ref().context("入室していません")?;
+        let r = self
+            .room
+            .as_ref()
+            .with_context(|| tr("Join a room first", "入室していません"))?;
         ensure!(
             !self.direct || r.sub.rx.is_joined(),
-            "部屋に接続していません"
+            tr("Not connected to the room", "部屋に接続していません")
         );
         Ok(&r.transcript)
     }
@@ -772,7 +887,7 @@ impl Session {
                 }
                 let mut changed = false;
                 if room.owner.is_some() {
-                    if self.management.unavailable.is_some() {
+                    if self.management.unavailable {
                         return Ok(false);
                     }
                     let Some(entry) = self.management.merge(topic, &room, None).await? else {
@@ -861,10 +976,10 @@ impl Session {
                     Incoming::Verified(record) if r.transcript.retained() => {
                         match r.commit(record, t, false).await {
                             Ok((visible, _)) => Ok(visible || changed),
-                            Err(err) if self.lobby.is_some() => {
+                            Err(_) if self.lobby.is_some() => {
                                 // Don't continue serving a history that missed a withdrawal.
                                 self.room = None;
-                                self.notice = Some(format!("部屋を退出しました: {err}"));
+                                self.notice = Some(Notice::HistoryFailed);
                                 Ok(true)
                             }
                             Err(err) => Err(err),
@@ -885,8 +1000,10 @@ impl Session {
 
     async fn refresh(&mut self) -> Result<bool> {
         let mut changed = false;
-        for topic in self.management.refresh().await? {
-            changed |= self.apply_metadata(topic);
+        if self.lobby.is_some() {
+            for topic in self.management.refresh().await? {
+                changed |= self.apply_metadata(topic);
+            }
         }
         let current = self.current();
         if let Some(p) = &mut self.lobby {
@@ -903,6 +1020,9 @@ impl Session {
             self.publish_batch().await?;
         }
         if let Some(r) = &mut self.room {
+            if r.transcript.retained() {
+                changed |= r.refresh_if_stale().await?;
+            }
             changed |= r.transcript.expire(now());
             if !r.sub.rx.is_joined() {
                 let topic = r.sub.topic;
@@ -926,6 +1046,7 @@ impl Session {
     pub async fn serve(
         &mut self,
         mut commands: mpsc::Receiver<Command>,
+        mut language: tokio::sync::watch::Receiver<bool>,
         callback: &Function,
         endpoint: &Endpoint,
     ) -> Result<()> {
@@ -940,6 +1061,7 @@ impl Session {
             // There is no forwarding task for a room: replacing its subscription drops
             // the old receiver (and any buffered events) before the next poll.
             let changed = tokio::select! {
+                _ = language.changed() => true,
                 Some(change) = public_events.next(), if public => match change {
                     public_lobby::Event::Available(value) => self.discovery_available.replace(value) != Some(value),
                     public_lobby::Event::Peer(id) => {
@@ -967,7 +1089,11 @@ impl Session {
                     changed
                 }
                 event = Subscription::next(self.lobby.as_mut().map(|p| &mut p.sub)) => self.lobby_event(event?).await?,
-                event = Subscription::next(self.room.as_mut().map(|r| &mut r.sub)) => self.room_event(event?).await?,
+                event = Subscription::next(self.room.as_mut().map(|r| &mut r.sub)) => {
+                    let event = event?;
+                    let changed = self.sync_active().await?;
+                    if self.room.is_some() { self.room_event(event).await? || changed } else { changed }
+                }
                 _ = tick.tick() => self.refresh().await?,
             };
             if changed {

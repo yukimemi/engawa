@@ -1,0 +1,162 @@
+const copy = {
+  invalidInvite: ["This invitation is invalid. Ask the person who invited you for a new link.", "招待リンクが正しくありません。招待した人から新しいリンクを受け取ってください。"],
+  storageError: ["Could not read or save this browser’s veranda list. Allow site data and try again.", "このブラウザーの縁側一覧を読み書きできませんでした。サイトデータの保存を許可して、もう一度お試しください。"],
+  lockError: ["This browser cannot host safely. Open the veranda in a browser that supports Web Locks.", "このブラウザーでは安全にホストできません。Web Locks に対応したブラウザーで開いてください。"],
+  withTrip: ["{0} · With tripcode", "{0} · トリップあり"],
+  anonymous: ["Anonymous", "名無しさん"],
+  identityLoad: ["Could not read your saved handle. Posts will be anonymous until you save it again.", "保存した投稿名を読み込めません。設定を保存し直すまでは匿名で投稿します。"],
+  invalidHandle: ["Use up to 48 bytes, with no surrounding spaces, control characters, or symbols such as ◆.", "48バイト以内で、前後の空白や制御文字、◆ などの記号を含まない名前を入力してください。"],
+  identitySave: ["Could not save settings. Allow this site to store data.", "設定を保存できませんでした。サイトデータの保存を許可してください。"],
+  identitySaved: ["Saved. Your next post will use this identity.", "保存しました。次の投稿から適用します。"],
+  archiveSaved: ["Saved history settings for this browser.", "このブラウザーの履歴設定を保存しました。"],
+  secure: ["Open this site using a secure connection (HTTPS).", "安全な接続（HTTPS）で開いてください。"],
+  loadRuntime: ["Could not load the browser client. Reload this page.", "参加機能を読み込めませんでした。ページを再読み込みしてください。"],
+  noHistory: ["No history · Posts are not saved on this device or synced.", "履歴なし · 発言を端末に保存せず、履歴の同期もしません。"],
+  localPolicy: ["This device keeps up to {1} posts from the last {0} days", "この端末の保存は直近{0}日・最大{1}件"],
+  usesPolicy: ["This device uses its local history settings", "端末の履歴設定に従って保存"],
+  historyPolicy: ["With history · {0}. Only the last 7 days (up to 200 posts) and withdrawal notices are synced.", "履歴あり · {0}。同期は直近7日・最大200件と取り消し通知だけです。"],
+  choose: ["Choose a veranda", "縁側を選ぶ"],
+  room: ["Room", "部屋"],
+  joinRoom: ["Join this room", "この部屋に参加する"],
+  joinRooms: ["Open the room list", "部屋一覧に参加する"],
+  retryVeranda: ["Reconnect to the veranda", "縁側に接続し直す"],
+  retryRoom: ["Reconnect to the room", "部屋に接続し直す"],
+  leaveRoom: ["Leave room and return to rooms", "退室して部屋一覧へ"],
+  backRooms: ["← Rooms", "← 部屋一覧"],
+  bytes: ["{0} / 1024 bytes", "{0} / 1024 バイト"],
+  disconnectFailed: ["Could not confirm disconnection. Reload this page.", "切断を確認できません。ページを再読み込みしてください。"],
+  stopHost: ["Stop hosting “{0}”? Friends will no longer be able to connect using this device’s invitation.", "「{0}」のホストを終了しますか？ 友だちはこの端末の招待リンクで接続できなくなります。"],
+  roomsTarget: ["{0} / Rooms", "{0} / 部屋一覧"],
+  perRoomPolicy: ["Each room has its own history policy. Check the room list before entering.", "履歴の有無は部屋ごとに異なります。部屋一覧で確認してから入室できます。"],
+  privateWarning: ["Invite only. Even a room invitation grants access to the entire veranda. Links can be forwarded.", "招待制です。部屋への招待でも縁側全体に入れます。招待リンクは転送できます。"],
+  publicWarning: ["Rooms on this veranda are public.", "この縁側の部屋は公開です。"],
+  offline: ["Not connected", "未接続"],
+  checkingInvite: ["Checking invitation…", "招待リンクを確認しています…"],
+  reviewInvite: ["Not connected · Review the invitation before joining.", "未接続 · 招待の内容を確認してください。"],
+  publicCurrent: ["Current veranda · Public", "現在の縁側 · 公開"],
+  publicOpen: ["Public · Anyone can join", "公開 · 誰でも参加できます"],
+  back: ["Return", "戻る"],
+  joinPublic: ["Join みんなの縁側", "みんなの縁側に参加する"],
+  pickerConnected: ["Your connection stays open while you browse this list.", "一覧を見ている間も接続は続きます。"],
+  pickerDisconnected: ["You can join the public veranda without an invitation.", "招待リンクがなくても、公開の縁側に参加できます。"],
+  hosting: ["Hosting on this device", "この端末がホスト"],
+  hostSaved: ["Host key saved", "ホスト鍵を保存済み"],
+  joined: ["Joined veranda", "参加先"],
+  current: ["Current veranda", "現在の縁側"],
+  unsaved: ["Not saved", "未保存"],
+  private: ["Invite only", "招待制"],
+  open: ["Open", "開く"],
+  rename: ["Rename", "名前を変更"],
+  forget: ["Forget", "忘れる"],
+  publicWithoutSaving: ["{0} You can still join the public veranda without saving it.", "{0} 公開の縁側には保存せずに参加できます。"],
+  aliasPrompt: ["Display name on this device (up to 96 bytes)", "この端末での表示名（96バイト以内）"],
+  invalidAlias: ["Use 1–96 bytes with no control characters for the display name.", "表示名は制御文字を含まない1〜96バイトで入力してください。"],
+  loseHostKey: [" This device will lose its host key and cannot host this veranda again.", "この端末のホスト鍵が失われ、同じホストとして開き直せません。"],
+  forgetConfirm: ["Forget “{0}” on this device?{1} Saved posts and your current connection are not affected.", "「{0}」を一覧から忘れますか？{1} 保存済みの発言と現在の接続は消えません。"],
+  badRecord: ["The saved veranda details do not match. Forget this entry and ask for a new invitation.", "保存した縁側の情報が一致しません。一覧から忘れて、新しい招待を受け取ってください。"],
+  checkingVeranda: ["Checking veranda…", "縁側を確認しています…"],
+  noNetwork: ["No network connection.", "ネットワークに接続していません。"],
+  previousConnection: ["Could not confirm the previous connection closed. Reload this page.", "前の接続の終了を確認できません。ページを再読み込みしてください。"],
+  openFailed: ["Could not open the veranda.", "縁側を開けませんでした。"],
+  withdraw: ["Withdraw", "取り消す"],
+  mine: ["You", "自分"],
+  history: ["With history · Syncs up to 200 posts from the last 7 days", "履歴あり · 同期は直近7日・最大200件"],
+  live: ["Live only · No history", "その場だけ · 履歴なし"],
+  active: ["Recently active", "最近活動あり"],
+  inactive: ["No recent activity", "最近の活動なし"],
+  emptyRooms: ["No rooms found yet. You can create one.", "まだ部屋が見つかっていません。新しく作ることもできます。"],
+  hostInUse: ["Another tab is hosting this veranda. Close that tab before reconnecting.", "この縁側は別のタブで開いています。そちらを閉じてから接続し直してください。"],
+  cancelled: ["Connection cancelled.", "接続を中止しました。"],
+  publicConnecting: ["Opening the public veranda and looking for participants…", "公開の縁側を開いて参加者を探しています…"],
+  hostConnecting: ["Opening the veranda on this device…", "この端末で縁側を開いています…"],
+  verandaConnecting: ["Connecting to the veranda. The person who invited you must have it open.", "縁側に接続中 · 招待した人がこの縁側を開いている必要があります。"],
+  roomConnecting: ["Connecting. Make sure the person who invited you has the room open.", "接続中 · 招待した人が部屋を開いているか確認してください。"],
+  publicFailed: ["Could not open the public veranda. Try reconnecting.", "公開の縁側を開けませんでした。接続し直してください。"],
+  hostFailed: ["Could not open the veranda on this device.", "この端末で縁側を開けませんでした。"],
+  verandaFailed: ["Could not connect to the veranda. Check that the person who invited you is online, then reconnect.", "縁側に接続できませんでした。招待した人がオンラインか確認して、接続し直してください。"],
+  roomFailed: ["Could not connect. Check that the person who invited you is in the room, then reconnect.", "接続できませんでした。招待した人が部屋にいるか確認し、接続し直してください。"],
+  invalidVerandaName: ["Use 1–96 bytes for the veranda name.", "縁側の名前は1〜96バイトで入力してください。"],
+  verandaSaved: ["Saved to your verandas on this device.", "この端末の「自分の縁側」に保存しました。"],
+  closeConfirm: ["Close “{0}”? This is permanent. Posts already received will not be deleted.", "「{0}」を閉じますか？ 元に戻せません。すでに届いた発言は削除されません。"],
+  copied: ["Copied the veranda invitation. Share it only with people you trust.", "縁側の招待リンクをコピーしました。信頼できる相手に渡してください。"],
+  manualCopy: ["Press and hold or select the link below to copy it.", "下の招待リンクを長押しするか、選択してコピーしてください。"],
+  languageNotSaved: ["Language changed for this page only. Allow site data to save your preference.", "このページの言語を変更しました。設定を保存するにはサイトデータの保存を許可してください。"],
+  actionFailed: ["Could not complete the action. Try again.", "操作を完了できませんでした。もう一度お試しください。"],
+  blockedDirectory: ["Close other tabs and reopen the veranda list.", "他のタブを閉じてから、縁側一覧を開き直してください。"],
+  writeDirectory: ["Could not change the veranda list.", "縁側一覧を変更できませんでした。"],
+  publicHostKey: ["A host key cannot be saved for the public veranda.", "公開の縁側にはホスト鍵を保存できません。"],
+  publicRename: ["The public veranda cannot be renamed.", "公開の縁側の名前は変更できません。"],
+  publicForget: ["The public veranda cannot be removed from the list.", "公開の縁側は一覧から削除できません。"],
+  required: ["Fill in this field.", "この項目を入力してください。"],
+  numberRange: ["Enter a whole number from {0} to {1}.", "{0}〜{1}の整数を入力してください。"],
+};
+
+export const languageKey = 'engawa.language';
+export function savedLanguage() {
+  try { return localStorage.getItem(languageKey) === 'ja' ? 'ja' : 'en'; }
+  catch { return 'en'; }
+}
+export function saveLanguage(language) { localStorage.setItem(languageKey, language); }
+export let language = savedLanguage();
+
+class Message {
+  constructor(render) { this.render = render; }
+  toString() { return this.render(language); }
+}
+const staticMessages = new Map();
+export function msg(key, ...args) {
+  const pair = copy[key];
+  if (!args.length) {
+    if (!staticMessages.has(key)) staticMessages.set(key, new Message(lang => pair[lang === 'ja' ? 1 : 0]));
+    return staticMessages.get(key);
+  }
+  // Substitute only into UI-owned templates, never into user input or received text.
+  return new Message(lang => pair[lang === 'ja' ? 1 : 0].replace(/\{(\d+)\}/g, (_, i) => String(args[i])));
+}
+export function parts(...values) { return new Message(() => values.filter(Boolean).join(' · ')); }
+
+export class UiError extends Error {
+  constructor(notice) { super(String(notice)); this.notice = notice; }
+}
+// WASM supplies its own localized diagnostics. Do not guess their meaning or translate arbitrary text.
+export function diagnostic(error, fallback = msg('actionFailed')) {
+  if (error instanceof UiError) return error.notice;
+  const original = language, detail = error?.message || String(error);
+  return new Message(lang => lang === original ? detail : String(fallback));
+}
+
+const bindings = new WeakMap();
+function render(node, value) {
+  const text = String(value);
+  if (node.textContent !== text) node.textContent = text;
+}
+export function label(node, value) {
+  if (value instanceof Message) {
+    if (!bindings.has(node)) node.setAttribute('data-localized', '');
+    bindings.set(node, value);
+  } else if (bindings.delete(node)) {
+    node.removeAttribute('data-localized');
+  }
+  render(node, value);
+}
+
+// Opt-in text and attributes only. Dynamic labels replace these bindings as views change.
+const attributes = [];
+export function initializeLabels() {
+  for (const node of document.querySelectorAll('[data-ja]')) {
+    const en = node.textContent;
+    label(node, new Message(lang => lang === 'ja' ? node.dataset.ja : en));
+  }
+  for (const name of ['aria-label', 'placeholder']) {
+    for (const node of document.querySelectorAll(`[data-ja-${name}]`)) {
+      attributes.push([node, name, node.getAttribute(name), node.getAttribute(`data-ja-${name}`)]);
+    }
+  }
+  renderLanguage(language);
+}
+export function renderLanguage(value) {
+  language = value === 'ja' ? 'ja' : 'en';
+  document.documentElement.lang = language;
+  for (const node of document.querySelectorAll('[data-localized]')) render(node, bindings.get(node));
+  for (const [node, name, en, ja] of attributes) node.setAttribute(name, language === 'ja' ? ja : en);
+}

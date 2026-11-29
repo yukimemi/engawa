@@ -1,3 +1,5 @@
+use crate::tr;
+
 use std::collections::BTreeMap;
 
 use anyhow::{Context, Result, ensure};
@@ -52,14 +54,18 @@ impl Entry {
             visited: bool,
             clock: u64,
         }
-        let row: Row = serde_json::from_str(
-            &value
-                .as_string()
-                .context("保存した部屋の管理情報が不正です")?,
-        )?;
+        let row: Row = serde_json::from_str(&value.as_string().with_context(|| {
+            tr(
+                "The saved room management information is invalid",
+                "保存した部屋の管理情報が不正です",
+            )
+        })?)?;
         ensure!(
             row.room.owner.is_some() && scope.accepts(&row.room),
-            "保存した部屋の管理情報を検証できません"
+            tr(
+                "Could not verify the saved room management information",
+                "保存した部屋の管理情報を検証できません"
+            )
         );
         let key = row
             .seed
@@ -69,7 +75,10 @@ impl Entry {
                 let key = SigningKey::from_bytes(&bytes);
                 ensure!(
                     row.room.owned_by(&key),
-                    "保存した部屋の管理鍵が一致しません"
+                    tr(
+                        "The saved management key does not match the room",
+                        "保存した部屋の管理鍵が一致しません"
+                    )
                 );
                 Ok(key)
             })
@@ -87,24 +96,27 @@ pub struct Registry {
     scope: Scope,
     namespace: String,
     since: u64,
-    pub unavailable: Option<String>,
+    pub unavailable: bool,
     pub entries: BTreeMap<TopicId, Entry>,
 }
 
 impl Registry {
-    pub async fn load(scope: &Scope) -> Result<Self> {
-        let namespace = scope.scope_id().unwrap_or_else(|| "public".into());
-        let mut registry = Self {
+    pub fn empty(scope: &Scope) -> Self {
+        Self {
             scope: scope.clone(),
-            namespace,
+            namespace: scope.scope_id().unwrap_or_else(|| "public".into()),
             since: 0,
             entries: BTreeMap::new(),
-            unavailable: None,
-        };
+            unavailable: false,
+        }
+    }
+
+    pub async fn load(scope: &Scope) -> Result<Self> {
+        let mut registry = Self::empty(scope);
         match list_managed(&registry.namespace, 0.0).await {
             Ok(rows) => registry.adopt(rows, |_| {})?,
             // Storage-disabled browsers may still enter unmanaged live-only rooms.
-            Err(err) => registry.unavailable = Some(storage_error(err).to_string()),
+            Err(_) => registry.unavailable = true,
         }
         Ok(registry)
     }
@@ -112,7 +124,8 @@ impl Registry {
     fn adopt(&mut self, rows: Array, mut changed: impl FnMut(TopicId)) -> Result<()> {
         for value in rows.iter() {
             let entry = Entry::decode(&self.scope, value)?;
-            let topic = room_topic(&entry.room.id).context("保存した部屋IDが不正です")?;
+            let topic = room_topic(&entry.room.id)
+                .with_context(|| tr("The saved room ID is invalid", "保存した部屋IDが不正です"))?;
             self.since = self.since.max(entry.clock);
             if self
                 .entries
@@ -128,7 +141,7 @@ impl Registry {
 
     pub async fn refresh(&mut self) -> Result<Vec<TopicId>> {
         let mut changed = Vec::new();
-        if self.unavailable.is_none() {
+        if !self.unavailable {
             let rows = list_managed(&self.namespace, self.since as f64)
                 .await
                 .map_err(storage_error)?;
@@ -139,12 +152,18 @@ impl Registry {
 
     // Apply a durable winner before entering or modifying a room (another tab may have closed it).
     pub async fn reload(&mut self, room: &Room, visit: bool) -> Result<()> {
-        let topic = room_topic(&room.id).context("部屋IDが不正です")?;
+        let topic =
+            room_topic(&room.id).with_context(|| tr("Invalid room ID", "部屋IDが不正です"))?;
         let signature = self
             .entries
             .get(&topic)
             .and_then(|e| e.room.owner.as_ref())
-            .context("部屋の管理情報がありません")?
+            .with_context(|| {
+                tr(
+                    "Room management information is missing",
+                    "部屋の管理情報がありません",
+                )
+            })?
             .signature
             .as_str();
         let value = get_managed(&self.namespace, &room.id, signature, visit)
@@ -152,7 +171,13 @@ impl Registry {
             .map_err(storage_error)?;
         if !value.is_null() {
             let entry = Entry::decode(&self.scope, value)?;
-            ensure!(entry.room.id == room.id, "保存した部屋IDが一致しません");
+            ensure!(
+                entry.room.id == room.id,
+                tr(
+                    "The saved room ID does not match",
+                    "保存した部屋IDが一致しません"
+                )
+            );
             self.entries.insert(topic, entry);
         }
         Ok(())
@@ -166,13 +191,23 @@ impl Registry {
         room: &Room,
         key: Option<&SigningKey>,
     ) -> Result<Option<&Entry>> {
-        if let Some(error) = &self.unavailable {
-            anyhow::bail!("部屋の管理情報を読み書きできません: {error}");
-        }
-        let cert = room.owner.as_ref().context("部屋の管理情報がありません")?;
+        ensure!(
+            !self.unavailable,
+            tr(
+                "Cannot access room management information. Check site data permissions.",
+                "部屋の管理情報を読み書きできません。サイトデータ設定を確認してください"
+            )
+        );
+        let cert = room.owner.as_ref().with_context(|| {
+            tr(
+                "Room management information is missing",
+                "部屋の管理情報がありません",
+            )
+        })?;
         loop {
             let old = self.entries.get(&topic);
             if old.is_some_and(|e| !room.supersedes(&e.room)) {
+                self.reload(room, false).await?;
                 break;
             }
             // Keep a separate reserve for rooms created on this device.
@@ -197,7 +232,13 @@ impl Registry {
                 return Ok(None);
             }
             let entry = Entry::decode(&self.scope, result)?;
-            ensure!(entry.room.id == room.id, "保存した部屋IDが一致しません");
+            ensure!(
+                entry.room.id == room.id,
+                tr(
+                    "The saved room ID does not match",
+                    "保存した部屋IDが一致しません"
+                )
+            );
             let accepted = entry
                 .room
                 .owner

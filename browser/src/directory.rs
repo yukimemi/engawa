@@ -1,3 +1,5 @@
+use crate::tr;
+
 use std::collections::BTreeMap;
 
 use anyhow::{Context, Result};
@@ -47,7 +49,11 @@ impl Directory {
     }
 
     pub fn room(&self, topic: TopicId) -> Result<&Room> {
-        Ok(&self.rooms.get(&topic).context("部屋が見つかりません")?.room)
+        Ok(&self
+            .rooms
+            .get(&topic)
+            .with_context(|| tr("Room not found", "部屋が見つかりません"))?
+            .room)
     }
 
     pub fn metadata(&mut self, topic: TopicId, room: &Room, pinned: bool) -> bool {
@@ -89,7 +95,7 @@ impl Directory {
                 .filter(|(_, l)| !l.pinned)
                 .min_by_key(|(_, l)| l.seen)
                 .map(|(id, _)| *id)
-                .context("部屋の登録上限に達しました")?;
+                .with_context(|| tr("The room directory is full", "部屋の登録上限に達しました"))?;
             self.rooms.remove(&oldest);
             self.hints.remove(&oldest);
         }

@@ -1,11 +1,14 @@
 import {publicVeranda, listVerandas, getVeranda, saveJoined, saveOwned, renameVeranda, forgetVeranda} from './verandas.js';
 
+import {language, languageKey, savedLanguage, saveLanguage, initializeLabels, renderLanguage, msg, parts, label, UiError, diagnostic} from './language.js';
+
+initializeLabels();
 const $ = id => document.getElementById(id);
 const utf8 = new TextEncoder();
-const invalid = '招待リンクが正しくありません。招待した人から新しいリンクを受け取ってください。';
-const storageError = 'このブラウザーの縁側一覧を読み書きできませんでした。サイトデータの保存を許可して、もう一度お試しください。';
-const lockError = 'このブラウザーでは安全にホストできません。Web Locks に対応したブラウザーで開いてください。';
-let runtime, invite, session, retryMode, revision = 0;
+const invalid = msg('invalidInvite');
+const storageError = msg('storageError');
+const lockError = msg('lockError');
+let runtime, wasm, invite, session, retryMode, revision = 0;
 let closing = Promise.resolve();
 let closeFailed = false;
 const dialog = $('picker-dialog');
@@ -18,8 +21,30 @@ let pickerRevision = 0, pickerBusy = false, pendingClose;
 const identityKey = 'engawa.posting-identity.v1';
 let postingHandle = '', postingTrip = false;
 
-function label(node, value) {
-  if (node.textContent !== value) node.textContent = value;
+$('language').value = language;
+function changeLanguage(value) {
+  renderLanguage(value);
+  $('language').value = language;
+  wasm?.setLanguage(language);
+  for (const input of document.querySelectorAll('input:invalid, textarea:invalid')) {
+    if (input.validity.customError) localizeValidation(input);
+  }
+}
+$('language').onchange = () => {
+  changeLanguage($('language').value);
+  try { saveLanguage(language); label($('language-notice'), ''); }
+  catch { label($('language-notice'), msg('languageNotSaved')); }
+};
+function localizeValidation(input) {
+  let notice;
+  if (input.id === 'handle') notice = msg('invalidHandle');
+  else if (input.type === 'number') notice = msg('numberRange', input.min, input.max);
+  else if (input.required) notice = msg('required');
+  if (notice) input.setCustomValidity(String(notice));
+}
+for (const input of document.querySelectorAll('input[required], textarea[required]')) {
+  input.addEventListener('invalid', () => localizeValidation(input));
+  input.addEventListener('input', () => input.setCustomValidity(''));
 }
 
 function error(message = '') {
@@ -34,7 +59,7 @@ function showIdentity(handle, trip) {
   $('handle').setCustomValidity('');
   $('trip').disabled = !handle;
   $('trip').checked = trip;
-  label($('posting-as'), handle ? `${handle}${trip ? ' · トリップあり' : ''}` : '名無しさん');
+  label($('posting-as'), handle ? (trip ? msg('withTrip', handle) : handle) : msg('anonymous'));
 }
 
 function loadIdentity() {
@@ -46,7 +71,7 @@ function loadIdentity() {
     label($('identity-status'), '');
   } catch {
     showIdentity('', false);
-    label($('identity-status'), '保存した投稿名を読み込めません。設定を保存し直すまでは匿名で投稿します。');
+    label($('identity-status'), msg('identityLoad'));
   }
 }
 
@@ -60,7 +85,7 @@ $('identity-form').onsubmit = event => {
   event.preventDefault();
   const handle = $('handle').value, trip = !!handle && $('trip').checked;
   if (handle && !invite.module.valid_handle(handle)) {
-    $('handle').setCustomValidity('48バイト以内で、前後の空白や制御文字、◆ などの記号を含まない名前を入力してください。');
+    $('handle').setCustomValidity(msg('invalidHandle'));
     $('handle').reportValidity();
     return;
   }
@@ -68,13 +93,14 @@ $('identity-form').onsubmit = event => {
     if (handle) localStorage.setItem(identityKey, JSON.stringify({handle, trip}));
     else localStorage.removeItem(identityKey);
   } catch {
-    label($('identity-status'), '設定を保存できませんでした。サイトデータの保存を許可してください。');
+    label($('identity-status'), msg('identitySave'));
     return;
   }
   showIdentity(handle, trip);
-  label($('identity-status'), '保存しました。次の投稿から適用します。');
+  label($('identity-status'), msg('identitySaved'));
 };
 window.addEventListener('storage', e => {
+  if (e.key === languageKey || e.key === null) changeLanguage(savedLanguage());
   if (invite && (e.key === identityKey || e.key === null)) loadIdentity();
 });
 
@@ -87,7 +113,7 @@ async function refreshArchive() {
   }
 }
 if (archiveChanges) archiveChanges.onmessage = () => {
-  refreshArchive().catch(e => error(String(e)));
+  refreshArchive().catch(e => error(diagnostic(e)));
   if ($('device-history').open) loadArchive();
 };
 async function loadArchive() {
@@ -99,7 +125,7 @@ async function loadArchive() {
     $('archive-posts').value = policy.posts;
     $('save-archive').disabled = false;
     label($('archive-status'), '');
-  } catch (e) { label($('archive-status'), String(e)); }
+  } catch (e) { label($('archive-status'), diagnostic(e)); }
 }
 $('device-history').ontoggle = () => { if ($('device-history').open) loadArchive(); };
 $('archive-form').onsubmit = async event => {
@@ -112,55 +138,57 @@ $('archive-form').onsubmit = async event => {
     await module.save_history(JSON.stringify({days, posts}));
     archiveChanges?.postMessage(null);
     await refreshArchive();
-    label($('archive-status'), 'このブラウザーの履歴設定を保存しました。');
-  } catch (e) { label($('archive-status'), String(e)); }
+    label($('archive-status'), msg('archiveSaved'));
+  } catch (e) { label($('archive-status'), diagnostic(e)); }
   finally { $('save-archive').disabled = false; }
 };
 
 function parseInviteUrl(url) {
   const hash = url.hash;
-  if (!hash) throw new Error(invalid);
-  if (hash.length > 2048 || url.search || url.username || url.password) throw new Error(invalid);
+  if (!hash) throw new UiError(invalid);
+  if (hash.length > 2048 || url.search || url.username || url.password) throw new UiError(invalid);
   const params = new URLSearchParams(hash.slice(1)), version = params.get('v');
-  if (!['1', '2', '3', '4'].includes(version)) throw new Error(invalid);
+  if (!['1', '2', '3', '4'].includes(version)) throw new UiError(invalid);
   const managed = version === '3' || version === '4', privateScope = version === '2' || version === '4';
   const lobby = params.get('kind') === 'lobby';
-  if (managed && lobby) throw new Error(invalid);
+  if (managed && lobby) throw new UiError(invalid);
   const keys = lobby ? ['v', 'kind', 'peer', 'relay'] : ['v', 'room', 'name', 'history', 'peer', 'relay'];
   if (privateScope) keys.push('veranda', 'key');
   if (managed) keys.push('owner');
-  if ([...params].length !== keys.length || keys.some(key => !params.has(key))) throw new Error(invalid);
+  if ([...params].length !== keys.length || keys.some(key => !params.has(key))) throw new UiError(invalid);
   const route = {v: Number(version), peer: params.get('peer'), relay: params.get('relay')};
   if (privateScope) {
     route.veranda = params.get('veranda');
     route.key = params.get('key');
   }
   if (lobby) return {...route, kind: 'lobby'};
-  if (!['0', '1'].includes(params.get('history'))) throw new Error(invalid);
+  if (!['0', '1'].includes(params.get('history'))) throw new UiError(invalid);
   if (managed) {
-    try { route.owner = JSON.parse(params.get('owner')); } catch { throw new Error(invalid); }
+    try { route.owner = JSON.parse(params.get('owner')); } catch { throw new UiError(invalid); }
   }
   return {...route, room: params.get('room'), name: params.get('name'), history: params.get('history') === '1'};
 }
 
 async function loadRuntime() {
-  if (!window.isSecureContext) throw new Error('安全な接続（HTTPS）で開いてください。');
+  if (!window.isSecureContext) throw new UiError(msg('secure'));
   if (!runtime) {
     runtime = import('./pkg/engawa_browser.js').then(async module => {
       await module.default();
+      module.setLanguage(language);
+      wasm = module;
       return module;
     }).catch(() => {
       runtime = undefined;
-      throw new Error('参加機能を読み込めませんでした。ページを再読み込みしてください。');
+      throw new UiError(msg('loadRuntime'));
     });
   }
   return runtime;
 }
 
 function policy(history, archive) {
-  if (!history) return '履歴なし · 発言を端末に保存せず、履歴の同期もしません。';
-  const local = archive ? `この端末の保存は直近${archive.days}日・最大${archive.posts}件` : '端末の履歴設定に従って保存';
-  return `履歴あり · ${local}。同期は直近7日・最大200件と取り消し通知だけです。`;
+  if (!history) return msg('noHistory');
+  const local = archive ? msg('localPolicy', archive.days, archive.posts) : msg('usesPolicy');
+  return msg('historyPolicy', local);
 }
 
 function controls() {
@@ -171,9 +199,9 @@ function controls() {
   const display = verandaName();
   const directory = !!s?.guest && lobby && !s.room;
   const enteringChat = inRoom && $('chat').hidden, enteringDirectory = directory && $('directory').hidden;
-  label($('veranda-name'), invite ? display : '縁側を選ぶ');
+  label($('veranda-name'), invite ? display : msg('choose'));
   $('connection').hidden = !invite?.external || !!s;
-  label($('room-name'), room?.name ? '#' + room.name : '部屋');
+  label($('room-name'), room?.name ? '#' + room.name : msg('room'));
   label($('room-policy'), room ? policy(room.history, s?.archive) : '');
   $('room-management').hidden = !inRoom || !s.canManage;
   $('rename-room').disabled = !!s?.busy || !$('rename-name').value.trim();
@@ -197,12 +225,12 @@ function controls() {
   }
   $('join').hidden = !!retryMode && !(retryMode === 'lobby' && invite?.direct);
   $('join').disabled = !invite || !!s;
-  label($('join'), invite?.direct ? 'この部屋に参加する' : '部屋一覧に参加する');
+  label($('join'), msg(invite?.direct ? 'joinRoom' : 'joinRooms'));
   $('open-lobby').hidden = !invite?.direct || retryMode === 'lobby';
   $('retry').hidden = s ? !s.guest || s.connected : !retryMode;
-  label($('retry'), (s?.mode || retryMode) === 'lobby' ? '縁側に接続し直す' : '部屋に接続し直す');
+  label($('retry'), msg((s?.mode || retryMode) === 'lobby' ? 'retryVeranda' : 'retryRoom'));
   const live = inRoom && room?.history === false;
-  label($('back-to-lobby'), live ? '退室して部屋一覧へ' : '← 部屋一覧');
+  label($('back-to-lobby'), msg(live ? 'leaveRoom' : 'backRooms'));
   $('live-exit-note').hidden = !live;
   $('back-to-lobby').disabled = !!s?.busy;
   $('directory').hidden = !directory;
@@ -211,7 +239,7 @@ function controls() {
   $('create').querySelector('button').disabled = !browsing || !$('name').value.trim();
   $('chat').hidden = !inRoom;
   const text = $('draft').value, length = utf8.encode(text).length;
-  label($('size'), `${length} / 1024 バイト`);
+  label($('size'), msg('bytes', length));
   $('send').disabled = !inRoom || !ready || s.busy || !text.trim() || length > 1024;
   for (const b of $('messages').querySelectorAll('.retract:not([hidden])')) b.disabled = !inRoom || !ready || s.busy;
   if ((enteringChat || enteringDirectory) && !dialog.open &&
@@ -230,7 +258,7 @@ function stop() {
       closing = old.start.then(guest => guest.close(), () => {}).then(() => old.release?.(), () => {
         // The endpoint did not confirm shutdown. Retain any host lock until the page exits.
         closeFailed = true;
-        if (!session) error('切断を確認できません。ページを再読み込みしてください。');
+        if (!session) error(msg('disconnectFailed'));
       });
     } else if (old.release) {
       old.release();
@@ -254,7 +282,7 @@ function verandaName() {
 
 function confirmDisconnect() {
   return !session || !invite?.hostSeed || window.confirm(
-    `「${verandaName()}」のホストを終了しますか？ 友だちはこの端末の招待リンクで接続できなくなります。`);
+    msg('stopHost', verandaName()));
 }
 
 function setView(source, root = false) {
@@ -266,9 +294,9 @@ function setView(source, root = false) {
   if (invite) loadIdentity();
   if (invite?.external) {
     const {veranda, name, history} = invite.data;
-    label($('invite-target'), `${veranda ?? publicVeranda.label} / ${invite.direct ? '#' + name : '部屋一覧'}`);
-    label($('policy'), invite.direct ? policy(history) : '履歴の有無は部屋ごとに異なります。部屋一覧で確認してから入室できます。');
-    label($('visibility'), veranda ? '招待制です。部屋への招待でも縁側全体に入れます。招待リンクは転送できます。' : 'この縁側の部屋は公開です。');
+    label($('invite-target'), invite.direct ? `${veranda ?? publicVeranda.label} / #${name}` : msg('roomsTarget', veranda ?? publicVeranda.label));
+    label($('policy'), invite.direct ? policy(history) : msg('perRoomPolicy'));
+    label($('visibility'), msg(veranda ? 'privateWarning' : 'publicWarning'));
   }
   retryMode = null;
   stop();
@@ -276,7 +304,7 @@ function setView(source, root = false) {
   $('show-picker').hidden = root;
   if (root) {
     $('picker').hidden = false;
-    label($('status'), '未接続');
+    label($('status'), msg('offline'));
     refreshPicker();
   }
 }
@@ -295,7 +323,7 @@ function checkedInvite(module, data) {
     if (direct) module.validate_invite(direct);
     const id = module.veranda_id(lobby);
     return {module, data, direct, lobby, route, id};
-  } catch { throw new Error(invalid); }
+  } catch { throw new UiError(invalid); }
 }
 
 async function prepare() {
@@ -304,7 +332,7 @@ async function prepare() {
   let source;
   try {
     if (!root) {
-      if (!session) label($('status'), '招待リンクを確認しています…');
+      if (!session) label($('status'), msg('checkingInvite'));
       const data = parseInviteUrl(url);
       const module = await loadRuntime();
       if (request !== routeRequest || url.href !== location.href) return;
@@ -315,12 +343,12 @@ async function prepare() {
       return;
     }
     setView(source, root);
-    if (!root) label($('status'), '未接続 · 招待の内容を確認してください。');
+    if (!root) label($('status'), msg('reviewInvite'));
   } catch (e) {
     if (request !== routeRequest || url.href !== location.href) return;
     if (session) history.replaceState(null, '', viewUrl);
-    else { setView(null); label($('status'), '未接続'); }
-    error(e.message);
+    else { setView(null); label($('status'), msg('offline')); }
+    error(diagnostic(e));
   }
 }
 
@@ -335,6 +363,7 @@ function hidePicker() {
   if (dialog.open) {
     dialog.close();
     dialog.after($('picker'));
+    $('status').before($('language-setting'));
     $('show-picker').focus({preventScroll: true});
   }
   $('show-picker').setAttribute('aria-expanded', 'false');
@@ -349,7 +378,7 @@ function openPicker(push) {
   if (dialog.open) return;
   // Only a document-local marker goes in history, never the invitation or keys.
   if (push) history.pushState({engawaPicker: pageKey, revision}, '');
-  dialog.append($('picker'));
+  dialog.append($('language-setting'), $('picker'));
   $('picker').hidden = false;
   $('close-picker').hidden = false;
   $('show-picker').setAttribute('aria-expanded', 'true');
@@ -374,9 +403,9 @@ async function refreshPicker(focus) {
   const currentPublic = invite?.id === publicVeranda.id;
   if (currentPublic) publicRow.setAttribute('aria-current', 'true');
   else publicRow.removeAttribute('aria-current');
-  label($('public-meta'), currentPublic ? '現在の縁側 · 公開' : '公開 · 誰でも参加できます');
-  label(publicButton, invite?.builtin && session ? '戻る' : 'みんなの縁側に参加する');
-  label($('picker-hint'), session ? '一覧を見ている間も接続は続きます。' : '招待リンクがなくても、公開の縁側に参加できます。');
+  label($('public-meta'), msg(currentPublic ? 'publicCurrent' : 'publicOpen'));
+  label(publicButton, msg(invite?.builtin && session ? 'back' : 'joinPublic'));
+  label($('picker-hint'), msg(session ? 'pickerConnected' : 'pickerDisconnected'));
   try {
     const entries = await listVerandas();
     if (current !== pickerRevision) return;
@@ -394,16 +423,15 @@ async function refreshPicker(focus) {
       const title = document.createElement('strong');
       title.dir = 'auto'; title.textContent = entry.label;
       const meta = document.createElement('small');
-      const role = selected && session && invite.hostSeed ? 'この端末がホスト'
-        : entry.owned ? 'ホスト鍵を保存済み' : '参加先';
-      meta.textContent = [selected && '現在の縁側', role, entry.unsaved && '未保存',
-        '招待制'].filter(Boolean).join(' · ');
+      const role = selected && session && invite.hostSeed ? msg('hosting')
+        : entry.owned ? msg('hostSaved') : msg('joined');
+      label(meta, parts(selected && msg('current'), role, entry.unsaved && msg('unsaved'), msg('private')));
       const actions = document.createElement('div');
       actions.className = 'actions';
-      for (const [action, text] of [['open', selected ? '戻る' : '開く'], ['rename', '名前を変更'], ['forget', '忘れる']]) {
+      for (const [action, text] of [['open', msg(selected ? 'back' : 'open')], ['rename', msg('rename')], ['forget', msg('forget')]]) {
         if (entry.unsaved && action !== 'open') continue;
         const button = document.createElement('button');
-        button.type = 'button'; button.dataset.action = action; button.textContent = text;
+        button.type = 'button'; button.dataset.action = action; label(button, text);
         button.onclick = () => { if (!pickerBusy && !pendingClose) pickerAction(entry, action); };
         actions.append(button);
         if (focus?.id === entry.id && focus.action === action) nextFocus = button;
@@ -414,7 +442,7 @@ async function refreshPicker(focus) {
     $('no-verandas').hidden = entries.length > 1;
     if (focus && document.activeElement === document.body) (nextFocus ?? (dialog.open ? $('close-picker') : publicButton)).focus();
   } catch {
-    if (current === pickerRevision) pickerError(storageError + ' 公開の縁側には保存せずに参加できます。');
+    if (current === pickerRevision) pickerError(msg('publicWithoutSaving', storageError));
   }
 }
 
@@ -423,14 +451,14 @@ async function pickerAction(entry, action) {
   if (action === 'open') return selected ? dismissPicker() : openLocal({id: entry.id});
   let alias;
   if (action === 'rename') {
-    alias = window.prompt('この端末での表示名（96バイト以内）', entry.label)?.trim();
+    alias = window.prompt(msg('aliasPrompt'), entry.label)?.trim();
     if (alias == null) return;
     if (!alias || utf8.encode(alias).length > 96 || /[\u0000-\u001f\u007f]/u.test(alias)) {
-      pickerError('表示名は制御文字を含まない1〜96バイトで入力してください。'); return;
+      pickerError(msg('invalidAlias')); return;
     }
   } else {
-    const warning = entry.owned ? 'この端末のホスト鍵が失われ、同じホストとして開き直せません。' : '';
-    if (!window.confirm(`「${entry.label}」を一覧から忘れますか？${warning} 保存済みの発言と現在の接続は消えません。`)) return;
+    const warning = entry.owned ? msg('loseHostKey') : '';
+    if (!window.confirm(msg('forgetConfirm', entry.label, warning))) return;
   }
   const current = ++pickerRevision;
   pickerBusy = true;
@@ -449,13 +477,13 @@ async function pickerAction(entry, action) {
 }
 
 function localInvite(module, record, id) {
-  const bad = '保存した縁側の情報が一致しません。一覧から忘れて、新しい招待を受け取ってください。';
-  if (!record || record.id !== id || typeof record.owned !== 'boolean' || record.invite?.kind !== 'lobby') throw new Error(bad);
+  const bad = msg('badRecord');
+  if (!record || record.id !== id || typeof record.owned !== 'boolean' || record.invite?.kind !== 'lobby') throw new UiError(bad);
   const checked = checkedInvite(module, record.invite);
-  if (checked.id !== id || (!record.owned && record.hostSeed !== null)) throw new Error(bad);
+  if (checked.id !== id || (!record.owned && record.hostSeed !== null)) throw new UiError(bad);
   if (record.owned) {
     try { module.validate_owned_lobby(checked.lobby, record.hostSeed); }
-    catch { throw new Error(bad); }
+    catch { throw new UiError(bad); }
   }
   return {...checked, label: record.label, hostSeed: record.hostSeed};
 }
@@ -465,7 +493,7 @@ async function openLocal({id, newName}) {
   const current = ++pickerRevision;
   pickerBusy = true;
   pickerError();
-  label($('picker-hint'), '縁側を確認しています…');
+  label($('picker-hint'), msg('checkingVeranda'));
   let release;
   try {
     const module = await loadRuntime();
@@ -477,18 +505,18 @@ async function openLocal({id, newName}) {
     } else if (id === publicVeranda.id) {
       source = {module, id, label: publicVeranda.label, builtin: true};
     } else {
-      const record = await getVeranda(id).catch(() => { throw new Error(storageError); });
+      const record = await getVeranda(id).catch(() => { throw new UiError(storageError); });
       if (current !== pickerRevision) return;
       source = localInvite(module, record, id);
     }
-    if (!navigator.onLine) throw new Error('ネットワークに接続していません。');
+    if (!navigator.onLine) throw new UiError(msg('noNetwork'));
     await closing;
     if (current !== pickerRevision) return;
-    if (closeFailed) throw new Error('前の接続の終了を確認できません。ページを再読み込みしてください。');
+    if (closeFailed) throw new UiError(msg('previousConnection'));
     if (source.hostSeed) release = await holdHostLock(source.route.peer);
     if (current !== pickerRevision || !confirmDisconnect()) return;
     if (newName) {
-      await saveOwned(source.id, newName, source.route, source.hostSeed).catch(() => { throw new Error(storageError); });
+      await saveOwned(source.id, newName, source.route, source.hostSeed).catch(() => { throw new UiError(storageError); });
       if (current !== pickerRevision) return;
     }
     if (!await dismissPicker(true)) return;
@@ -499,12 +527,12 @@ async function openLocal({id, newName}) {
     release = null; // The session now owns the preflight lock.
     $('show-picker').focus();
   } catch (e) {
-    if (current === pickerRevision) pickerError(e.message || '縁側を開けませんでした。');
+    if (current === pickerRevision) pickerError(diagnostic(e, msg('openFailed')));
   } finally {
     release?.();
     if (current === pickerRevision) {
       pickerBusy = false;
-      label($('picker-hint'), session ? '一覧を見ている間も接続は続きます。' : '招待リンクがなくても、公開の縁側に参加できます。');
+      label($('picker-hint'), msg(session ? 'pickerConnected' : 'pickerDisconnected'));
     }
   }
 }
@@ -520,16 +548,16 @@ function renderMessages(records) {
       node = document.createElement('li');
       node.dataset.id = m.id;
       const b = document.createElement('button');
-      b.type = 'button'; b.className = 'retract'; b.textContent = '取り消す';
+      b.type = 'button'; b.className = 'retract'; label(b, msg('withdraw'));
       const owner = session;
       b.onclick = () => { if (owner === session && node.isConnected) mutate(s => s.guest.retract(m.id)); };
       const text = document.createElement('p'); text.dir = 'auto';
       const author = document.createElement('small'); author.dir = 'auto';
-      const mine = document.createElement('span'); mine.className = 'mine'; mine.textContent = '自分';
+      const mine = document.createElement('span'); mine.className = 'mine'; label(mine, msg('mine'));
       node.append(author, mine, b, text);
     }
     nodes.delete(m.id);
-    label(node.children[0], m.author);
+    label(node.children[0], m.anonymous ? msg('anonymous') : m.author);
     node.children[1].hidden = !m.mine;
     node.children[2].hidden = !m.retractable;
     label(node.children[3], m.text);
@@ -557,20 +585,20 @@ function renderRooms(records) {
     nodes.delete(r.id);
     const b = row.firstElementChild;
     label(b.children[0], '#' + r.name);
-    label(b.children[1], (r.history ? '履歴あり · 同期は直近7日・最大200件' : 'その場だけ · 履歴なし') + (r.active ? ' · 最近活動あり' : ' · 最近の活動なし'));
+    label(b.children[1], parts(msg(r.history ? 'history' : 'live'), msg(r.active ? 'active' : 'inactive')));
     if (row !== next) list.insertBefore(row, next);
     next = row.nextElementSibling;
   }
   for (const row of nodes.values()) row.remove();
   $('no-rooms').hidden = !!records.length;
-  label($('no-rooms'), 'まだ部屋が見つかっていません。新しく作ることもできます。');
+  label($('no-rooms'), msg('emptyRooms'));
 }
 
 function holdHostLock(peer) {
-  if (!navigator.locks) throw new Error(lockError);
+  if (!navigator.locks) throw new UiError(lockError);
   return new Promise((resolve, reject) => {
     const done = navigator.locks.request(`engawa-host:${peer.toLowerCase()}`, {ifAvailable: true}, lock => {
-      if (!lock) throw new Error('この縁側は別のタブで開いています。そちらを閉じてから接続し直してください。');
+      if (!lock) throw new UiError(msg('hostInUse'));
       // stop() releases this only after the host has finished shutting down.
       return new Promise(finish => resolve(() => { finish(); return done; }));
     });
@@ -584,7 +612,7 @@ async function startSession(s, source, update) {
   if (source.builtin) return module.join_public(update, signal);
   if (!hostSeed) return s.mode === 'lobby' ? module.join_lobby(lobby, update, signal) : module.join(direct, update, signal);
   s.release ??= await holdHostLock(source.route.peer);
-  if (signal.aborted) throw new Error('接続を中止しました。');
+  if (signal.aborted) throw new UiError(msg('cancelled'));
   return module.host_lobby(lobby, hostSeed, update, signal);
 }
 
@@ -597,12 +625,12 @@ async function connect(mode, release) {
   const isLobby = mode === 'lobby';
   const s = {mode, room: null, rooms: [], controller: new AbortController(), connected: false, ready: false, busy: false, guest: null, start: null, release};
   session = s;
-  label($('status'), source.builtin ? '公開の縁側を開いて参加者を探しています…' : source.hostSeed ? 'この端末でロビーを開いています…' : isLobby ? 'ロビーに接続中 · 招待した人がこの縁側を開いている必要があります。' : '接続中 · 招待した人が部屋を開いているか確認してください。');
+  label($('status'), msg(source.builtin ? 'publicConnecting' : source.hostSeed ? 'hostConnecting' : isLobby ? 'verandaConnecting' : 'roomConnecting'));
   controls();
   try {
     await closing;
     if (session !== s) return;
-    if (closeFailed) throw new Error('前の接続の終了を確認できません。ページを再読み込みしてください。');
+    if (closeFailed) throw new UiError(msg('previousConnection'));
     s.start = startSession(s, source, data => {
       if (session !== s) return;
       const snapshot = JSON.parse(data);
@@ -614,7 +642,7 @@ async function connect(mode, release) {
         const mode = s.mode;
         stop();
         retryMode = mode;
-        label($('status'), snapshot.status);
+        label($('status'), diagnostic(snapshot.status, msg('offline')));
         controls();
         return;
       }
@@ -646,8 +674,8 @@ async function connect(mode, release) {
     if (session !== s) return;
     retryMode = mode;
     stop();
-    label($('status'), source.builtin ? '公開の縁側を開けませんでした。接続し直してください。' : source.hostSeed ? 'この端末でロビーを開けませんでした。' : isLobby ? 'ロビーに接続できませんでした。招待した人がオンラインか確認して、接続し直してください。' : '接続できませんでした。招待した人が部屋にいるか確認し、接続し直してください。');
-    error(String(e));
+    label($('status'), msg(source.builtin ? 'publicFailed' : source.hostSeed ? 'hostFailed' : isLobby ? 'verandaFailed' : 'roomFailed'));
+    error(diagnostic(e));
   }
 }
 
@@ -659,7 +687,7 @@ async function mutate(action, accepted, needsConnection = true) {
     await action(s);
     if (session === s && accepted) accepted();
   } catch (e) {
-    if (session === s) error(String(e));
+    if (session === s) error(diagnostic(e));
   } finally {
     if (session === s) { s.busy = false; controls(); }
   }
@@ -677,7 +705,7 @@ $('new-veranda').onsubmit = e => {
   e.preventDefault();
   const name = $('new-veranda-name').value.trim();
   if (!name || utf8.encode(name).length > 96) {
-    pickerError('縁側の名前は1〜96バイトで入力してください。'); return;
+    pickerError(msg('invalidVerandaName')); return;
   }
   if (!$('picker').hidden) openLocal({newName: name});
 };
@@ -690,7 +718,7 @@ $('save-veranda').onclick = async () => {
     if (session !== s) return;
     s.saved = true;
     source.forgotten = false;
-    label($('veranda-notice'), 'この端末の「自分の縁側」に保存しました。');
+    label($('veranda-notice'), msg('verandaSaved'));
   } catch {
     if (session === s) error(storageError);
   } finally {
@@ -736,7 +764,7 @@ $('rename-form').onsubmit = event => {
 };
 $('close-room').onclick = () => {
   const room = session?.currentRoom;
-  if (room && session.canManage && window.confirm(`「${room.name}」を閉じますか？ 元に戻せません。すでに届いた発言は削除されません。`)) {
+  if (room && session.canManage && window.confirm(msg('closeConfirm', room.name))) {
     mutate(s => s.guest.close_room(room.id), undefined, false);
   }
 };
@@ -750,11 +778,11 @@ $('share-veranda').onclick = async () => {
   $('manual-share').hidden = false;
   try {
     await navigator.clipboard.writeText(link);
-    if (session === s && $('share-link').value === link) label($('veranda-notice'), 'ロビーの招待リンクをコピーしました。信頼できる相手に渡してください。');
+    if (session === s && $('share-link').value === link) label($('veranda-notice'), msg('copied'));
   } catch {
     if (session !== s || $('share-link').value !== link) return;
     if (!dialog.open) { $('share-link').focus(); $('share-link').select(); }
-    label($('veranda-notice'), '下の招待リンクを長押しするか、選択してコピーしてください。');
+    label($('veranda-notice'), msg('manualCopy'));
   }
 };
 $('join').onclick = () => connect(invite?.direct ? 'direct' : 'lobby');

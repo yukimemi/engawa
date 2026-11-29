@@ -1,3 +1,5 @@
+use crate::tr;
+
 use anyhow::{Context, Result, anyhow, ensure};
 use ed25519_dalek::SigningKey;
 use js_sys::{Array, Uint8Array};
@@ -77,11 +79,53 @@ pub async fn revision(room: &str) -> Result<u64> {
 }
 
 pub(crate) fn storage_error(error: JsValue) -> anyhow::Error {
-    let message = js_sys::Reflect::get(&error, &"message".into())
-        .ok()
-        .and_then(|value| value.as_string())
-        .or_else(|| error.as_string())
-        .unwrap_or_else(|| "IndexedDB の操作に失敗しました".into());
+    let field = |name: &str| {
+        js_sys::Reflect::get(&error, &name.into())
+            .ok()
+            .and_then(|value| value.as_string())
+    };
+    let message = match field("engawaCode").or_else(|| field("name")).as_deref() {
+        Some("HistoryInUse") => tr(
+            "Another tab is using the history database",
+            "履歴データベースが別のタブで使用中です",
+        ),
+        Some("HistoryAborted") => tr(
+            "The storage transaction was interrupted",
+            "保存処理が中断されました",
+        ),
+        Some("InvalidHistory") => tr(
+            "The saved history settings are invalid",
+            "保存した履歴設定が不正です",
+        ),
+        Some("InvalidKey") => tr(
+            "The saved signing key is invalid",
+            "保存した署名鍵が不正です",
+        ),
+        Some("MissingManagement") => tr(
+            "Saved room management information is missing",
+            "保存した部屋の管理情報が失われました",
+        ),
+        Some("ManagementClock") => tr(
+            "Could not update room management information",
+            "部屋の管理情報を更新できません",
+        ),
+        Some("MissingRoomKey") => tr(
+            "The saved room signing key is missing",
+            "保存した部屋の署名鍵が見つかりません",
+        ),
+        Some("QuotaExceededError") => tr(
+            "Browser storage is full",
+            "ブラウザーの保存容量が不足しています",
+        ),
+        Some("SecurityError" | "NotAllowedError" | "InvalidStateError") => tr(
+            "Browser storage is unavailable. Check site data permissions.",
+            "ブラウザーの保存領域を利用できません。サイトデータ設定を確認してください",
+        ),
+        _ => tr(
+            "The IndexedDB operation failed",
+            "IndexedDB の操作に失敗しました",
+        ),
+    };
     anyhow!(message)
 }
 
@@ -90,7 +134,13 @@ fn history(outcome: &Outcome) -> Result<History> {
         days: i64::from(outcome.days()),
         posts: outcome.posts() as usize,
     };
-    ensure!(history.valid(), "保存した履歴設定が不正です");
+    ensure!(
+        history.valid(),
+        tr(
+            "The saved history settings are invalid",
+            "保存した履歴設定が不正です"
+        )
+    );
     Ok(history)
 }
 
@@ -101,7 +151,10 @@ pub async fn settings() -> Result<History> {
 pub async fn configure(history: History) -> Result<()> {
     ensure!(
         history.valid(),
-        "保存期間は7〜365日、件数は200〜5000件で指定してください"
+        tr(
+            "Choose 7–365 days and 200–5,000 posts",
+            "保存期間は7〜365日、件数は200〜5000件で指定してください"
+        )
     );
     set_history(
         history.days as u32,
@@ -115,7 +168,13 @@ pub async fn configure(history: History) -> Result<()> {
 pub async fn trip_key(veranda: &str) -> Result<SigningKey> {
     let bytes = load_trip_key(veranda).await.map_err(storage_error)?;
     let mut seed = [0; 32];
-    ensure!(bytes.length() == 32, "保存したトリップ鍵が不正です");
+    ensure!(
+        bytes.length() == 32,
+        tr(
+            "The saved trip key is invalid",
+            "保存したトリップ鍵が不正です"
+        )
+    );
     bytes.copy_to(&mut seed);
     Ok(SigningKey::from_bytes(&seed))
 }
@@ -127,7 +186,10 @@ fn floor(outcome: &Outcome, now: i64) -> Result<Option<Position>> {
     let (stamp, id): Position = serde_json::from_str(&json)?;
     ensure!(
         is_hex(&id, 64) && stamp <= now + SKEW,
-        "保存した履歴の境界が不正です"
+        tr(
+            "The saved history boundary is invalid",
+            "保存した履歴の境界が不正です"
+        )
     );
     Ok((stamp > now - WEEK).then_some((stamp, id)))
 }
@@ -138,7 +200,13 @@ pub async fn load(room: &str, now: i64) -> Result<Stored> {
     let oldest = now - history.age_ms();
     let bytes = outcome.key();
     let mut key = [0; 32];
-    ensure!(bytes.length() == 32, "保存した部屋の署名鍵が不正です");
+    ensure!(
+        bytes.length() == 32,
+        tr(
+            "The saved room signing key is invalid",
+            "保存した部屋の署名鍵が不正です"
+        )
+    );
     bytes.copy_to(&mut key);
     let floor = floor(&outcome, now)?;
     let rows = outcome.records();
@@ -175,10 +243,18 @@ pub async fn put(room: &str, record: &Record, now: i64) -> Result<Merge> {
     .await
     .map_err(storage_error)?;
     let withdrawal = if let Some(wire) = outcome.withdrawal() {
-        let saved: Record = serde_json::from_str(&wire).context("保存した取り消しが不正です")?;
+        let saved: Record = serde_json::from_str(&wire).with_context(|| {
+            tr(
+                "The saved withdrawal is invalid",
+                "保存した取り消しが不正です",
+            )
+        })?;
         ensure!(
             saved.dead() && saved.verified(room, now - WEEK, now) && saved.id(room) == id,
-            "保存した取り消しを検証できません"
+            tr(
+                "Could not verify the saved withdrawal",
+                "保存した取り消しを検証できません"
+            )
         );
         Some(saved)
     } else {
