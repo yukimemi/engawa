@@ -87,6 +87,8 @@ The desktop dashboard offers two links. **Invite to lobby** works even when the 
 
 An invitation shows the destination before it connects. A direct room invitation also shows the room name and history policy. Once inside, use the room-list control to leave just the room and stay on the veranda. Leaving a live-only room discards its in-memory conversation. Disconnecting from the veranda is a separate menu action.
 
+On a wide browser window (48rem or more), the lobby shows the room list alongside the conversation. Select another room or create one from the list; switching out of a live-only room asks for confirmation. On narrower screens, use **部屋一覧** to return to the list. Resizing does not leave the room or discard a draft. Direct room invitations retain the single-room view until you open the lobby.
+
 The phone runs its own iroh endpoint and signs its own posts; it never receives a native peer's local API token. Both link types carry a bootstrap endpoint and relay; private invitations also contain a veranda membership key. Keep the inviter online for a link's initial connection. The permanent public entry, unlike a link, can start with zero other participants and discover arrivals.
 
 Room listings come from signed gossip announcements, not a central directory. To reach a participant on another relay, the mobile lobby can use iroh's public address lookup for an endpoint ID and relay address. Room names, policies, and chat messages are not published to that lookup service.
