@@ -70,6 +70,7 @@ struct Joined {
     scope: String,
     sub: Subscription,
     transcript: Transcript,
+    snapshot_stale: bool,
 }
 
 impl Joined {
@@ -443,7 +444,7 @@ impl Session {
             archive: Option<crate::history::History>,
         }
         if let Some(r) = &mut self.room {
-            r.refresh_if_stale().await?;
+            r.snapshot_stale = r.refresh_if_stale().await.is_err();
         }
         let room = self.room.as_ref();
         let room_connected = room.is_some_and(|r| r.sub.rx.is_joined());
@@ -479,7 +480,14 @@ impl Session {
             _ => tr("Disconnected from the peer", "ピアとの接続が切れました"),
         };
         let snapshot = Snapshot {
-            status: self.notice.map_or(status, Notice::text),
+            status: if room.is_some_and(|r| r.snapshot_stale) {
+                tr(
+                    "Could not refresh room settings or history. Check site data permissions.",
+                    "部屋の設定または履歴を更新できません。サイトデータ設定を確認してください。",
+                )
+            } else {
+                self.notice.map_or(status, Notice::text)
+            },
             current_room: room.map(|r| r.transcript.room()),
             can_manage: self
                 .current()
@@ -608,6 +616,7 @@ impl Session {
             sub,
             transcript,
             scope,
+            snapshot_stale: false,
         });
         self.notice = None;
         self.announce().await?;
@@ -714,7 +723,10 @@ impl Session {
         for (i, bytes) in pages.into_iter().enumerate() {
             let r = self.room.as_mut().expect("active room");
             if i != 0 {
-                stale |= r.refresh_if_stale().await?;
+                match r.refresh_if_stale().await {
+                    Ok(refreshed) => stale |= refreshed,
+                    Err(_) => return Ok(true),
+                }
             }
             if stale {
                 if let Some(wire) = r.transcript.refresh_wire(bytes, now())? {
@@ -729,7 +741,9 @@ impl Session {
 
     async fn hello(&mut self) -> Result<()> {
         if let Some(r) = self.room.as_mut().filter(|r| r.transcript.retained()) {
-            r.refresh_if_stale().await?;
+            if r.refresh_if_stale().await.is_err() {
+                return Ok(());
+            }
             // Announce our inventory to a new neighbor even if its Hello is rate-limited.
             let pages = r.transcript.inventory(now())?;
             self.broadcast_pages(pages).await?;
@@ -1041,7 +1055,10 @@ impl Session {
                 let reloaded = if r.transcript.retained()
                     && matches!(packet, Packet::Hello | Packet::Need(_))
                 {
-                    r.refresh_if_stale().await?
+                    match r.refresh_if_stale().await {
+                        Ok(refreshed) => refreshed,
+                        Err(_) => return Ok(true),
+                    }
                 } else {
                     false
                 };
@@ -1064,7 +1081,10 @@ impl Session {
                         let refreshed = if record.dead() {
                             false
                         } else {
-                            r.transcript.refresh_rules(&r.scope).await?
+                            match r.transcript.refresh_rules(&r.scope).await {
+                                Ok(refreshed) => refreshed,
+                                Err(_) => return Ok(changed || !r.snapshot_stale),
+                            }
                         };
                         Ok(r.transcript.apply(record) || changed || refreshed)
                     }
@@ -1099,7 +1119,10 @@ impl Session {
             self.publish_batch().await?;
         }
         if let Some(r) = &mut self.room {
-            changed |= r.refresh_if_stale().await?;
+            changed |= match r.refresh_if_stale().await {
+                Ok(refreshed) => refreshed || r.snapshot_stale,
+                Err(_) => !r.snapshot_stale,
+            };
             changed |= r.transcript.expire(now());
             if !r.sub.rx.is_joined() {
                 let topic = r.sub.topic;

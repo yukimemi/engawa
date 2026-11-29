@@ -246,10 +246,14 @@ impl DispatchPolicy {
                 let Some((room, policy)) = &mut self.0 else {
                     return Ok(false);
                 };
+                let packet: Packet = serde_json::from_slice(bytes)?;
+                if matches!(&packet, Packet::Item(rec) if rec.dead()) {
+                    return Ok(true);
+                }
                 let tx = model.durable.unchecked_transaction()?;
                 policy.sync(&tx, room)?;
                 if !policy.rules.blocked_authors().is_empty() {
-                    match serde_json::from_slice(bytes)? {
+                    match packet {
                         Packet::Item(rec) => {
                             return Ok(rec.dead() || !policy.rules.is_blocked(&rec.author));
                         }

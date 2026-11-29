@@ -676,12 +676,18 @@ impl Model {
         // In a retained room, read policy and reserve quota under the same writer lock
         // as the body. For a live room hold the durable policy snapshot until the RAM
         // transaction finishes; no live body or rate metadata reaches the profile file.
-        let policy_tx = self.durable.transaction_with_behavior(if j.room.history {
-            rusqlite::TransactionBehavior::Immediate
-        } else {
-            rusqlite::TransactionBehavior::Deferred
-        })?;
-        policy::sync(&policy_tx, j, &mut self.watchers)?;
+        let policy_tx = (j.room.history || !rec.dead())
+            .then(|| {
+                self.durable.transaction_with_behavior(if j.room.history {
+                    rusqlite::TransactionBehavior::Immediate
+                } else {
+                    rusqlite::TransactionBehavior::Deferred
+                })
+            })
+            .transpose()?;
+        if let Some(tx) = &policy_tx {
+            policy::sync(tx, j, &mut self.watchers)?;
+        }
         if !rec.dead() && j.policy.rules.is_blocked(&rec.author) {
             return Ok(Admission::Blocked);
         }
@@ -695,7 +701,10 @@ impl Model {
         let live_tx = (!j.room.history)
             .then(|| self.volatile.transaction())
             .transpose()?;
-        let tx: &Connection = live_tx.as_deref().unwrap_or(&policy_tx);
+        let tx: &Connection = live_tx
+            .as_deref()
+            .or(policy_tx.as_deref())
+            .expect("record transaction");
         if !rec.dead() {
             let admission = policy::charge(tx, room, &id, &rec)?;
             if !matches!(admission, Admission::Accepted) {
@@ -734,7 +743,9 @@ impl Model {
         if let Some(tx) = live_tx {
             tx.commit()?;
         }
-        policy_tx.commit()?;
+        if let Some(tx) = policy_tx {
+            tx.commit()?;
+        }
         if !retained {
             return Ok(Admission::Accepted);
         }
