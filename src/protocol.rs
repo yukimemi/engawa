@@ -156,6 +156,22 @@ pub(crate) fn is_hex(s: &str, len: usize) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+pub(crate) const TRIP_ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
+
+/// First 80 fingerprint bits as unpadded lowercase RFC 4648 Base32.
+pub(crate) fn trip_mark(public_key_hex: &[u8]) -> [u8; 16] {
+    let hash = digest("engawa/v1/trip-fingerprint", &[public_key_hex]);
+    let mut mark = [0; 16];
+    let (chunks, _) = hash.as_bytes()[..10].as_chunks::<5>();
+    for (&[a, b, c, d, e], out) in chunks.iter().zip(mark.as_chunks_mut::<8>().0) {
+        let bits = u64::from_be_bytes([0, 0, 0, a, b, c, d, e]);
+        for (i, ch) in out.iter_mut().enumerate() {
+            *ch = TRIP_ALPHABET[((bits >> (35 - 5 * i)) & 31) as usize];
+        }
+    }
+    mark
+}
+
 /// The printable recovery code belongs to the user; only a veranda-derived key signs posts.
 pub(crate) struct PortableTrip([u8; 32]);
 
@@ -557,8 +573,12 @@ impl Record {
         Some(match &identity.trip {
             None => identity.name.clone(),
             Some(trip) => {
-                let hash = digest("engawa/v1/trip-fingerprint", &[trip.key.as_bytes()]).to_hex();
-                format!("{} ◆{}", identity.name, &hash.as_str()[..16])
+                let mark = trip_mark(trip.key.as_bytes());
+                format!(
+                    "{} ◆{}",
+                    identity.name,
+                    str::from_utf8(&mark).expect("Base32 is ASCII")
+                )
             }
         })
     }
@@ -769,10 +789,10 @@ mod tests {
         let trip = PortableTrip::parse(code)?;
         assert_eq!(trip.phrase(), code);
         for (scope, expected) in [
-            (Scope::Public, "fixture ◆91caedaacd735807"),
+            (Scope::Public, "fixture ◆shfo3kwnonmaoxy2"),
             (
                 Scope::from_key_hex(&"ab".repeat(32))?,
-                "fixture ◆144ffef70516e3df",
+                "fixture ◆crh755yfc3r56rne",
             ),
         ] {
             let room_key = SigningKey::from_bytes(&[42; 32]);
@@ -797,7 +817,9 @@ mod tests {
         assert!(c.verified("a", 0, 10));
         assert!(plain.verified("a", 0, 10));
         let label = a.display_author().unwrap();
-        assert!(is_hex(label.strip_prefix("ゆき ◆").unwrap(), 16));
+        let mark = label.strip_prefix("ゆき ◆").unwrap();
+        assert_eq!(mark.len(), 16);
+        assert!(mark.bytes().all(|b| TRIP_ALPHABET.contains(&b)));
         assert_eq!(b.display_author().as_ref(), Some(&label));
         assert_ne!(c.display_author().as_ref(), Some(&label));
         assert_eq!(plain.display_author().as_deref(), Some("ゆき"));

@@ -617,7 +617,11 @@ fn identity_posts_display_for_peers_and_only_trip_creates_a_key() -> Result<()> 
                 .unwrap()
                 .strip_prefix("ゆき ◆")
                 .unwrap();
-            assert!(is_hex(tag, 16));
+            assert_eq!(tag.len(), 16);
+            assert!(
+                tag.bytes()
+                    .all(|b| crate::protocol::TRIP_ALPHABET.contains(&b))
+            );
         } else {
             assert_eq!(post["author"], expected);
         }

@@ -82,6 +82,14 @@ On the phone, open the name settings in a room, save a handle with the trip mark
 
 Treat the code like a password: anyone who has it can impersonate the mark. Never post it, put it in a URL or command argument, or check it into version control. It does **not** copy message history, room ownership, moderation rules, or the right to withdraw another device's posts. There is no remote revocation.
 
+**Find a memorable mark.** All clients display the fingerprint as 16 lowercase Base32 characters (`a`–`z`, `2`–`7`). To find three new keys whose mark contains `yuki` anywhere:
+
+```sh
+engawa --veranda public trip find yuki --count 3 --out-dir ./private-trips
+```
+
+The search runs locally without joining a room. Each hit prints its public ◆ and saves a private `<mark>.trip` recovery file; it never selects an identity for you or overwrites an existing file. Point `trip_file` at the candidate you want. For a private veranda use `--veranda private --config <its-config.toml>`: a match in one veranda will generally not match in another. Longer patterns take exponentially more work. Stop with Ctrl-C or set `--max-attempts N`; already saved candidates remain usable. Compare the whole mark, not just the chosen word.
+
 **Desktop upgrade and downgrade (v0.6.0):** Stop all older Engawa processes, including editor sessions, and back up the profile directory before upgrading. v0.6.0 can read existing anonymous history, but once a named post is sent or received in a retained room, v0.5.0 cannot read that room's history database records and may fail to enter or refresh the entire room, including anonymous posts. Even a client with no `[identity]` configured can save named posts from other peers. Do not share a data directory between v0.6.0 and older desktop versions, across either public or private verandas. To downgrade, stop v0.6.0 and use a separate data directory or restore the pre-upgrade backup into a separate directory; also remove `[identity]` from the older client's configuration. Keep the upgraded profile intact for use with v0.6.0 or later. Anonymous wire compatibility does not imply shared-storage compatibility.
 
 ### Your own veranda

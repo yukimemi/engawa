@@ -9,6 +9,7 @@ mod protocol;
 mod public_lobby;
 mod rendezvous;
 mod scope;
+mod trip_search;
 
 use std::{
     collections::VecDeque,
@@ -105,10 +106,12 @@ enum TripCommand {
         #[arg(long)]
         out: PathBuf,
     },
+    /// Find new local trip identities whose displayed mark contains a substring.
+    Find(trip_search::Find),
 }
 
-fn generate_trip_file(path: &std::path::Path) -> Result<()> {
-    let mut phrase = protocol::PortableTrip::generate()?.phrase();
+fn write_trip_file(path: &std::path::Path, trip: &protocol::PortableTrip) -> Result<()> {
+    let mut phrase = trip.phrase();
     phrase.push('\n');
     config::private_file::write(path, &phrase)
 }
@@ -414,7 +417,7 @@ async fn main() -> Result<()> {
         command: TripCommand::New { out },
     }) = cli.command
     {
-        return generate_trip_file(&out);
+        return write_trip_file(&out, &protocol::PortableTrip::generate()?);
     }
     if let Some(Command::Veranda {
         command: VerandaCommand::New { name, out },
@@ -453,6 +456,19 @@ async fn main() -> Result<()> {
         ),
         None => {}
     }
+    let (scope, veranda_name) = match config.veranda {
+        Some(veranda) => {
+            let (scope, name) = veranda.into_scope()?;
+            (scope, Some(name))
+        }
+        None => (scope::Scope::Public, None),
+    };
+    if let Some(Command::Trip {
+        command: TripCommand::Find(find),
+    }) = cli.command
+    {
+        return find.run(&scope, std::io::stdout().lock());
+    }
     let invite_base = match std::env::var("ENGAWA_INVITE_BASE") {
         Ok(value) => invite_base(&value)?,
         Err(std::env::VarError::NotPresent) => invite_base(&config.invite_base)?,
@@ -475,13 +491,6 @@ async fn main() -> Result<()> {
         .or(config.data_dir)
         .or_else(|| dirs::data_local_dir().map(|p| p.join("engawa")))
         .context("no profile directory; specify --data-dir")?;
-    let (scope, veranda_name) = match config.veranda {
-        Some(veranda) => {
-            let (scope, name) = veranda.into_scope()?;
-            (scope, Some(name))
-        }
-        None => (scope::Scope::Public, None),
-    };
     let identity = config.identity.map(|i| i.resolve(&scope)).transpose()?;
     let (dir, session) = if matches!(cli.command, Some(Command::Peer | Command::Chat(_))) {
         let chat_dir = dir.join("cli");
@@ -619,10 +628,11 @@ mod tests {
         assert!(Cli::try_parse_from(["engawa", "trip", "new"]).is_err());
         let tmp = tempfile::tempdir()?;
         let path = tmp.path().join("portable.trip");
-        generate_trip_file(&path)?;
+        let trip = protocol::PortableTrip::generate()?;
+        write_trip_file(&path, &trip)?;
         let text = std::fs::read_to_string(&path)?;
         assert!(protocol::PortableTrip::parse(&text).is_ok());
-        assert!(generate_trip_file(&path).is_err());
+        assert!(write_trip_file(&path, &trip).is_err());
         assert!(std::fs::read_to_string(&path)? == text);
         #[cfg(unix)]
         {
@@ -630,7 +640,7 @@ mod tests {
             assert_eq!(std::fs::metadata(&path)?.permissions().mode() & 0o077, 0);
             let link = tmp.path().join("symlink");
             symlink(&path, &link)?;
-            assert!(generate_trip_file(&link).is_err());
+            assert!(write_trip_file(&link, &trip).is_err());
             assert!(std::fs::read_to_string(path)? == text);
         }
         Ok(())

@@ -412,7 +412,7 @@ def smoke(binary, relay, base=None, private=False, *, portable=False, check_pref
         expect(remote.locator('.retract')).to_be_hidden()
         expect(remote.locator('small')).to_have_text('名無しさん')
         native = guest.locator('#messages li').filter(has_text='Before the phone joined').locator('small')
-        trip = re.compile(r'^ゆき ◆[0-9a-f]{16}$')
+        trip = re.compile(r'^ゆき ◆[a-z2-7]{16}$')
         expect(native).to_have_text(trip)
         native_label = native.inner_text()
         guest.locator('#identity-settings > summary').click()
