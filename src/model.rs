@@ -671,8 +671,14 @@ impl Model {
             return Ok(());
         }
         let mut floor: Option<(i64, String)> = None;
+        let mut retained = true;
         if !rec.dead() {
             trim_posts(&tx, room, limit)?;
+            retained = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM records WHERE room=?1 AND id=?2)",
+                params![room, id],
+                |r| r.get(0),
+            )?;
         } else if !j.room.history {
             floor = tx.query_row("SELECT stamp,id FROM records WHERE room=?1 AND dead=1 ORDER BY stamp DESC,id DESC LIMIT 1 OFFSET ?2", params![room, POSTS as i64], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
             if let Some((stamp, ref id)) = floor {
@@ -683,6 +689,9 @@ impl Model {
             }
         }
         tx.commit()?;
+        if !retained {
+            return Ok(());
+        }
         if floor.is_some() {
             let live = self.live_rooms.back_mut().expect("current live room");
             live.floor = live.floor.take().max(floor);
