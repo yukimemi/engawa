@@ -9,24 +9,27 @@ function storageFailure(code) {
 function connect() {
   if (connection) return connection;
   const opening = new Promise((resolve, reject) => {
-    const request = indexedDB.open('engawa-guest-history', 1);
+    const request = indexedDB.open('engawa-guest-history', 2);
     let blocked = false;
     request.onblocked = () => {
       blocked = true;
       reject(storageFailure('HistoryInUse'));
     };
     request.onerror = () => reject(request.error);
-    request.onupgradeneeded = () => {
+    request.onupgradeneeded = event => {
       if (blocked) {
         request.transaction.abort();
         return;
       }
       const db = request.result;
-      db.createObjectStore('keys');
-      db.createObjectStore('floors', { keyPath: 'room' }).createIndex('stamp', 'stamp');
-      const records = db.createObjectStore('records', { keyPath: ['room', 'id'] });
-      records.createIndex('stamp', 'stamp');
-      records.createIndex('rank', ['room', 'dead', 'stamp', 'id']);
+      if (event.oldVersion < 1) {
+        db.createObjectStore('keys');
+        db.createObjectStore('floors', { keyPath: 'room' }).createIndex('stamp', 'stamp');
+        const records = db.createObjectStore('records', { keyPath: ['room', 'id'] });
+        records.createIndex('stamp', 'stamp');
+        records.createIndex('rank', ['room', 'dead', 'stamp', 'id']);
+      }
+      db.createObjectStore('budget').createIndex('through', 'through');
     };
     request.onsuccess = () => {
       const db = request.result;
@@ -103,7 +106,9 @@ function sweep(tx, on, now, policy, work) {
   const floors = tx.objectStore('floors');
   erase(records.index('stamp'), IDBKeyRange.upperBound(now - day * policy.days), on, () => {
     erase(floors.index('stamp'), IDBKeyRange.upperBound(now - 7 * day), on, () => {
-      work(tx.objectStore('keys'), records, floors);
+      sweepBudget(tx, on, now, () => {
+        work(tx.objectStore('keys'), records, floors);
+      });
     });
   });
 }
@@ -115,12 +120,38 @@ function readRevision(keys, room, on, next) {
   on(keys.get(key), value => next(value ?? 0, key));
 }
 
-export function roomRevision(room) {
-  return transaction(['keys'], (tx, on, finish) => readRevision(tx.objectStore('keys'), room, on, finish), 'readonly');
+const ruleKey = (scope, room) => ['moderation', scope, room];
+
+export function roomState(scope, room, since, history) {
+  return transaction(['keys'], (tx, on, finish) => {
+    const keys = tx.objectStore('keys');
+    on(keys.get(ruleKey(scope, room)), row => {
+      const patch = (row?.version ?? 0) === since ? null : JSON.stringify(row ?? {version: 0, rules: {muted: [], blocked: [], words: []}});
+      if (history) readRevision(keys, room, on, revision => finish({revision, patch}));
+      else finish({revision: 0, patch});
+    });
+  }, 'readonly');
+}
+
+export async function setRules(scope, room, expected, json) {
+  const saved = await transaction(['keys'], (tx, on, finish) => {
+    const keys = tx.objectStore('keys'), key = ruleKey(scope, room);
+    on(keys.get(key), row => {
+      if ((row?.version ?? 0) !== expected) return finish(false);
+      keys.put({version: expected + 1, rules: JSON.parse(json)}, key);
+      finish(true);
+    });
+  });
+  // Only an invalidation signal, never rule values. IDB is authoritative even if
+  // another tab misses the event (suspension or unavailable localStorage).
+  if (saved) {
+    try { localStorage.setItem('engawa.moderation', crypto.randomUUID()); } catch {}
+  }
+  return saved;
 }
 
 function historyTransaction(room, now, work) {
-  return transaction(['keys', 'records', 'floors'], (tx, on, finish) => {
+  return transaction(['keys', 'records', 'floors', 'budget'], (tx, on, finish) => {
     readPolicy(tx.objectStore('keys'), on, policy => sweep(tx, on, now, policy, (keys, records, floors) => {
       readRevision(keys, room, on, (base, key) => {
         work(keys, records, floors, on, (value, modified = false) => {
@@ -232,7 +263,9 @@ export function loadRoom(room, now) {
     getOrCreateKey(keys, room, on, key => {
       on(floors.get(room), floor => {
         pruneWithdrawals(records, room, on, now, policy, () => on(records.getAll(prefix([room])), rows => {
-          finish({ key, floor: encodeFloor(floor), records: rows.map(row => row.wire) });
+          on(keys.get(['budget-ready', room]), ready => {
+            finish({key, floor: encodeFloor(floor), records: rows.map(row => row.wire), seedBudget: !ready});
+          });
         }));
       });
     });
@@ -266,7 +299,7 @@ function trim(records, floors, on, room, dead, limit, done) {
 
 export function setHistory(days, posts, now) {
   const policy = {days, posts}; // Validated by the Rust entry point.
-  return transaction(['keys', 'records', 'floors'], (tx, on, finish) => {
+  return transaction(['keys', 'records', 'floors', 'budget'], (tx, on, finish) => {
     tx.objectStore('keys').put(policy, policyKey);
     sweep(tx, on, now, policy, (keys, records, floors) => {
       // Room signing keys are strings; metadata, revisions and trip keys are arrays.
@@ -283,7 +316,98 @@ export function setHistory(days, posts, now) {
   });
 }
 
-export function putRecord(room, id, stamp, withdrawn, wire, now) {
+const totalKey = ['budget-size'];
+const roomSizeKey = room => ['budget-size', room];
+
+function sweepBudget(tx, on, now, next) {
+  const store = tx.objectStore('budget'), keys = tx.objectStore('keys');
+  const expired = new Map();
+  let total = 0;
+  on(store.index('through').openKeyCursor(IDBKeyRange.upperBound(now - 7 * day)), cursor => {
+    if (cursor) {
+      const [room] = cursor.primaryKey;
+      expired.set(room, (expired.get(room) ?? 0) + 1);
+      total++;
+      store.delete(cursor.primaryKey);
+      return cursor.continue();
+    }
+    const subtract = (key, n) => on(keys.get(key), count => {
+      if (count > n) keys.put(count - n, key);
+      else keys.delete(key);
+    });
+    if (!total) return next();
+    for (const [room, count] of expired) subtract(roomSizeKey(room), count);
+    // Run subsequent reads only after the updated counts have been queued.
+    on(keys.get(totalKey), count => { keys.put(count - total, totalKey); next(); });
+  });
+}
+
+// Budget marks are IDs only. They survive withdrawal and history trimming.
+// Only cryptographically verified legacy bodies, supplied by Rust, seed the ledger.
+export function seedBudget(room, json, longMs, capacity) {
+  return transaction(['keys', 'budget'], (tx, on, finish) => {
+    const keys = tx.objectStore('keys'), marker = ['budget-ready', room];
+    on(keys.get(marker), ready => {
+      if (ready) return finish();
+      const rows = JSON.parse(json);
+      on(keys.get(totalKey), value => {
+        const total = value ?? 0, budget = tx.objectStore('budget');
+        if (total + rows.length <= capacity) {
+          for (const [long, author, short, id] of rows) {
+            budget.add({through: (long + 1) * longMs}, [room, long, author, short, id]);
+          }
+          if (rows.length) {
+            keys.put(rows.length, roomSizeKey(room));
+            keys.put(total + rows.length, totalKey);
+          }
+        } else {
+          // Preserve the legacy archive without reopening any bucket whose marks
+          // could not fit. Later signed buckets remain available.
+          keys.put(Math.max(...rows.map(row => row[0])), ['legacy-budget-floor', room]);
+        }
+        keys.put(true, marker);
+        finish();
+      });
+    });
+  });
+}
+
+function admit(keys, on, room, author, id, stamp, policy, done) {
+  const budget = keys.transaction.objectStore('budget');
+  const [shortMs, longMs, shortLimit, longLimit, roomLimit, profileLimit] = policy;
+  const long = Math.floor(stamp / longMs);
+  const group = [room, long, author], burst = [...group, Math.floor(stamp / shortMs)];
+  const mark = [...burst, id], sizeKey = roomSizeKey(room);
+  on(budget.getKey(mark), existing => {
+    if (existing !== undefined) return done('duplicate');
+    on(keys.get(['legacy-budget-floor', room]), floor => {
+      if (long <= floor) return done('profile-full');
+      on(budget.count(prefix(burst)), shortCount => {
+        if (shortCount >= shortLimit) return done('rate');
+        on(budget.count(prefix(group)), longCount => {
+          if (longCount >= longLimit) return done('rate');
+          on(keys.get(sizeKey), n => {
+            const inRoom = n ?? 0;
+            if (inRoom >= roomLimit) return done('room-full');
+            on(keys.get(totalKey), size => {
+              const total = size ?? 0;
+              if (total >= profileLimit) return done('profile-full');
+              done(() => {
+                budget.add({through: (long + 1) * longMs}, mark);
+                keys.put(inRoom + 1, sizeKey);
+                keys.put(total + 1, totalKey);
+              });
+            });
+          });
+        });
+      });
+    });
+  });
+}
+
+export function putRecord(scope, room, id, wire, withdrawn, now, limits) {
+  const policyLimits = Array.from(limits); // The WASM slice is borrowed only during this call.
+  const {author, stamp} = JSON.parse(wire);
   return historyTransaction(room, now, (keys, records, floors, on, finish, policy) => {
     on(keys.getKey(room), key => {
       if (key === undefined) throw storageFailure('MissingRoomKey');
@@ -300,17 +424,30 @@ export function putRecord(room, id, stamp, withdrawn, wire, now) {
             if (relative === 0 || (!previous && relative < 0)) return result(floor, false);
           }
           if (previous?.dead && !withdrawn) return result(floor, false, previous.wire);
-          const dead = Number(withdrawn); // Booleans are not IndexedDB keys.
-          if (previous?.dead === dead && previous.stamp === stamp && previous.wire === wire) {
-            return result(floor, true);
-          }
-          records.put({ room, id, stamp, dead, wire });
-          modified = true;
-          if (previous?.dead === dead) return result(floor, true);
-          trim(records, floors, on, room, dead, policy.posts, cutoff => {
-            const kept = !cutoff || indexedDB.cmp([stamp, id], [cutoff.stamp, cutoff.id]) > 0;
-            const advanced = dead && cutoff && (!floor || indexedDB.cmp([cutoff.stamp, cutoff.id], [floor.stamp, floor.id]) > 0);
-            result(advanced ? cutoff : floor, kept);
+          const store = mark => {
+            const dead = Number(withdrawn); // Booleans are not IndexedDB keys.
+            if (previous?.dead === dead && previous.stamp === stamp && previous.wire === wire) {
+              return result(floor, true);
+            }
+            records.put({ room, id, stamp, dead, wire });
+            modified = true;
+            if (previous?.dead === dead) return result(floor, true);
+            trim(records, floors, on, room, dead, policy.posts, cutoff => {
+              const kept = !cutoff || indexedDB.cmp([stamp, id], [cutoff.stamp, cutoff.id]) > 0;
+              if (kept) mark?.();
+              const advanced = dead && cutoff && (!floor || indexedDB.cmp([cutoff.stamp, cutoff.id], [floor.stamp, floor.id]) > 0);
+              result(advanced ? cutoff : floor, kept);
+            });
+          };
+          if (withdrawn) return store();
+          on(keys.get(ruleKey(scope, room)), row => {
+            const reject = reason => finish({floor: encodeFloor(floor), kept: false, reason});
+            if (row?.rules.blocked.includes(author)) return reject('blocked');
+            if (previous) return store();
+            admit(keys, on, room, author, id, stamp, policyLimits, mark => {
+              if (mark === 'duplicate') return result(floor, false);
+              if (typeof mark === 'string') reject(mark); else store(mark);
+            });
           });
         });
       });

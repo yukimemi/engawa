@@ -1,13 +1,19 @@
 use crate::tr;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
+    rc::Rc,
+};
 
 use anyhow::{Context, Result, ensure};
 use ed25519_dalek::SigningKey;
 use serde::{Serialize, Serializer};
 
 use crate::history::History;
+use crate::moderation::{buckets, has_capacity};
 use crate::protocol::{Body, PAGE, POSTS, Packet, Record, Room, SKEW, WEEK, is_hex};
+use crate::storage::{Rejection, RoomRules};
 
 struct Entry {
     packet: Packet,
@@ -25,6 +31,92 @@ impl Entry {
 
 type Position = (i64, String);
 
+// One live ledger per session, independent of the smaller transcript cache.
+// Leaving, withdrawing, and evicting a transcript do not reset its sender's quota.
+type AuthorMarks = BTreeMap<String, Vec<(i64, String)>>;
+
+pub type SharedBudget = Rc<RefCell<LiveBudget>>;
+
+#[derive(Default)]
+pub struct LiveBudget {
+    windows: BTreeMap<i64, BTreeMap<String, AuthorMarks>>,
+    rooms: BTreeMap<String, usize>,
+    count: usize,
+}
+
+impl LiveBudget {
+    fn check(&self, room: &str, author: &str, stamp: i64) -> Result<(), Rejection> {
+        let (short, long) = buckets(stamp);
+        if let Some(marks) = self
+            .windows
+            .get(&long)
+            .and_then(|rooms| rooms.get(room))
+            .and_then(|authors| authors.get(author))
+            && !has_capacity(
+                marks.iter().filter(|(s, _)| *s == short).count(),
+                marks.len(),
+            )
+        {
+            return Err(Rejection::Rate);
+        }
+        if self.rooms.get(room).copied().unwrap_or(0) >= crate::storage::ROOM_MARKS {
+            return Err(Rejection::RoomFull);
+        }
+        if self.count >= crate::storage::PROFILE_MARKS {
+            return Err(Rejection::ProfileFull);
+        }
+        Ok(())
+    }
+
+    fn admit(&mut self, room: &str, author: &str, stamp: i64, id: &str) -> bool {
+        let (short, long) = buckets(stamp);
+        if self
+            .windows
+            .get(&long)
+            .and_then(|rooms| rooms.get(room))
+            .and_then(|authors| authors.get(author))
+            .is_some_and(|marks| marks.iter().any(|(_, old)| old == id))
+        {
+            return false;
+        }
+        if self.check(room, author, stamp).is_err() {
+            return false;
+        }
+        let rooms = self.windows.entry(long).or_default();
+        slot(slot(rooms, room), author).push((short, id.into()));
+        *slot(&mut self.rooms, room) += 1;
+        self.count += 1;
+        true
+    }
+
+    fn expire(&mut self, now: i64) {
+        let oldest = buckets(now - WEEK).1;
+        while self
+            .windows
+            .first_key_value()
+            .is_some_and(|(window, _)| *window < oldest)
+        {
+            let (_, rooms) = self.windows.pop_first().expect("nonempty budget");
+            for (room, authors) in rooms {
+                let expired = authors.values().map(Vec::len).sum::<usize>();
+                self.count -= expired;
+                let n = self.rooms.get_mut(&room).expect("counted admissions");
+                *n -= expired;
+                if *n == 0 {
+                    self.rooms.remove(&room);
+                }
+            }
+        }
+    }
+}
+
+fn slot<'a, V: Default>(map: &'a mut BTreeMap<String, V>, key: &str) -> &'a mut V {
+    if !map.contains_key(key) {
+        map.insert(key.into(), V::default());
+    }
+    map.get_mut(key).expect("inserted")
+}
+
 pub enum Incoming {
     Verified(Record),
     Replies(Vec<Vec<u8>>),
@@ -37,6 +129,8 @@ pub struct Transcript {
     since: i64,
     history: History,
     pub revision: u64,
+    pub moderation: RoomRules,
+    pub budget: Option<SharedBudget>,
     clock: i64,
     entries: BTreeMap<String, Entry>,
     posts: BTreeSet<Position>,
@@ -55,6 +149,8 @@ impl Transcript {
             since,
             history: History::default(),
             revision: 0,
+            moderation: RoomRules::default(),
+            budget: None,
             clock: since,
             entries: BTreeMap::new(),
             posts: BTreeSet::new(),
@@ -99,6 +195,22 @@ impl Transcript {
         &self.room
     }
 
+    pub async fn refresh_rules(&mut self, scope: &str) -> Result<bool> {
+        Ok(self.moderation.sync(scope, &self.room.id, false).await?.1)
+    }
+
+    pub async fn sync_state(&mut self, scope: &str) -> Result<(u64, bool)> {
+        self.moderation
+            .sync(scope, &self.room.id, self.room.history)
+            .await
+    }
+
+    pub async fn change_rules(&mut self, scope: &str, action: &str, value: &str) -> Result<()> {
+        self.moderation
+            .change(scope, &self.room.id, action, value)
+            .await
+    }
+
     pub fn history(&self) -> History {
         self.history
     }
@@ -125,6 +237,16 @@ impl Transcript {
         handle: Option<&str>,
         trip: Option<&SigningKey>,
     ) -> Result<Packet> {
+        ensure!(
+            !self.moderation.rules.is_blocked(&self.author),
+            Rejection::Blocked.message()
+        );
+        if let Some(budget) = &self.budget {
+            budget
+                .borrow()
+                .check(&self.room.id, &self.author, now)
+                .map_err(|reason| anyhow::anyhow!(reason.message()))?;
+        }
         let record = match handle {
             Some(name) => Record::named(&self.key, &self.room.id, now, text, name, trip)?,
             None => Record::new(&self.key, &self.room.id, now, text)?,
@@ -175,8 +297,26 @@ impl Transcript {
     }
 
     pub fn apply(&mut self, record: Record) -> bool {
-        self.above_floor_id(&record)
-            .is_some_and(|id| self.insert(id, record))
+        let Some(id) = self.above_floor_id(&record) else {
+            return false;
+        };
+        if !record.dead()
+            && (self.moderation.rules.is_blocked(&record.author)
+                || self.entries.contains_key(&id)
+                || (self.posts.len() >= self.history.posts
+                    && self
+                        .posts
+                        .first()
+                        .is_some_and(|(s, key)| (record.stamp, &id) <= (*s, key)))
+                || !self
+                    .budget
+                    .get_or_insert_with(Default::default)
+                    .borrow_mut()
+                    .admit(&self.room.id, &record.author, record.stamp, &id))
+        {
+            return false;
+        }
+        self.insert(id, record)
     }
 
     pub fn committed(
@@ -247,6 +387,9 @@ impl Transcript {
     }
 
     pub fn expire(&mut self, now: i64) -> bool {
+        if let Some(budget) = &self.budget {
+            budget.borrow_mut().expire(now);
+        }
         let before = self.posts.len();
         let old_clock = std::mem::replace(&mut self.clock, now);
         for (positions, age) in [
@@ -283,6 +426,25 @@ impl Transcript {
         }
     }
 
+    fn shareable(
+        &self,
+        id: &str,
+        dead: bool,
+        cutoff: Option<&Position>,
+        now: i64,
+    ) -> Option<&Entry> {
+        let entry = self.entries.get(id)?;
+        let record = entry.record();
+        let eligible = record.stamp > now - WEEK
+            && record.stamp <= now + SKEW
+            && (record.dead()
+                || (!dead
+                    && !self.moderation.rules.is_blocked(&record.author)
+                    && cutoff
+                        .is_none_or(|(stamp, key)| (record.stamp, id) >= (*stamp, key.as_str()))));
+        eligible.then_some(entry)
+    }
+
     fn reply(
         &self,
         id: &str,
@@ -290,17 +452,32 @@ impl Transcript {
         cutoff: Option<&Position>,
         now: i64,
     ) -> Result<Option<Vec<u8>>> {
-        let Some(entry) = self.entries.get(id) else {
-            return Ok(None);
-        };
-        let record = entry.record();
-        let eligible = record.stamp > now - WEEK
-            && record.stamp <= now + SKEW
-            && (record.dead()
-                || (!dead
-                    && cutoff
-                        .is_none_or(|(stamp, key)| (record.stamp, id) >= (*stamp, key.as_str()))));
-        eligible.then(|| entry.packet.encode()).transpose()
+        self.shareable(id, dead, cutoff, now)
+            .map(|entry| entry.packet.encode())
+            .transpose()
+    }
+
+    // A previously assembled response can outlive the rule or history snapshot
+    // used to assemble it. Recheck it without dropping unrelated withdrawals.
+    pub fn refresh_wire(&self, wire: Vec<u8>, now: i64) -> Result<Option<Vec<u8>>> {
+        let cutoff = self.post_cutoff(now);
+        match serde_json::from_slice(&wire)? {
+            Packet::Item(r) => self.reply(&r.id(&self.room.id), r.dead(), cutoff, now),
+            Packet::Offer(mut page) => {
+                page.retain_mut(|(id, dead)| {
+                    if let Some(entry) = self.shareable(id, *dead, cutoff, now) {
+                        *dead = entry.record().dead();
+                        true
+                    } else {
+                        false
+                    }
+                });
+                (!page.is_empty())
+                    .then(|| Packet::Offer(page).encode())
+                    .transpose()
+            }
+            _ => Ok(Some(wire)),
+        }
     }
 
     pub fn current_wire(&self, id: &str, now: i64) -> Result<Option<Vec<u8>>> {
@@ -317,6 +494,12 @@ impl Transcript {
         let mut page = Vec::with_capacity(PAGE);
         for (_, id) in Self::in_sync(&self.posts, now)
             .take(POSTS)
+            .filter(|(_, id)| {
+                !self
+                    .moderation
+                    .rules
+                    .is_blocked(&self.entries[id].record().author)
+            })
             .chain(Self::in_sync(&self.receipts, now))
         {
             page.push((id.clone(), self.entries[id].record().dead()));
@@ -385,26 +568,31 @@ impl Serialize for Messages<'_> {
             mine: bool,
             retractable: bool,
             author: &'a str,
+            sender_key: &'a str,
             anonymous: bool,
         }
         let Some(t) = self.0 else {
             return serializer.collect_seq(std::iter::empty::<Message>());
         };
         let anonymous = tr("Anonymous", "名無しさん");
-        serializer.collect_seq(t.posts.iter().map(|(_, id)| {
+        serializer.collect_seq(t.posts.iter().filter_map(|(_, id)| {
             let entry = &t.entries[id];
             let record = entry.record();
             let Body::Message { text, .. } = &record.body else {
                 unreachable!()
             };
-            Message {
+            if t.moderation.rules.hidden(&record.author, text) {
+                return None;
+            }
+            Some(Message {
                 id,
                 text,
                 mine: record.author == t.author,
                 retractable: record.author == t.author && record.stamp > t.clock - WEEK,
                 anonymous: entry.label.is_none(),
                 author: entry.label.as_deref().unwrap_or(anonymous),
-            }
+                sender_key: &record.author,
+            })
         }))
     }
 }

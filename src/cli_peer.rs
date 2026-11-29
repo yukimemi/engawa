@@ -9,7 +9,7 @@ use anyhow::{Context, Result, bail, ensure};
 use clap::Subcommand;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 
 use crate::protocol::POSTS;
 pub(super) use session::Profile;
@@ -42,6 +42,58 @@ pub(super) enum Chat {
         #[arg(long, required = true)]
         jsonl: bool,
     },
+    /// Manage this CLI profile's local filters for one exact room id or name.
+    Moderate {
+        room: String,
+        #[command(subcommand)]
+        action: ModerateAction,
+        #[arg(long, global = true)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum ModerateAction {
+    /// Show this profile's effective filters for the room.
+    List,
+    /// Hide a sender by their 64-hex room posting key (sender_key in read --json).
+    Mute {
+        #[arg(value_parser = parse_key)]
+        key: String,
+    },
+    /// Hide a sender and stop accepting or serving their posts.
+    Block {
+        #[arg(value_parser = parse_key)]
+        key: String,
+    },
+    /// Remove both mute and block for a sender.
+    Allow {
+        #[arg(value_parser = parse_key)]
+        key: String,
+    },
+    /// Hide message bodies containing this case-sensitive literal.
+    AddWord {
+        #[arg(value_parser = parse_word)]
+        word: String,
+    },
+    /// Remove this exact literal from the body filter.
+    RemoveWord {
+        #[arg(value_parser = parse_word)]
+        word: String,
+    },
+}
+
+fn parse_key(s: &str) -> Result<String, &'static str> {
+    crate::moderation::posting_key(s)
+        .map(str::to_owned)
+        .map_err(|e| e.text(false))
+}
+
+fn parse_word(s: &str) -> Result<String, &'static str> {
+    crate::moderation::filter_word(s)
+        .map(str::to_owned)
+        .map_err(|e| e.text(false))
 }
 
 fn parse_limit(s: &str) -> Result<usize, String> {
@@ -55,14 +107,31 @@ fn parse_limit(s: &str) -> Result<usize, String> {
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Operation {
     Rooms,
-    Read { room: String, limit: usize },
-    Send { room: String, text: String },
-    Watch { room: String },
+    Read {
+        room: String,
+        limit: usize,
+    },
+    Send {
+        room: String,
+        text: String,
+    },
+    Watch {
+        room: String,
+    },
+    Moderate {
+        room: String,
+        action: ModerateAction,
+    },
 }
 
 pub(crate) struct Reply {
     pub value: Value,
-    pub events: Option<broadcast::Receiver<Arc<Value>>>,
+    pub events: Option<WatchEvents>,
+}
+
+pub(crate) struct WatchEvents {
+    pub messages: broadcast::Receiver<Arc<Value>>,
+    pub current: watch::Receiver<()>,
 }
 
 impl Reply {
@@ -81,6 +150,7 @@ impl Chat {
             Self::Read { room, limit, json } => (Operation::Read { room, limit }, json),
             Self::Send { room, text, json } => (Operation::Send { room, text }, json),
             Self::Watch { room, jsonl } => (Operation::Watch { room }, jsonl),
+            Self::Moderate { room, action, json } => (Operation::Moderate { room, action }, json),
         }
     }
 }
@@ -126,6 +196,10 @@ pub(super) fn display(op: &Operation, value: &Value, json: bool) -> Result<()> {
                 writeln!(out, "Queued locally; peer delivery is not confirmed.")?
             }
             Operation::Watch { .. } => ensure!(false, "watch requires --jsonl"),
+            Operation::Moderate { .. } => {
+                serde_json::to_writer_pretty(&mut out, value)?;
+                writeln!(out)?;
+            }
         }
     }
     out.flush()?;

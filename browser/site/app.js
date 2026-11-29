@@ -102,6 +102,10 @@ $('identity-form').onsubmit = event => {
 window.addEventListener('storage', e => {
   if (e.key === languageKey || e.key === null) changeLanguage(savedLanguage());
   if (invite && (e.key === identityKey || e.key === null)) loadIdentity();
+  if (e.key === 'engawa.moderation' || e.key === null) {
+    const s = session;
+    refreshArchive().catch(e => { if (session === s) error(diagnostic(e)); });
+  }
 });
 
 const archiveChanges = typeof BroadcastChannel === 'function' ? new BroadcastChannel('engawa.device-history') : null;
@@ -242,6 +246,10 @@ function controls() {
   label($('size'), msg('bytes', length));
   $('send').disabled = !inRoom || !ready || s.busy || !text.trim() || length > 1024;
   for (const b of $('messages').querySelectorAll('.retract:not([hidden])')) b.disabled = !inRoom || !ready || s.busy;
+  const filtersBusy = !inRoom || s.busy;
+  $('filter-word').disabled = filtersBusy;
+  $('add-word').disabled = filtersBusy || !$('filter-word').value;
+  for (const b of $('chat').querySelectorAll('button[data-action]')) b.disabled = filtersBusy;
   if ((enteringChat || enteringDirectory) && !dialog.open &&
       (document.activeElement === document.body || document.activeElement?.closest('[hidden]'))) {
     $(enteringChat ? 'room-name' : 'directory-title').focus();
@@ -270,6 +278,7 @@ function stop() {
   $('create').reset();
   $('rename-form').reset();
   $('create').closest('details').open = false;
+  resetModeration();
   $('messages').replaceChildren();
   $('session-menu').open = false;
   $('empty').hidden = false;
@@ -537,6 +546,81 @@ async function openLocal({id, newName}) {
   }
 }
 
+function resetModeration() {
+  $('room-moderation').open = false;
+  $('word-form').reset();
+  $('filter-word').setCustomValidity('');
+  $('moderation-rules').replaceChildren();
+  $('no-rules').hidden = false;
+  label($('moderation-status'), '');
+}
+
+function moderate(s, roomId, action, value) {
+  if (!roomId || session !== s || s.currentRoom?.id !== roomId || !s.guest || s.busy) return;
+  if (action === 'block' && !window.confirm(msg('blockConfirm', s.currentRoom.name, value))) return;
+  label($('moderation-status'), '');
+  mutate(() => s.guest.moderate(roomId, action, value), () => {
+    if (s.currentRoom?.id !== roomId) return;
+    if (action === 'add_word' && $('filter-word').value === value) $('word-form').reset();
+    label($('moderation-status'), msg('rulesSaved'));
+    if (!dialog.open && document.activeElement === document.body) $('room-moderation').querySelector('summary').focus();
+  }, false);
+}
+
+$('filter-word').oninput = controls;
+$('word-form').onsubmit = event => {
+  event.preventDefault();
+  if (!$('add-word').disabled) moderate(session, session?.currentRoom?.id, 'add_word', $('filter-word').value);
+};
+
+function ruleButton(s, action, value) {
+  const roomId = s.currentRoom.id;
+  const button = document.createElement('button');
+  button.type = 'button'; button.dataset.action = action; label(button, msg(action));
+  button.disabled = !s.guest || s.busy;
+  button.onclick = () => { if (button.isConnected) moderate(s, roomId, action, value); };
+  return button;
+}
+
+function senderActions(s, senderKey) {
+  const details = document.createElement('details');
+  details.className = 'sender-actions'; details.name = 'sender-actions';
+  const summary = document.createElement('summary'); label(summary, msg('senderOptions'));
+  details.append(summary);
+  details.ontoggle = () => {
+    if (!details.open || !details.isConnected || details.childElementCount > 1) return;
+    const caption = document.createElement('small'); label(caption, msg('postingKey'));
+    const key = document.createElement('code'); key.textContent = senderKey;
+    const actions = document.createElement('div'); actions.className = 'actions';
+    actions.append(ruleButton(s, 'mute', senderKey), ruleButton(s, 'block', senderKey));
+    details.append(caption, ' ', key, actions);
+  };
+  return details;
+}
+
+const ruleKinds = ['muted', 'blocked', 'words'];
+function renderRules(s, rules) {
+  const previous = s.moderation;
+  if (previous && ruleKinds.every(kind => previous[kind].length === rules[kind].length &&
+      rules[kind].every((value, i) => value === previous[kind][i]))) return;
+  s.moderation = rules;
+  const list = $('moderation-rules'), fragment = document.createDocumentFragment();
+  for (const kind of ruleKinds) {
+    for (const value of rules[kind]) {
+      const row = document.createElement('li'); row.dataset.kind = kind;
+      const caption = document.createElement('small'); label(caption, msg(kind));
+      const literal = document.createElement('bdi'); literal.textContent = value;
+      const actions = document.createElement('div'); actions.className = 'actions';
+      actions.append(ruleButton(s, kind === 'words' ? 'remove_word' : 'allow', value));
+      if (kind === 'muted') actions.append(ruleButton(s, 'block', value));
+      row.append(caption, ' ', literal, actions);
+      fragment.append(row);
+    }
+  }
+  list.replaceChildren(fragment);
+  $('no-rules').hidden = !!list.childElementCount;
+}
+
 function renderMessages(records) {
   const list = $('messages');
   const atEnd = list.scrollHeight - list.clientHeight - list.scrollTop < 8;
@@ -555,6 +639,7 @@ function renderMessages(records) {
       const author = document.createElement('small'); author.dir = 'auto';
       const mine = document.createElement('span'); mine.className = 'mine'; label(mine, msg('mine'));
       node.append(author, mine, b, text);
+      if (!m.mine && m.sender_key) node.append(senderActions(owner, m.sender_key));
     }
     nodes.delete(m.id);
     label(node.children[0], m.anonymous ? msg('anonymous') : m.author);
@@ -650,8 +735,12 @@ async function connect(mode, release) {
       if (s.currentRoom?.id !== active?.id) {
         $('draft').value = '';
         $('rename-form').reset();
+        $('messages').replaceChildren();
+        resetModeration();
+        s.moderation = null;
       }
       s.currentRoom = active;
+      if (active) renderRules(s, snapshot.moderation);
       s.canManage = snapshot.canManage;
       s.endpoint = snapshot.endpoint;
       s.relay = snapshot.relay;

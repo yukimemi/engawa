@@ -156,7 +156,11 @@ impl Profile {
         timeout(DEADLINE, wire::write(&mut stream, &op)).await??;
         let first = timeout(DEADLINE, wire::response(&mut stream))
             .await
-            .context("CLI peer did not reply; do not automatically repeat a send")??;
+            .context("CLI peer did not reply; do not automatically repeat a send")?
+            .with_context(|| match op {
+                Operation::Watch { .. } => "watch disconnected; restart watch for a fresh snapshot",
+                _ => "CLI peer did not reply; do not automatically repeat a send",
+            })?;
         display(&op, &first, json)?;
         if matches!(op, Operation::Watch { .. }) {
             loop {

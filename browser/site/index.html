@@ -41,6 +41,10 @@
     input, select { width: 100%; min-height: 44px; padding: .45rem; margin: .2rem 0 .65rem; }
     #trip { width: auto; min-height: auto; margin: 0 .45rem 0 0; } #messages small, #posting-as { overflow-wrap: anywhere; }
     .mine { margin-inline-start: .5rem; padding: .1rem .45rem; border-radius: .4rem; background: var(--accent); color: var(--on-accent); font-size: .75rem; }
+    .sender-actions { margin: 0; border: 0; padding: 0; font-size: .9rem; }
+    .sender-actions summary { width: fit-content; min-height: 44px; padding-block: .55rem; color: var(--muted); }
+    .sender-actions code, #moderation-rules bdi { overflow-wrap: anywhere; white-space: pre-wrap; }
+    #moderation-rules { list-style: none; padding: 0; } #moderation-rules li { padding-block: .5rem; border-top: 1px solid var(--line); }
   </style>
 </head>
 <body>
@@ -130,6 +134,18 @@
       <h2 id="messages-title" data-ja="この端末に届いた発言">Posts received on this device</h2>
       <ol id="messages" aria-label="Posts" data-ja-aria-label="発言一覧" tabindex="0"></ol>
       <p id="empty" class="muted" data-ja="まだ発言は届いていません。">No posts have arrived yet.</p>
+      <details id="room-moderation"><summary data-ja="この部屋のミュート・ブロック・NGワード">Room filters</summary>
+        <p class="muted" data-ja="このブラウザーのこの部屋にだけ適用されます。投稿者の判定には、名前やトリップではなく、この部屋の投稿鍵を使います。ミュートは発言を非表示にします。ブロック中は新たに届く本文を破棄し、このブラウザーからその投稿者の本文を履歴として共有しません。">These rules apply only to this room in this browser. Senders are identified by their room posting key, not their name or tripcode. Muting hides their posts. Blocking also drops newly received bodies and stops this browser from sharing their bodies through history.</p>
+        <ul id="moderation-rules" aria-label="Current room filters" data-ja-aria-label="この部屋のルール一覧"></ul>
+        <p id="no-rules" class="muted" data-ja="この部屋にルールはありません。">No filters for this room.</p>
+        <form id="word-form" autocomplete="off">
+          <label for="filter-word" data-ja="非表示にする文字列">Text to hide</label>
+          <input id="filter-word" required dir="auto" spellcheck="false" aria-describedby="word-hint">
+          <p id="word-hint" class="muted" data-ja="大文字・小文字を区別し、入力した文字列を本文に含む発言を隠します。投稿名は対象外です。">Hide posts whose body contains this exact, case-sensitive text. Posting names are not matched.</p>
+          <button id="add-word" type="submit" data-ja="NGワードを追加">Add word filter</button>
+        </form>
+      </details>
+      <small id="moderation-status" role="status"></small>
       <details id="identity-settings"><summary><span data-ja="投稿名：">Posting as:</span> <bdi id="posting-as" data-ja="名無しさん">Anonymous</bdi> <span data-ja="（変更）">(change)</span></summary>
         <form id="identity-form" autocomplete="off">
           <label for="handle" data-ja="固定ハンドル（48バイト以内・空欄で匿名）">Handle (up to 48 bytes; leave blank to post anonymously)</label>

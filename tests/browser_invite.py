@@ -213,6 +213,68 @@ def check_private_invite(engine, invite, lobby_url, key, name):
         probe.close()
 
 
+def desktop_filters(host, guest):
+    message = 'Same handle, another device'
+    original = host.locator('#messages li').filter(has_text=message)
+    rules = host.locator('#room-rules')
+    original.locator('.sender-filter').click()
+    host.locator('#mute').click()
+    expect(original).to_have_count(0)
+    expect(guest.locator('#messages')).to_contain_text(message)
+    expect(host.locator('#messages')).to_contain_text('Hello from the desktop')
+    rules.get_by_role('button').click()
+    expect(original).to_be_visible()
+    host.locator('#filter-word').fill('another device')
+    host.locator('#add-word button').click()
+    expect(original).to_have_count(0)
+    rules.get_by_role('button').click()
+    expect(original).to_be_visible()
+    original.locator('.sender-filter').click()
+    host.once('dialog', lambda dialog: dialog.accept())
+    host.locator('#block').click()
+    expect(original).to_have_count(0)
+    guest.locator('#draft').fill('Not stored by the blocking profile')
+    guest.locator('#send').click()
+    expect(guest.locator('#messages')).to_contain_text('Not stored by the blocking profile')
+    # Withdraw a previously archived post while blocked. Seeing it disappear after
+    # allowing this key proves that a block did not discard the withdrawal.
+    guest.locator('#messages li').filter(has_text=message).locator('.retract').click()
+    expect(guest.locator('#messages li').filter(has_text=message)).to_have_count(0)
+    rules.get_by_role('button').click()
+    expect(rules.locator('li')).to_have_count(0)
+    expect(original).to_have_count(0)
+
+
+def phone_filters(host, guest):
+    body = 'Before the phone joined'
+    row = guest.locator('#messages li').filter(has_text=body)
+    row.locator('.sender-actions > summary').click()
+    row.locator('[data-action=mute]').click()
+    expect(row).to_have_count(0)
+    expect(host.locator('#messages')).to_contain_text(body)
+    panel = guest.locator('#room-moderation')
+    if not panel.evaluate('(el) => el.open'):
+        panel.locator('summary').click()
+    rules = panel.locator('#moderation-rules')
+    rules.locator('[data-action=allow]').click()
+    expect(row).to_be_visible()
+    guest.locator('#filter-word').fill('phone joined')
+    guest.locator('#add-word').click()
+    expect(row).to_have_count(0)
+    rules.locator('[data-action=remove_word]').click()
+    expect(row).to_be_visible()
+    row.locator('.sender-actions > summary').click()
+    guest.once('dialog', lambda dialog: dialog.accept())
+    row.locator('[data-action=block]').click()
+    expect(row).to_have_count(0)
+    # No untrusted user data or another profile's rules should change with language.
+    guest.locator('#language').select_option('en')
+    expect(rules.locator('[data-kind=blocked]')).to_have_count(1)
+    guest.locator('#language').select_option('ja')
+    rules.locator('[data-action=allow]').click()
+    expect(row).to_be_visible()
+
+
 def smoke(binary, relay, base=None, private=False):
     with ExitStack() as stack:
         if not base:
@@ -320,6 +382,8 @@ def smoke(binary, relay, base=None, private=False):
         guest.locator('#messages li').filter(has_text='こんにちは from the phone').locator('.retract').click()
         expect(remote).to_have_count(0, timeout=20000)
         phone_label = phone.inner_text()
+        desktop_filters(host, guest)
+        phone_filters(host, guest)
         renamed = name + '-native-rename'
         host.locator('#management > summary').click()
         host.locator('#new-name').fill(renamed)
