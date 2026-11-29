@@ -24,14 +24,18 @@ def stop(proc):
 
 def run(binary, root):
     config = root / 'config.toml'
+    recovery = root / 'shared.trip'
+    generated = subprocess.run([binary, 'trip', 'new', '--out', str(recovery)], capture_output=True, check=True)
+    assert recovery.read_bytes().strip() not in generated.stdout + generated.stderr, 'trip new printed the recovery code'
     config.write_text('auto_update = false\n'
+                      '[identity]\nname = "fixture"\ntrip = true\ntrip_file = "shared.trip"\n'
                       '[[favorites]]\nname = "duplicate"\nhistory = true\n'
                       '[[favorites]]\nname = "duplicate"\nhistory = false\n', encoding='utf-8')
     os.environ.update(ENGAWA_CONFIG=str(config), ENGAWA_NO_AUTOUPDATE='1')
     os.environ.pop('ENGAWA_INVITE_RELAY', None)
     with ExitStack() as stack:
         editor_stack = stack.enter_context(ExitStack())
-        editor = editor_stack.enter_context(peer(binary, root / 'editor'))
+        editor = editor_stack.enter_context(peer(binary, root / 'editor', config=config))
         prefix = 'local peer '
         seed = until(lambda: (s := editor()['status']).startswith(prefix) and s[len(prefix):], 'seed route')
         editor('rooms', {'name': 'exact room', 'history': True})
@@ -104,7 +108,10 @@ def run(binary, root):
         assert receipt['status'] == 'queued_locally'
         until(lambda: any(m['text'] == 'sent by script' and not m['mine'] for m in editor()['messages']), 'other peer actually received post')
         messages, lines = watch()
-        assert any(m['text'] == 'sent by script' for m in messages)
+        local = next(m for m in messages if m['text'] == 'sent by script')
+        remote = next(m for m in messages if m['text'] == 'before the first CLI read')
+        assert local['author'].startswith('fixture ◆') and local['author'] == remote['author']
+        assert local['mine'] and not remote['mine'] and local['sender_key'] != remote['sender_key']
         editor('send', {'text': 'live update'})
         sender = next_message(lines, 'live update')['sender_key']
         assert len(sender) == 64 and all(c in '0123456789abcdef' for c in sender)

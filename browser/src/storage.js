@@ -279,11 +279,26 @@ function getOrCreateKey(keys, id, on, next) {
   });
 }
 
+const portableTripKey = veranda => ['portable-trip', veranda];
+
 export function loadTripKey(veranda) {
   // Room withdrawal keys have string IDs. An array ID cannot alias one, even
   // when posting in live rooms, where we must never open a history transaction.
   return transaction(['keys'], (tx, on, finish) => {
-    getOrCreateKey(tx.objectStore('keys'), ['trip', veranda], on, finish);
+    const keys = tx.objectStore('keys');
+    on(keys.get(portableTripKey(veranda)), key => {
+      if (key === undefined) return getOrCreateKey(keys, ['trip', veranda], on, finish);
+      if (!(key instanceof Uint8Array) || key.length !== 32) throw storageFailure('InvalidKey');
+      finish(key);
+    });
+  });
+}
+
+export function setPortableTripKey(veranda, seed) {
+  return transaction(['keys'], tx => {
+    const keys = tx.objectStore('keys'), id = portableTripKey(veranda);
+    if (seed == null) keys.delete(id);
+    else keys.put(seed, id);
   });
 }
 

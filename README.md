@@ -68,7 +68,19 @@ name = "ゆき"
 trip = true  # optional; omit for a name without a mark
 ```
 
-In the standalone browser, open the name settings in a room and save a handle; clear it to return to anonymous posting. Settings affect new posts, not old ones. A plain name is not unique. With the optional `◆` mark, peers verify a signature from your local veranda-specific key. The mark is stable across rooms and restarts in the same profile, but is different in another veranda or browser profile. Reusing a distinctive name can still link you across verandas. Clearing profile data loses the key; the invitation does not contain it. Handles are sent with posts, not with presence announcements. Older clients can still exchange anonymous posts, but cannot display the new named posts.
+In the standalone browser, open the name settings in a room and save a handle; clear it to post anonymously. A plain name is not unique. With `◆`, peers verify a signature from a veranda-specific key. By default this key is generated locally: it stays the same across rooms and restarts on that profile. CLI (`engawa peer`) has its own profile, independent of Neovim and `engawa web`. Changes affect future posts only. Reusing a distinctive name can still link you across verandas.
+
+**Use the same ◆ on selected clients.** Generate a recovery code in a private location, outside your dotfiles repository:
+
+```sh
+engawa trip new --out my.trip
+```
+
+The command creates a new file and will not overwrite an existing one. Set `trip_file` in the same `[identity]` section as `name` and `trip = true`, for example `trip_file = "my.trip"` if the file is beside `config.toml`. Restart the native session (`q`, then `:Engawa` in Neovim). CLI and Neovim will share the mark if they use that config; to keep your AI separate, start its peer and commands with a config that omits `trip_file`.
+
+On the phone, open the name settings in a room, save a handle with the trip mark enabled, and import the code from the file. Alternatively, generate a code in the browser, back it up privately, and import it on the devices you choose. The browser remembers only the derived key for that veranda; repeat the import on other verandas. The same code gives the same ◆ across clients within a veranda, but a different ◆ in another veranda. Forgetting the imported key (or removing `trip_file` and restarting) restores the profile's original mark if it still exists.
+
+Treat the code like a password: anyone who has it can impersonate the mark. Never post it, put it in a URL or command argument, or check it into version control. It does **not** copy message history, room ownership, moderation rules, or the right to withdraw another device's posts. There is no remote revocation.
 
 **Desktop upgrade and downgrade (v0.6.0):** Stop all older Engawa processes, including editor sessions, and back up the profile directory before upgrading. v0.6.0 can read existing anonymous history, but once a named post is sent or received in a retained room, v0.5.0 cannot read that room's history database records and may fail to enter or refresh the entire room, including anonymous posts. Even a client with no `[identity]` configured can save named posts from other peers. Do not share a data directory between v0.6.0 and older desktop versions, across either public or private verandas. To downgrade, stop v0.6.0 and use a separate data directory or restore the pre-upgrade backup into a separate directory; also remove `[identity]` from the older client's configuration. Keep the upgraded profile intact for use with v0.6.0 or later. Anonymous wire compatibility does not imply shared-storage compatibility.
 

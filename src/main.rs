@@ -69,6 +69,11 @@ enum Command {
         #[command(subcommand)]
         command: VerandaCommand,
     },
+    /// Manage a portable trip identity.
+    Trip {
+        #[command(subcommand)]
+        command: TripCommand,
+    },
     /// Install the latest Engawa release without prompting.
     SelfUpdate {
         /// Check for a newer release without installing it.
@@ -91,6 +96,21 @@ enum VerandaCommand {
         #[arg(long)]
         out: Option<PathBuf>,
     },
+}
+
+#[derive(Subcommand)]
+enum TripCommand {
+    /// Generate a recovery code in a new private file. Never prints the code.
+    New {
+        #[arg(long)]
+        out: PathBuf,
+    },
+}
+
+fn generate_trip_file(path: &std::path::Path) -> Result<()> {
+    let mut phrase = protocol::PortableTrip::generate()?.phrase();
+    phrase.push('\n');
+    config::private_file::write(path, &phrase)
 }
 
 enum RequestJob {
@@ -390,23 +410,19 @@ async fn worker(
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    if let Some(Command::Trip {
+        command: TripCommand::New { out },
+    }) = cli.command
+    {
+        return generate_trip_file(&out);
+    }
     if let Some(Command::Veranda {
         command: VerandaCommand::New { name, out },
     }) = cli.command
     {
         let snippet = config::Veranda::generate(name)?;
         if let Some(path) = out {
-            let mut options = std::fs::OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            let mut file = options
-                .open(&path)
-                .with_context(|| format!("creating {}", path.display()))?;
-            file.write_all(snippet.as_bytes())?;
+            config::private_file::write(&path, &snippet)?;
             eprintln!("Created private veranda config: {}", path.display());
         } else {
             print!("{snippet}");
@@ -466,13 +482,14 @@ async fn main() -> Result<()> {
         }
         None => (scope::Scope::Public, None),
     };
+    let identity = config.identity.map(|i| i.resolve(&scope)).transpose()?;
     let (dir, session) = if matches!(cli.command, Some(Command::Peer | Command::Chat(_))) {
         let chat_dir = dir.join("cli");
         let profile = cli_peer::Profile::new(
             &chat_dir,
             &scope,
             veranda_name.as_deref(),
-            config.identity.as_ref(),
+            identity.as_ref(),
             &config.favorites,
             config.history,
         )?;
@@ -488,7 +505,7 @@ async fn main() -> Result<()> {
         config.favorites,
         scope.clone(),
         veranda_name,
-        config.identity,
+        identity,
         config.history,
         language,
     )?;
@@ -595,5 +612,27 @@ mod tests {
             assert_eq!(output.contains(url), terminal);
             assert_eq!(output.contains("private-session"), terminal);
         }
+    }
+
+    #[test]
+    fn portable_trip_requires_a_new_private_output_file() -> Result<()> {
+        assert!(Cli::try_parse_from(["engawa", "trip", "new"]).is_err());
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("portable.trip");
+        generate_trip_file(&path)?;
+        let text = std::fs::read_to_string(&path)?;
+        assert!(protocol::PortableTrip::parse(&text).is_ok());
+        assert!(generate_trip_file(&path).is_err());
+        assert!(std::fs::read_to_string(&path)? == text);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt, symlink};
+            assert_eq!(std::fs::metadata(&path)?.permissions().mode() & 0o077, 0);
+            let link = tmp.path().join("symlink");
+            symlink(&path, &link)?;
+            assert!(generate_trip_file(&link).is_err());
+            assert!(std::fs::read_to_string(path)? == text);
+        }
+        Ok(())
     }
 }

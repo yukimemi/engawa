@@ -43,7 +43,7 @@ impl Profile {
             &(
                 &scope,
                 name,
-                identity.map(|i| (&i.name, i.trip)),
+                identity.map(|i| (&i.name, i.profile_trip)),
                 favorites,
                 history,
             ),
@@ -59,6 +59,10 @@ impl Profile {
                     hash.update(&u64::MAX.to_be_bytes());
                 }
             }
+        }
+        // A running peer with a stale or different trip file must not sign this CLI's posts.
+        if let Some(key) = identity.and_then(|i| i.portable_key.as_ref()) {
+            hash.update(key.verifying_key().as_bytes());
         }
         Ok(Self {
             directory,
@@ -282,6 +286,33 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn portable_trip_binds_the_cli_to_the_matching_peer() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let settings = |portable: Option<&crate::protocol::PortableTrip>| {
+            let identity = Identity {
+                name: "fixture".into(),
+                profile_trip: portable.is_none(),
+                portable_key: portable.map(|t| t.signing_key(&Scope::Public)),
+            };
+            Profile::new(
+                tmp.path(),
+                &Scope::Public,
+                None,
+                Some(&identity),
+                &[],
+                crate::history::History::default(),
+            )
+            .map(|p| p.settings)
+        };
+        let one = crate::protocol::PortableTrip::generate()?;
+        let two = crate::protocol::PortableTrip::generate()?;
+        assert_eq!(settings(Some(&one))?, settings(Some(&one))?);
+        assert_ne!(settings(Some(&one))?, settings(Some(&two))?);
+        assert_ne!(settings(Some(&one))?, settings(None)?);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn ownership_survives_stale_descriptors_but_not_process_exit() -> Result<()> {

@@ -71,8 +71,9 @@ def run():
             expect(draft).to_be_focused()
             if width >= 768:
                 expect(loc('#send')).to_be_in_viewport()
-        for i in range(15):
-            text = f'{i}: ' + '\n'.join(['long history line'] * 5)
+        # Overflow the panel without hitting the five-post flood limit.
+        for i in range(4):
+            text = f'{i}: ' + '\n'.join(['long history line'] * 20)
             draft.fill(text)
             draft.press('Control+Enter')
             expect(loc('#messages p').last).to_have_text(text)

@@ -102,6 +102,51 @@ $('identity-form').onsubmit = event => {
   showIdentity(handle, trip);
   label($('identity-status'), msg('identitySaved'));
 };
+
+function clearTripCode() {
+  const field = $('trip-code');
+  field.value = '';
+  field.type = 'password';
+  field.readOnly = false;
+}
+
+function resetPortableTrip() {
+  clearTripCode();
+  label($('portable-status'), '');
+}
+
+$('identity-settings').ontoggle = () => {
+  if (!$('identity-settings').open) { resetPortableTrip(); controls(); }
+};
+$('generate-trip').onclick = () => {
+  if ($('generate-trip').disabled) return;
+  resetPortableTrip();
+  try {
+    const code = invite.module.generate_portable_trip(), field = $('trip-code');
+    field.readOnly = true;
+    field.type = 'text';
+    field.value = code;
+    field.focus();
+    field.select();
+  } catch (e) { label($('portable-status'), diagnostic(e)); }
+  controls();
+};
+$('clear-trip').onclick = () => { resetPortableTrip(); controls(); $('trip-code').focus(); };
+$('trip-code').oninput = controls;
+
+function changePortableTrip(forget) {
+  const id = session?.currentRoom?.id;
+  if (!id || $(forget ? 'forget-trip' : 'import-trip').disabled) return;
+  const code = forget ? undefined : $('trip-code').value;
+  mutate(s => s.guest.set_portable_trip(id, code), s => {
+    if (s.currentRoom?.id !== id) return;
+    clearTripCode();
+    label($('portable-status'), msg(forget ? 'portableForgotten' : 'portableSaved'));
+  }, false);
+}
+$('import-trip').onclick = () => changePortableTrip(false);
+$('forget-trip').onclick = () => changePortableTrip(true);
+
 window.addEventListener('storage', e => {
   if (e.key === languageKey || e.key === null) changeLanguage(savedLanguage());
   if (invite && (e.key === identityKey || e.key === null)) loadIdentity();
@@ -365,6 +410,8 @@ function controls() {
   $('send').disabled = !inRoom || !ready || s.busy || !text.trim() || length > 1024;
   for (const b of $('messages').querySelectorAll('.retract:not([hidden])')) b.disabled = !inRoom || !ready || s.busy;
   const filtersBusy = !inRoom || s.busy;
+  $('generate-trip').disabled = $('forget-trip').disabled = $('trip-code').disabled = filtersBusy;
+  $('import-trip').disabled = $('clear-trip').disabled = filtersBusy || !$('trip-code').value;
   $('filter-word').disabled = filtersBusy;
   $('add-word').disabled = filtersBusy || !$('filter-word').value;
   for (const b of $('chat').querySelectorAll('button[data-action]')) b.disabled = filtersBusy;
@@ -409,6 +456,7 @@ function stop() {
   $('create').reset();
   $('rename-form').reset();
   $('create').closest('details').open = false;
+  resetPortableTrip();
   resetModeration();
   $('messages').replaceChildren();
   $('session-menu').open = false;
@@ -881,6 +929,7 @@ async function connect(mode, release) {
         $('draft').value = '';
         $('rename-form').reset();
         $('messages').replaceChildren();
+        resetPortableTrip();
         resetModeration();
         s.moderation = null;
         s.scrollEnd = true;

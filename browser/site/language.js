@@ -8,6 +8,8 @@ const copy = {
   invalidHandle: ["Use up to 48 bytes, with no surrounding spaces, control characters, or symbols such as ◆.", "48バイト以内で、前後の空白や制御文字、◆ などの記号を含まない名前を入力してください。"],
   identitySave: ["Could not save settings. Allow this site to store data.", "設定を保存できませんでした。サイトデータの保存を許可してください。"],
   identitySaved: ["Saved. Your next post will use this identity.", "保存しました。次の投稿から適用します。"],
+  portableSaved: ["Saved this veranda’s portable tripcode. To sign posts, enable the tripcode next to your handle.", "この縁側のポータブルトリップを保存しました。投稿に付けるには投稿名の下でトリップを有効にしてください。"],
+  portableForgotten: ["Restored this veranda’s default tripcode. Earlier posts are unchanged.", "この縁側を元のトリップに戻しました。過去の投稿は変わりません。"],
   archiveSaved: ["Saved history settings for this browser.", "このブラウザーの履歴設定を保存しました。"],
   secure: ["Open this site using a secure connection (HTTPS).", "安全な接続（HTTPS）で開いてください。"],
   loadRuntime: ["Could not load the browser client. Reload this page.", "参加機能を読み込めませんでした。ページを再読み込みしてください。"],

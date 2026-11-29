@@ -319,7 +319,11 @@ impl Model {
         }
         let identity = match identity {
             Some(identity) => {
-                let key = identity.trip.then(|| load_trip_key(&mut db)).transpose()?;
+                let key = if identity.profile_trip {
+                    Some(load_trip_key(&mut db)?)
+                } else {
+                    identity.portable_key
+                };
                 Some((identity.name, key))
             }
             None => None,

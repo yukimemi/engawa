@@ -218,7 +218,6 @@ pub struct Session {
     metadata_cursor: Option<TopicId>,
     last_correction: Option<time::Instant>,
     direct: bool,
-    trip_key: Option<SigningKey>,
     live_budget: Option<crate::transcript::SharedBudget>,
     lobby: Option<LobbyState>,
     room: Option<Joined>,
@@ -347,7 +346,6 @@ impl Session {
             metadata_cursor: None,
             last_correction: None,
             direct: direct.is_some(),
-            trip_key: None,
             live_budget: None,
             lobby: None,
             room: None,
@@ -888,6 +886,22 @@ impl Session {
                 r.transcript.change_rules(&r.scope, &action, &value).await?;
                 return Ok(true);
             }
+            Action::SetPortableTrip(topic, trip) => {
+                self.sync_active().await?;
+                let r = self
+                    .room
+                    .as_ref()
+                    .filter(|r| r.sub.topic == topic)
+                    .with_context(|| {
+                        tr(
+                            "Enter the room to change its veranda’s tripcode",
+                            "入室中の縁側のトリップだけ変更できます",
+                        )
+                    })?;
+                let key = trip.map(|trip| trip.signing_key(&self.scope));
+                storage::set_portable_trip(&r.scope, key.as_ref()).await?;
+                return Ok(false);
+            }
             Action::Manage(topic, name) => {
                 self.sync_active().await?;
                 ensure!(
@@ -975,25 +989,20 @@ impl Session {
             }
             Action::Send { text, handle, trip } => {
                 self.sync_active().await?;
+                let r = self.writable()?;
+                r.transcript.expire(t);
+                r.transcript.refresh_rules(&r.scope).await?;
                 let key = if trip {
-                    if self.trip_key.is_none() {
-                        let veranda = self.scope.scope_id();
-                        self.trip_key =
-                            Some(storage::trip_key(veranda.as_deref().unwrap_or("public")).await?);
-                    }
-                    self.trip_key.as_ref()
+                    Some(storage::trip_key(&r.scope).await?)
                 } else {
                     None
                 };
-                if let Some(r) = &mut self.room {
-                    r.transcript.expire(t);
-                    r.transcript.refresh_rules(&r.scope).await?;
-                }
-                self.writable()?.post(&text, t, handle.as_deref(), key)?
+                r.transcript
+                    .post(&text, t, handle.as_deref(), key.as_ref())?
             }
             Action::Retract(id) => {
                 self.sync_active().await?;
-                self.writable()?.retract(&id, t)?
+                self.writable()?.transcript.retract(&id, t)?
             }
         };
         let r = self.room.as_mut().expect("writable room");
@@ -1035,16 +1044,16 @@ impl Session {
         Ok(changed)
     }
 
-    fn writable(&self) -> Result<&Transcript> {
+    fn writable(&mut self) -> Result<&mut Joined> {
         let r = self
             .room
-            .as_ref()
+            .as_mut()
             .with_context(|| tr("Join a room first", "入室していません"))?;
         ensure!(
             !self.direct || r.sub.rx.is_joined(),
             tr("Not connected to the room", "部屋に接続していません")
         );
-        Ok(&r.transcript)
+        Ok(r)
     }
 
     async fn lobby_event(&mut self, event: Event) -> Result<bool> {

@@ -126,6 +126,18 @@ pub fn valid_handle(handle: &str) -> bool {
 }
 
 #[wasm_bindgen]
+pub fn generate_portable_trip() -> Result<String, JsError> {
+    protocol::PortableTrip::generate()
+        .map(|trip| trip.phrase())
+        .map_err(|_| {
+            js(tr(
+                "Could not generate a recovery code",
+                "復元コードを生成できませんでした",
+            ))
+        })
+}
+
+#[wasm_bindgen]
 pub fn validate_invite(json: &str) -> Result<(), JsError> {
     Invite::parse(json).map(drop).map_err(app_error)
 }
@@ -218,6 +230,7 @@ enum Action {
     Manage(TopicId, Option<String>),
     RoomPref(TopicId, String, Option<String>),
     Moderate(TopicId, String, String),
+    SetPortableTrip(TopicId, Option<protocol::PortableTrip>),
     Leave,
 }
 
@@ -293,6 +306,20 @@ impl Guest {
             )));
         }
         self.command(Action::Send { text, handle, trip }).await
+    }
+
+    pub async fn set_portable_trip(
+        &self,
+        room_id: &str,
+        code: Option<String>,
+    ) -> Result<(), JsError> {
+        let topic =
+            room_topic(room_id).ok_or_else(|| js(tr("Invalid room ID", "部屋IDが不正です")))?;
+        let trip = code
+            .map(|code| protocol::PortableTrip::parse(&code))
+            .transpose()
+            .map_err(|_| js(tr("Invalid recovery code", "復元コードが正しくありません")))?;
+        self.command(Action::SetPortableTrip(topic, trip)).await
     }
 
     pub async fn retract(&self, id: String) -> Result<(), JsError> {
