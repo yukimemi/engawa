@@ -13,7 +13,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow = "1.0.105"
 axum = "0.8.9"
-blake3 = "1"
+blake3 = "1.8.7"
 clap = { version = "4", features = ["derive", "env"] }
 dirs = "7"
 distributed-topic-tracker = "0.3.8"

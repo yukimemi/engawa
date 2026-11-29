@@ -10,7 +10,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 anyhow = "1.0.105"
-blake3 = "1"
+blake3 = "1.8.7"
 ed25519-dalek = "3"
 futures-lite = "2"
 getrandom = { version = "0.3", features = ["std", "wasm_js"] }
