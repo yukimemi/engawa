@@ -101,7 +101,7 @@ async def run():
         a, join_a = await phone('ja'); b, join_b = await phone('en'); assert relay.connections == 0
         await join_a.click(); await expect(a.locator('#directory')).to_be_visible(timeout=60000)
         name = 'isolated public discovery check'
-        await a.locator('#create').locator('..').locator('summary').click(); await a.locator('#name').fill(name)
+        await a.locator('#open-create').click(); await a.locator('#name').fill(name)
         await a.locator('#history').select_option('on'); await a.locator('#create button[type=submit]').click()
         await a.locator('#draft').fill('Before finding a neighbor'); await a.locator('#send').click()
         await join_b.click(); await b.locator('#rooms button').filter(has_text=name).click(timeout=100000)

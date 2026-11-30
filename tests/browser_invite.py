@@ -128,7 +128,7 @@ def check_lobby(engine, host, guest, room_url, lobby_url, desktop_room, phone_la
         # Create the room on a phone: its advertised endpoint is not the inviting PC.
         phone_room = 'from-phone-' + secrets.token_hex(5)
         if not guest.locator('#name').is_visible():
-            guest.locator('#create').locator('..').locator('summary').click()
+            guest.locator('#open-create').click()
         guest.locator('#name').fill(phone_room)
         guest.locator('#history').select_option('on')
         guest.locator('#create button[type=submit]').click()
@@ -155,6 +155,7 @@ def check_lobby(engine, host, guest, room_url, lobby_url, desktop_room, phone_la
         expect(host.locator('#management')).to_be_hidden()
         expect(other.locator('#room-management')).to_be_hidden()
         guest.locator('#open-settings').click()
+        guest.locator('#room-management').click()
         renamed = phone_room + '-renamed'
         guest.locator('#rename-name').fill(renamed)
         guest.locator('#rename-room').click()
