@@ -19,13 +19,129 @@ const publicButton = publicRow.querySelector('[data-action="open"]');
 $('public-title').textContent = publicVeranda.label;
 const pageKey = crypto.getRandomValues(new Uint32Array(2)).join('-');
 let viewUrl = location.href, routeRequest = 0;
-let pickerRevision = 0, pickerBusy = false, pendingClose;
+let pickerRevision = 0, pickerBusy = false;
 const identityKey = 'engawa.posting-identity.v1';
 let postingHandle = '', postingTrip = false;
 const wide = matchMedia('(min-width: 48rem)');
 const settings = $('settings-dialog');
 const createDialog = $('create-dialog');
 const manage = $('room-manage');
+
+// History model. The base entry is the current view (lobby, picker or invitation review).
+// Every transient screen above it owns exactly one in-document entry, in the order of
+// levels(): room, then one sheet (settings or picker), then child dialogs. The UI is the
+// source of truth; history follows it. Entries carry only a document key, view revision,
+// position and kind, and their URL is always cleanBase(), never an invitation or key.
+const trail = [];
+let navSkip = 0, navLock = false, leaving = false, roomExit = null;
+const navWaiters = [];
+
+function stamp(pos, kind) { return {engawa: pageKey, view: revision, pos, kind}; }
+function ours(state) { return state?.engawa === pageKey && state.view === revision; }
+
+function levels() {
+  const s = session, room = s?.currentRoom;
+  if (roomExit && !(roomExit.session === s && room?.id === roomExit.id)) roomExit = null;
+  const out = [];
+  if (s?.guest && room && !roomExit) out.push('room');
+  if (settings.open) out.push('settings');
+  if (dialog.open) out.push('picker');
+  if (prefs.open) out.push('prefs');
+  if (manage.open) out.push('manage');
+  if (createDialog.open) out.push('create');
+  return out;
+}
+
+// Silently traverse back to history position `to`; the resulting popstate is not user navigation.
+function unwind(to, from = trail.length) {
+  const n = from - to;
+  if (trail.length > to) trail.length = to;
+  if (n <= 0) return Promise.resolve();
+  return new Promise(resolve => { ++navSkip; navWaiters.push(resolve); history.go(-n); });
+}
+
+function syncNav() {
+  if (navLock || leaving) return;
+  const want = levels();
+  let c = 0;
+  while (c < trail.length && c < want.length && trail[c] === want[c]) c++;
+  if (c === trail.length && c === want.length) return;
+  if (c < trail.length) {
+    if (trail.length === want.length && c === trail.length - 1) {
+      trail[c] = want[c];
+      history.replaceState(stamp(trail.length, want[c]), '', cleanBase());
+      return;
+    }
+    navLock = true;
+    unwind(c).then(() => { navLock = false; syncNav(); });
+    return;
+  }
+  for (let i = c; i < want.length; i++) {
+    trail.push(want[i]);
+    history.pushState(stamp(trail.length, want[i]), '', cleanBase());
+  }
+}
+
+function restoreEntry() {
+  const top = trail.at(-1);
+  history.replaceState(stamp(trail.length, top ?? 'base'), '', top ? cleanBase() : viewUrl);
+}
+
+function closeSheets() {
+  if (createDialog.open) createDialog.close();
+  if (manage.open) closeManage(false);
+  if (prefs.open) prefs.close();
+  closeSettings(false);
+  if (dialog.open) hidePicker();
+}
+
+function leaveRoom() {
+  const id = session?.currentRoom?.id;
+  return mutate(s => s.guest.leave_room(), s => { s.mode = 'lobby'; roomExit = {session: s, id}; }, false);
+}
+
+async function leaveByHistory() {
+  const s = session;
+  if (!s?.guest || !s.currentRoom) { syncNav(); return; }
+  leaving = true;
+  const left = await leaveRoom();
+  if (!leaving) return; // The view was replaced meanwhile.
+  leaving = false;
+  if (!left && session === s && s.currentRoom && !roomExit) {
+    // Refused or failed: step forward onto the room entry we just left.
+    trail.push('room');
+    ++navSkip; navWaiters.push(syncNav);
+    history.go(1);
+  } else syncNav();
+}
+
+function navigateBack(pos) {
+  const removed = trail.splice(pos);
+  for (const kind of removed.reverse()) {
+    if (kind === 'create') createDialog.close();
+    else if (kind === 'manage') closeManage();
+    else if (kind === 'prefs') prefs.close();
+    else if (kind === 'settings') closeSettings();
+    else if (kind === 'picker') hidePicker();
+  }
+  if (removed.includes('room')) leaveByHistory();
+}
+
+function navigateForward(pos, kind) {
+  if (!leaving && pos === trail.length + 1) {
+    if (kind === 'picker' && !dialog.open && !settings.open && !prefs.open && !manage.open && !createDialog.open) {
+      trail.push('picker'); openPicker(); return;
+    }
+    if (kind === 'settings' && trail.length === 1 && trail[0] === 'room' && !settings.open && !dialog.open && !prefs.open) {
+      trail.push('settings'); openSettings($('open-settings')); return;
+    }
+  }
+  // Anything else cannot be restored (a room, a child dialog, a stale view): step back again.
+  navLock = true;
+  unwind(trail.length, pos).then(() => { navLock = false; syncNav(); });
+}
+
+for (const el of [settings, dialog, prefs, manage, createDialog]) el.addEventListener('close', syncNav);
 const messages = $('messages');
 const draft = $('draft');
 const footer = document.querySelector('footer');
@@ -92,6 +208,7 @@ function openSettings(trigger, identity = false) {
   settingsTrigger = trigger;
   trigger.setAttribute('aria-expanded', 'true');
   settings.showModal();
+  syncNav();
   placeConnection();
   if (identity) {
     $('identity-settings').open = true;
@@ -105,6 +222,7 @@ settings.oncancel = e => { e.preventDefault(); closeSettings(); };
 $('open-create').onclick = () => {
   label($('create-error'), '');
   createDialog.showModal();
+  syncNav();
   $('name').focus();
 };
 $('close-create').onclick = () => createDialog.close();
@@ -383,6 +501,7 @@ function openPrefs(id) {
   prefId = id;
   const r = preferenceRoom(); if (!r) return;
   aliasEdited = false; label($('pref-notice'), ''); updatePrefs(r); prefs.showModal();
+  syncNav();
 }
 $('current-room-prefs').onclick = () => openPrefs(session?.currentRoom?.id);
 $('pref-done').onclick = () => prefs.close();
@@ -561,6 +680,7 @@ function controls() {
     $('messages').scrollTop = $('messages').scrollHeight;
     s.scrollEnd = false;
   }
+  syncNav();
 }
 
 wide.addEventListener('change', controls);
@@ -617,6 +737,10 @@ function confirmDisconnect() {
 function setView(source, root = false) {
   ++revision;
   ++routeRequest;
+  trail.length = 0;
+  roomExit = null;
+  leaving = false;
+  history.replaceState(stamp(0, 'base'), '', location.href);
   hidePicker();
   viewUrl = location.href;
   invite = source;
@@ -668,14 +792,14 @@ async function prepare() {
       source = {...checkedInvite(module, data), external: true};
     }
     if (!confirmDisconnect()) {
-      history.replaceState(null, '', viewUrl);
+      restoreEntry();
       return;
     }
     setView(source, root);
     if (!root) label($('status'), msg('reviewInvite'));
   } catch (e) {
     if (request !== routeRequest || url.href !== location.href) return;
-    if (session) history.replaceState(null, '', viewUrl);
+    if (session) restoreEntry();
     else { setView(null); label($('status'), msg('offline')); }
     error(diagnostic(e));
   }
@@ -705,31 +829,27 @@ function hidePicker() {
   $('close-picker').hidden = true;
   $('verandas').replaceChildren(publicRow);
   $('no-verandas').hidden = true;
-  if (pendingClose) { pendingClose(false); pendingClose = null; }
 }
 
-function openPicker(push) {
+function openPicker() {
   if (dialog.open) return;
   if (prefs.open) return;
   closeSettings(false);
-  // Only a document-local marker goes in history, never the invitation or keys.
-  if (push) history.pushState({engawaPicker: pageKey, revision}, '');
   dialog.append($('language-setting'), $('picker'));
   $('picker').hidden = false;
   $('close-picker').hidden = false;
   $('show-picker').setAttribute('aria-expanded', 'true');
   dialog.showModal();
+  syncNav();
   $('close-picker').focus();
   refreshPicker();
 }
 
-function dismissPicker(switching = false) {
-  if (!dialog.open) return Promise.resolve(true);
-  if (pendingClose) return Promise.resolve(false);
-  ++pickerRevision;
-  // Scrub the forward entry too when committing a switch away from an invite.
-  if (switching) history.replaceState(history.state, '', cleanBase());
-  return new Promise(resolve => { pendingClose = resolve; history.back(); });
+function dismissPicker() {
+  if (!dialog.open) return true;
+  hidePicker();
+  syncNav();
+  return true;
 }
 
 async function refreshPicker(focus) {
@@ -768,7 +888,7 @@ async function refreshPicker(focus) {
         if (entry.unsaved && action !== 'open') continue;
         const button = document.createElement('button');
         button.type = 'button'; button.dataset.action = action; label(button, text);
-        button.onclick = () => { if (!pickerBusy && !pendingClose) pickerAction(entry, action); };
+        button.onclick = () => { if (!pickerBusy) pickerAction(entry, action); };
         actions.append(button);
         if (focus?.id === entry.id && focus.action === action) nextFocus = button;
       }
@@ -825,7 +945,7 @@ function localInvite(module, record, id) {
 }
 
 async function openLocal({id, newName}) {
-  if (pickerBusy || pendingClose) return;
+  if (pickerBusy) return;
   const current = ++pickerRevision;
   pickerBusy = true;
   pickerError();
@@ -855,7 +975,8 @@ async function openLocal({id, newName}) {
       await saveOwned(source.id, newName, source.route, source.hostSeed).catch(() => { throw new UiError(storageError); });
       if (current !== pickerRevision) return;
     }
-    if (!await dismissPicker(true)) return;
+    await unwind(0);
+    if (current !== pickerRevision) return;
     history.replaceState(null, '', cleanBase());
     if (newName) $('new-veranda').reset();
     setView(source);
@@ -1129,11 +1250,13 @@ async function connect(mode, release) {
 
 async function mutate(action, accepted, needsConnection = true) {
   const s = session;
-  if (!s?.guest || (needsConnection && !s.ready) || s.busy) return;
+  if (!s?.guest || (needsConnection && !s.ready) || s.busy) return false;
   s.busy = true; error(); controls();
+  let ok = false;
   try {
     await action(s);
-    if (session === s && accepted) accepted(s);
+    ok = session === s;
+    if (ok && accepted) accepted(s);
   } catch (e) {
     if (session === s) {
       if (prefs.open) label($('pref-notice'), diagnostic(e));
@@ -1144,14 +1267,15 @@ async function mutate(action, accepted, needsConnection = true) {
   } finally {
     if (session === s) { s.busy = false; controls(); }
   }
+  return ok;
 }
 
 publicButton.onclick = () => {
-  if (pickerBusy || pendingClose) return;
+  if (pickerBusy) return;
   if (invite?.builtin && session) dismissPicker();
   else openLocal({id: publicVeranda.id});
 };
-$('show-picker').onclick = () => openPicker(true);
+$('show-picker').onclick = () => openPicker();
 $('close-picker').onclick = () => dismissPicker();
 dialog.addEventListener('cancel', event => { event.preventDefault(); dismissPicker(); });
 $('new-veranda').onsubmit = e => {
@@ -1227,6 +1351,7 @@ $('room-management').onclick = () => {
   label($('manage-notice'), '');
   label($('manage-room-name'), '#' + (room.alias || room.name));
   manage.showModal();
+  syncNav();
   controls();
   $('rename-name').focus();
 };
@@ -1267,9 +1392,12 @@ $('share-veranda').onclick = async () => {
 $('join').onclick = () => connect(invite?.direct ? 'direct' : 'lobby');
 $('retry').onclick = () => { if (confirmDisconnect()) connect(session?.mode || retryMode); };
 $('open-lobby').onclick = () => connect('lobby');
-$('back-to-lobby').onclick = () => mutate(s => s.guest.leave_room(), s => { s.mode = 'lobby'; }, false);
-$('leave').onclick = () => {
+$('back-to-lobby').onclick = leaveRoom;
+$('leave').onclick = async () => {
   if (!confirmDisconnect()) return;
+  const view = revision;
+  await unwind(0);
+  if (view !== revision) return;
   history.replaceState(null, '', cleanBase());
   setView(null, true);
   $('picker-title').focus();
@@ -1307,21 +1435,25 @@ $('compose').onsubmit = e => {
   mutate(s => s.guest.send(text, postingHandle || undefined, postingTrip), () => { if ($('draft').value === text) $('draft').value = ''; });
 };
 window.addEventListener('popstate', event => {
-  closeSettings(false);
-  if (dialog.open) {
-    const resolve = pendingClose;
-    pendingClose = null;
-    hidePicker();
-    const returned = location.href === viewUrl;
-    resolve?.(returned);
-    if (returned) return;
+  if (navSkip > 0) { // Traversal we requested ourselves.
+    --navSkip;
+    navWaiters.shift()?.();
+    return;
   }
-  if (event.state?.engawaPicker === pageKey) {
-    if (event.state.revision === revision && location.href === viewUrl) openPicker(false);
-    else history.replaceState(null, '', viewUrl); // Forward to a sheet for a previous selection.
-  } else if (location.href !== viewUrl) prepare();
+  const state = ours(event.state) ? event.state : null;
+  const pos = state ? state.pos : location.href === viewUrl ? 0 : -1;
+  if (pos < 0) { // An entry that is not part of this view: validate it like a new document.
+    closeSheets();
+    trail.length = 0;
+    prepare();
+  } else if (pos < trail.length) navigateBack(pos);
+  else if (pos > trail.length) navigateForward(pos, state?.kind);
 });
-window.addEventListener('hashchange', () => { if (location.href !== viewUrl) prepare(); });
+window.addEventListener('hashchange', () => {
+  if (ours(history.state) || location.href === viewUrl) return;
+  trail.length = 0;
+  prepare();
+});
 window.addEventListener('pagehide', () => { ++routeRequest; hidePicker(); invite = null; stop(); });
 window.addEventListener('pageshow', e => { if (e.persisted) prepare(); });
 prepare();
