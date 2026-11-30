@@ -18,7 +18,7 @@ const publicRow = $('verandas').querySelector('[data-id="public"]');
 const publicButton = publicRow.querySelector('[data-action="open"]');
 $('public-title').textContent = publicVeranda.label;
 const pageKey = crypto.getRandomValues(new Uint32Array(2)).join('-');
-let viewUrl = location.href, routeRequest = 0;
+let routeRequest = 0;
 let pickerRevision = 0, pickerBusy = false;
 const identityKey = 'engawa.posting-identity.v1';
 let postingHandle = '', postingTrip = false;
@@ -35,8 +35,9 @@ const manage = $('room-manage');
 const trail = [];
 let navSkip = 0, navLock = false, leaving = false, roomExit = null;
 const navWaiters = [];
+let cursor = 0, baseIndex = 0, pendingRoute = null;
 
-function stamp(pos, kind) { return {engawa: pageKey, view: revision, pos, kind}; }
+function stamp(pos, kind) { return {engawa: pageKey, view: revision, pos, kind, index: baseIndex + pos}; }
 function ours(state) { return state?.engawa === pageKey && state.view === revision; }
 
 function levels() {
@@ -61,7 +62,7 @@ function unwind(to, from = trail.length) {
 }
 
 function syncNav() {
-  if (navLock || leaving) return;
+  if (navLock || leaving || pendingRoute) return;
   const want = levels();
   let c = 0;
   while (c < trail.length && c < want.length && trail[c] === want[c]) c++;
@@ -79,12 +80,17 @@ function syncNav() {
   for (let i = c; i < want.length; i++) {
     trail.push(want[i]);
     history.pushState(stamp(trail.length, want[i]), '', cleanBase());
+    cursor = baseIndex + trail.length;
   }
 }
 
 function restoreEntry() {
-  const top = trail.at(-1);
-  history.replaceState(stamp(trail.length, top ?? 'base'), '', top ? cleanBase() : viewUrl);
+  const target = baseIndex + trail.length;
+  if (cursor === target) return;
+  navLock = true;
+  ++navSkip;
+  navWaiters.push(() => { navLock = false; syncNav(); });
+  history.go(target - cursor);
 }
 
 function closeSheets() {
@@ -737,12 +743,14 @@ function confirmDisconnect() {
 function setView(source, root = false) {
   ++revision;
   ++routeRequest;
+  pendingRoute = null;
+  baseIndex = cursor;
   trail.length = 0;
   roomExit = null;
   leaving = false;
   history.replaceState(stamp(0, 'base'), '', location.href);
+  closeSheets();
   hidePicker();
-  viewUrl = location.href;
   invite = source;
   if (invite) loadIdentity();
   if (invite?.external) {
@@ -781,6 +789,7 @@ function checkedInvite(module, data) {
 
 async function prepare() {
   const url = new URL(location.href), request = ++routeRequest;
+  pendingRoute = url.href;
   const root = !url.hash && !url.search && !url.username && !url.password;
   let source;
   try {
@@ -802,6 +811,11 @@ async function prepare() {
     if (session) restoreEntry();
     else { setView(null); label($('status'), msg('offline')); }
     error(diagnostic(e));
+  } finally {
+    if (request === routeRequest) {
+      pendingRoute = null;
+      syncNav();
+    }
   }
 }
 
@@ -1434,25 +1448,31 @@ $('compose').onsubmit = e => {
   const text = $('draft').value;
   mutate(s => s.guest.send(text, postingHandle || undefined, postingTrip), () => { if ($('draft').value === text) $('draft').value = ''; });
 };
-window.addEventListener('popstate', event => {
-  if (navSkip > 0) { // Traversal we requested ourselves.
+function traverse(state) {
+  const local = state?.engawa === pageKey;
+  // A new fragment navigation creates an unstamped entry immediately after the
+  // current one. Record its physical position before validation, even if rejected.
+  cursor = local ? state.index : cursor + 1;
+  if (!local) history.replaceState({engawa: pageKey, view: -1, index: cursor}, '');
+  if (navSkip > 0) {
     --navSkip;
     navWaiters.shift()?.();
     return;
   }
-  const state = ours(event.state) ? event.state : null;
-  const pos = state ? state.pos : location.href === viewUrl ? 0 : -1;
-  if (pos < 0) { // An entry that is not part of this view: validate it like a new document.
-    closeSheets();
-    trail.length = 0;
-    prepare();
-  } else if (pos < trail.length) navigateBack(pos);
-  else if (pos > trail.length) navigateForward(pos, state?.kind);
-});
+  ++routeRequest;
+  pendingRoute = null;
+  if (ours(state)) {
+    if (state.pos < trail.length) navigateBack(state.pos);
+    else if (state.pos > trail.length) navigateForward(state.pos, state.kind);
+  } else if (local && state.pos > 0 && cursor > baseIndex + trail.length) {
+    // Forward into a discarded view must not move the base of the live stack.
+    restoreEntry();
+  } else prepare();
+}
+window.addEventListener('popstate', event => traverse(event.state));
 window.addEventListener('hashchange', () => {
-  if (ours(history.state) || location.href === viewUrl) return;
-  trail.length = 0;
-  prepare();
+  if (history.state?.engawa === pageKey || pendingRoute === location.href) return;
+  traverse(history.state);
 });
 window.addEventListener('pagehide', () => { ++routeRequest; hidePicker(); invite = null; stop(); });
 window.addEventListener('pageshow', e => { if (e.persisted) prepare(); });

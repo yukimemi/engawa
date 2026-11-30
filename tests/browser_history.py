@@ -74,7 +74,7 @@ def scenario(browser, base, name, options):
     enter('雑談')
     assert page.evaluate('history.length') == base_len + 1
     saved = state()
-    assert set(saved) == {'engawa', 'view', 'pos', 'kind'} and saved['kind'] == 'room' and saved['pos'] == 1
+    assert set(saved) == {'engawa', 'view', 'pos', 'kind', 'index'} and saved['kind'] == 'room' and saved['pos'] == 1
     assert '#' not in page.url
     page.go_back()
     in_lobby()
@@ -146,6 +146,44 @@ def scenario(browser, base, name, options):
     page.go_forward()
     in_lobby()
     assert len(sockets) == sockets_before
+
+    # Switching verandas leaves an obsolete picker entry ahead of the new base.
+    loc('#show-picker').click()
+    loc('#new-veranda-name').fill(f'History {name} B')
+    page.once('dialog', lambda dialog: dialog.accept())
+    loc('#new-veranda button[type=submit]').click()
+    expect(loc('#veranda-name')).to_contain_text(f'History {name} B')
+    in_lobby()
+    base_state = state()
+    page.go_forward()
+    at(0)
+    assert state() == base_state
+    expect(loc('#picker-dialog')).to_be_hidden()
+    enter('雑談')
+    page.go_back()
+    in_lobby()
+    at(0)
+
+    # Invalid and declined invitations must return to the original room entry,
+    # rather than stamping the rejected fragment as another copy of that room.
+    loc('#share-veranda').click()
+    invite = loc('#share-link').input_value()
+    enter('雑談')
+    loc('#draft').fill('keep this draft')
+    room_state = state()
+    page.evaluate("location.hash = 'invalid'")
+    expect(loc('#error')).to_be_visible()
+    at(1)
+    assert state() == room_state and page.url == base
+    expect(loc('#draft')).to_have_value('keep this draft')
+    page.once('dialog', lambda dialog: dialog.dismiss())
+    page.evaluate('(url) => { location.href = url; }', invite)
+    at(1)
+    assert state() == room_state and page.url == base
+    expect(loc('#draft')).to_have_value('keep this draft')
+    page.go_back()
+    in_lobby()
+    at(0)
 
     # The in-app back button and the browser agree: the entry is dropped, Back then leaves the page.
     enter('雑談')
