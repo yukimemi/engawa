@@ -62,7 +62,7 @@ function unwind(to, from = trail.length) {
 }
 
 function syncNav() {
-  if (navLock || leaving || pendingRoute) return;
+  if (navSkip || navLock || leaving || pendingRoute) return;
   const want = levels();
   let c = 0;
   while (c < trail.length && c < want.length && trail[c] === want[c]) c++;
@@ -989,8 +989,9 @@ async function openLocal({id, newName}) {
       await saveOwned(source.id, newName, source.route, source.hostSeed).catch(() => { throw new UiError(storageError); });
       if (current !== pickerRevision) return;
     }
+    if (navSkip || navLock) return;
     await unwind(0);
-    if (current !== pickerRevision) return;
+    if (current !== pickerRevision) { syncNav(); return; }
     history.replaceState(null, '', cleanBase());
     if (newName) $('new-veranda').reset();
     setView(source);
@@ -1408,7 +1409,7 @@ $('retry').onclick = () => { if (confirmDisconnect()) connect(session?.mode || r
 $('open-lobby').onclick = () => connect('lobby');
 $('back-to-lobby').onclick = leaveRoom;
 $('leave').onclick = async () => {
-  if (!confirmDisconnect()) return;
+  if (navSkip || navLock || !confirmDisconnect()) return;
   const view = revision;
   await unwind(0);
   if (view !== revision) return;

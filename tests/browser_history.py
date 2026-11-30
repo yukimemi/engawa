@@ -147,14 +147,32 @@ def scenario(browser, base, name, options):
     in_lobby()
     assert len(sockets) == sockets_before
 
-    # Switching verandas leaves an obsolete picker entry ahead of the new base.
+    def update_during_traversal():
+        # Force controls() (also called by incoming snapshots) between the
+        # history.go request and its real asynchronous popstate.
+        page.evaluate("""() => {
+            const go = history.go;
+            history.go = function(delta) {
+                history.go = go;
+                go.call(this, delta);
+                document.getElementById('draft').dispatchEvent(new Event('input'));
+            };
+        }""")
+
+    # Switch from a room with a picker open while the old room is still active.
+    enter('雑談')
+    loc('#open-settings').click()
     loc('#show-picker').click()
+    at(2)
+    update_during_traversal()
     loc('#new-veranda-name').fill(f'History {name} B')
     page.once('dialog', lambda dialog: dialog.accept())
     loc('#new-veranda button[type=submit]').click()
     expect(loc('#veranda-name')).to_contain_text(f'History {name} B')
     in_lobby()
     base_state = state()
+    assert base_state['index'] == 0
+    assert page.evaluate('history.length') == base_len + 2
     page.go_forward()
     at(0)
     assert state() == base_state
@@ -190,6 +208,18 @@ def scenario(browser, base, name, options):
     loc('#back-to-lobby').click()
     in_lobby()
     at(0)
+
+    # Disconnect from settings with the same reconciliation race.
+    enter('雑談')
+    loc('#open-settings').click()
+    loc('#session-menu summary').click()
+    update_during_traversal()
+    page.once('dialog', lambda dialog: dialog.accept())
+    loc('#leave').click()
+    expect(loc('#picker')).to_be_visible()
+    expect(loc('#chat')).to_be_hidden()
+    at(0)
+    assert state()['index'] == 0
     page.go_back()
     expect(page).to_have_url('about:blank')
 
