@@ -36,7 +36,16 @@
     :focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; } .actions { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; }
     #messages { overflow: auto; max-height: 45vh; padding: 0; margin: 0; list-style: none; } #messages li { padding: .55rem 0; border-top: 1px solid var(--line); } #messages p { margin: .2rem 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
     .retract { margin-left: .6rem; font-size: .85rem; } label { display: block; margin-top: .8rem; } textarea { display: block; width: 100%; padding: .6rem; margin: .25rem 0; resize: vertical; } #compose .actions { justify-content: space-between; } footer { font-size: .86rem; }
-    .rooms { list-style: none; margin: 0; padding: 0; } .rooms button[data-room-id] { display: grid; width: 100%; gap: .15rem; text-align: start; overflow-wrap: anywhere; margin: .4rem 0; } .room-settings { font-size: .85rem; padding: .2rem .65rem; }
+    .rooms { list-style: none; margin: 0; padding: 0; }
+    .rooms li { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: stretch; border-bottom: 1px solid var(--line); }
+    .rooms button[data-room-id] { display: grid; gap: 0; text-align: start; overflow-wrap: anywhere; padding: .35rem .6rem; border-color: transparent; }
+    .rooms small { font-size: .8rem; }
+    .room-settings { border-color: transparent; min-width: 44px; padding: .25rem; }
+    .room-settings::before { content: '⋯'; font-size: 1.35rem; }
+    #directory-header { display: flex; align-items: center; justify-content: space-between; gap: .5rem; margin-bottom: .5rem; }
+    #directory-header h1 { margin: 0; }
+    #create-dialog { padding: 1rem; }
+    #hidden-room-list { margin-top: .75rem; padding-top: .5rem; }
     #room-prefs { padding: 1rem; } #room-prefs p, #invite-official { overflow-wrap: anywhere; }
     details { margin-top: 1rem; border-top: 1px solid var(--line); padding-top: .75rem; } summary { cursor: pointer; }
     input, select { width: 100%; min-height: 44px; padding: .45rem; margin: .2rem 0 .65rem; }
@@ -47,9 +56,12 @@
     .sender-actions code, #moderation-rules bdi { overflow-wrap: anywhere; white-space: pre-wrap; }
     #moderation-rules { list-style: none; padding: 0; } #moderation-rules li { padding-block: .5rem; border-top: 1px solid var(--line); }
     .rooms button[aria-current="true"] { border-color: var(--accent); box-shadow: inset .25rem 0 var(--accent); background: color-mix(in srgb, var(--accent) 16%, var(--panel)); }
-    body.split { max-width: 100rem; }
-    .split #room-layout { display: grid; grid-template-columns: clamp(16rem, 26vw, 22rem) minmax(0, 1fr); gap: 1rem; align-items: stretch; }
-    .split #directory, .split #room-prompt { min-width: 0; height: max(32rem, calc(100dvh - 14rem)); margin-bottom: 0; }
+    body.split { max-width: 100rem; padding: .5rem; }
+    .split > header { margin: 0 0 .5rem; }
+    .split #language-setting { margin-bottom: .25rem; }
+    .split #directory, .split #room-prompt { padding: .75rem; }
+    .split #room-layout { display: grid; grid-template-columns: clamp(14rem, 24vw, 19rem) minmax(0, 1fr); gap: .5rem; align-items: stretch; }
+    .split #directory, .split #room-prompt { min-width: 0; height: max(24rem, calc(100dvh - 10rem)); margin-bottom: 0; }
     .split #directory { overflow: auto; }
     .split #room-prompt { display: grid; place-content: center; text-align: center; }
     .split #room-layout { margin-bottom: 1rem; }
@@ -179,14 +191,18 @@
     </dialog>
     <div id="room-layout">
     <section id="directory" hidden aria-labelledby="directory-title">
-      <h1 id="directory-title" tabindex="-1" data-ja="部屋一覧">Rooms</h1>
-      <p class="muted" data-ja="履歴の設定を確認してから入室してください。最近の活動がない部屋にも、最初のひとりとして入れます。">Check the history policy before entering. You can be the first to enter a room with no recent activity.</p>
+      <div id="directory-header">
+        <h1 id="directory-title" tabindex="-1" data-ja="部屋一覧">Rooms</h1>
+        <button id="open-create" type="button" aria-haspopup="dialog" aria-controls="create-dialog" data-ja="＋ 作成">+ Create</button>
+      </div>
+      <p class="muted" data-ja="履歴あり：直近7日・最大200件を同期。その場だけ：履歴なし。最近の活動がなくても入室できます。">History: syncs up to 200 posts from the last 7 days. Live only: no history. You can enter even without recent activity.</p>
       <ul id="rooms" class="rooms" aria-labelledby="directory-title"></ul>
       <p id="no-rooms" class="muted" data-ja="部屋を探しています。">Looking for rooms…</p>
-      <details id="hidden-room-list"><summary data-ja="この端末で非表示の部屋">Hidden rooms on this device</summary>
+      <details id="hidden-room-list"><summary><span data-ja="非表示の部屋">Hidden rooms</span> (<span id="hidden-count">0</span>)</summary>
         <ul id="hidden-rooms" class="rooms"></ul><p id="no-hidden-rooms" class="muted" data-ja="ミュート・ブロック中の部屋はありません。">No muted or blocked rooms.</p>
       </details>
-      <details><summary data-ja="部屋を作る">Create a room</summary>
+      <dialog id="create-dialog" aria-labelledby="create-title">
+        <h2 id="create-title" data-ja="部屋を作る">Create a room</h2>
         <form id="create" autocomplete="off">
           <label for="name" data-ja="部屋の名前（96バイト以内）">Room name (up to 96 bytes)</label><input id="name" maxlength="96" required spellcheck="false">
           <label for="history" data-ja="履歴（作成後は変更できません）">History (cannot be changed later)</label>
@@ -194,7 +210,9 @@
           <button class="primary" type="submit" disabled data-ja="作成して入室">Create and enter</button>
         </form>
         <p class="muted" data-ja="作成した部屋はこのブラウザーだけで改名・閉鎖できます。サイトデータを消すと管理鍵も失われます。">Only this browser can rename or close a room you create here. Clearing site data also removes its management key.</p>
-      </details>
+        <p id="create-error" role="alert"></p>
+        <button id="close-create" type="button" data-ja="閉じる">Close</button>
+      </dialog>
     </section>
     <section id="chat" hidden aria-labelledby="room-name">
       <div id="chat-view">

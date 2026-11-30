@@ -24,6 +24,7 @@ const identityKey = 'engawa.posting-identity.v1';
 let postingHandle = '', postingTrip = false;
 const wide = matchMedia('(min-width: 48rem)');
 const settings = $('settings-dialog');
+const createDialog = $('create-dialog');
 const messages = $('messages');
 const draft = $('draft');
 const footer = document.querySelector('footer');
@@ -98,6 +99,13 @@ $('open-settings').onclick = () => openSettings($('open-settings'));
 $('posting-identity').onclick = () => openSettings($('posting-identity'), true);
 $('close-settings').onclick = () => closeSettings();
 settings.oncancel = e => { e.preventDefault(); closeSettings(); };
+$('open-create').onclick = () => {
+  label($('create-error'), '');
+  createDialog.showModal();
+  $('name').focus();
+};
+$('close-create').onclick = () => createDialog.close();
+$('hidden-room-list').ontoggle = controls;
 
 function resizeDraft() {
   if ($('chat').hidden) return;
@@ -130,6 +138,10 @@ resizeViewport();
 $('language').value = language;
 function changeLanguage(value) {
   renderLanguage(value);
+  if (session) {
+    renderRooms($('rooms'), session.rooms);
+    renderRooms($('hidden-rooms'), session.hiddenRooms);
+  }
   $('language').value = language;
   wasm?.setLanguage(language);
   for (const input of document.querySelectorAll('input:invalid, textarea:invalid')) {
@@ -373,12 +385,14 @@ $('current-room-prefs').onclick = () => openPrefs(session?.currentRoom?.id);
 $('pref-done').onclick = () => prefs.close();
 prefs.onclose = () => {
   if (document.activeElement === document.body || document.activeElement?.closest('[hidden]')) {
-    if (!$('directory').hidden) {
+    if (settings.open) {
+      ($('current-room-prefs').hidden ? $('close-settings') : $('current-room-prefs')).focus();
+    } else if (!$('directory').hidden) {
       const row = Array.from($('rooms').children).find(n => n.dataset.id === prefId);
       (row?.querySelector('.room-settings') ?? $('hidden-room-list').querySelector('summary')).focus();
     } else if (!$('connection').hidden) {
       ($('invite-blocked').hidden ? $('open-lobby') : $('restore-invite')).focus();
-    } else if (!$('chat').hidden) $('current-room-prefs').focus();
+    } else if (!$('chat').hidden) $('open-settings').focus();
   }
   prefId = null;
 };
@@ -459,6 +473,10 @@ function controls() {
   label($('settings-room-name'), roomLabel);
   label($('room-policy'), room ? policy(room.history, s?.archive) : '');
   $('room-management').hidden = !inRoom || !s.canManage;
+  if (!inRoom || !s.canManage) $('rename-form').reset();
+  $('current-room-prefs').hidden = directory && (s.rooms.some(r => r.id === room?.id) ||
+    ($('hidden-room-list').open && s.hiddenRooms.some(r => r.id === room?.id)));
+  if (settings.open && focused === $('current-room-prefs') && $('current-room-prefs').hidden) $('close-settings').focus();
   $('rename-room').disabled = !!s?.busy || !$('rename-name').value.trim();
   $('close-room').disabled = !!s?.busy;
   $('share-room').hidden = !inRoom || !s.relay;
@@ -501,6 +519,8 @@ function controls() {
   $('back-to-lobby').disabled = !!s?.busy;
   $('directory').hidden = !directory;
   const browsing = ready && lobby && (split || !s.room) && !s.busy;
+  $('open-create').disabled = !browsing;
+  if (!directory && createDialog.open) createDialog.close();
   for (const b of $('directory').querySelectorAll('button[data-room-id]')) {
     if (b.dataset.roomId === s?.room) b.setAttribute('aria-current', 'true');
     else b.removeAttribute('aria-current');
@@ -527,7 +547,7 @@ function controls() {
   $('filter-word').disabled = filtersBusy;
   $('add-word').disabled = filtersBusy || !$('filter-word').value;
   for (const b of document.querySelectorAll('#messages button[data-action], #moderation-rules button[data-action]')) b.disabled = filtersBusy;
-  if (!dialog.open && !prefs.open && !settings.open && (revealChat || revealDirectory) &&
+  if (!dialog.open && !prefs.open && !settings.open && !createDialog.open && (revealChat || revealDirectory) &&
       (document.activeElement === document.body || focused?.closest('[hidden]'))) {
     $(revealChat ? 'room-name' : 'directory-title').focus();
   }
@@ -563,11 +583,12 @@ function stop() {
   $('draft').value = '';
   $('rooms').replaceChildren();
   $('hidden-rooms').replaceChildren(); $('hidden-room-list').open = false;
+  label($('hidden-count'), '0');
   if (prefs.open) prefs.close();
   label($('veranda-notice'), '');
   $('create').reset();
   $('rename-form').reset();
-  $('create').closest('details').open = false;
+  if (createDialog.open) createDialog.close();
   resetPortableTrip();
   resetModeration();
   $('messages').replaceChildren();
@@ -968,8 +989,13 @@ function renderRooms(list, records) {
       const owner = session;
       const settings = document.createElement('button');
       settings.type = 'button'; settings.className = 'room-settings'; settings.setAttribute('aria-haspopup', 'dialog');
-      label(settings, msg('roomSettings'));
       settings.onclick = () => { if (owner === session && row.isConnected) openPrefs(r.id); };
+      b.oncontextmenu = e => { e.preventDefault(); settings.click(); };
+      b.onkeydown = e => {
+        if (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) {
+          e.preventDefault(); settings.click();
+        }
+      };
       row.append(settings);
       b.onclick = () => {
         if (owner === session && row.isConnected && !b.disabled && r.id !== session.room && confirmRoomChange()) {
@@ -981,7 +1007,12 @@ function renderRooms(list, records) {
     const b = row.firstElementChild;
     row.dataset.visibility = r.visibility;
     label(b.children[0], '#' + (r.alias || r.name));
-    label(b.children[1], parts(msg(r.history ? 'history' : 'live'), r.visibility === 'normal' ? msg(r.active ? 'active' : 'inactive') : visibilityLabel(r.visibility)));
+    label(b.children[1], parts(msg(r.history ? 'shortHistory' : 'shortLive'), r.visibility === 'normal' ? msg(r.active ? 'active' : 'inactive') : visibilityLabel(r.visibility)));
+    b.title = String(msg(r.history ? 'history' : 'live'));
+    const settings = row.querySelector('.room-settings');
+    const settingsName = String(msg('roomRowSettings', r.alias || r.name));
+    settings.setAttribute('aria-label', settingsName);
+    settings.title = settingsName;
     if (row !== next) {
       const focused = row.contains(document.activeElement) ? document.activeElement : null;
       list.insertBefore(row, next);
@@ -1048,6 +1079,7 @@ async function connect(mode, release) {
       }
       const active = snapshot.currentRoom;
       if (s.currentRoom?.id !== active?.id) {
+        closeSettings(false);
         if (!active && snapshot.hiddenRooms?.some(r => r.id === s.currentRoom?.id && r.visibility === 'blocked') && Array.isArray(snapshot.rooms)) s.mode = 'lobby';
         $('draft').value = '';
         $('rename-form').reset();
@@ -1069,6 +1101,7 @@ async function connect(mode, release) {
         renderRooms($('rooms'), s.rooms); renderRooms($('hidden-rooms'), s.hiddenRooms);
         $('no-rooms').hidden = !!s.rooms.length; label($('no-rooms'), msg('emptyRooms'));
         $('no-hidden-rooms').hidden = !!s.hiddenRooms.length;
+        label($('hidden-count'), String(s.hiddenRooms.length));
       }
       label($('status'), snapshot.status);
       renderMessages(snapshot.messages);
@@ -1095,7 +1128,11 @@ async function mutate(action, accepted, needsConnection = true) {
     await action(s);
     if (session === s && accepted) accepted(s);
   } catch (e) {
-    if (session === s) { if (prefs.open) label($('pref-notice'), diagnostic(e)); else error(diagnostic(e)); }
+    if (session === s) {
+      if (prefs.open) label($('pref-notice'), diagnostic(e));
+      else if (createDialog.open) label($('create-error'), diagnostic(e));
+      else error(diagnostic(e));
+    }
   } finally {
     if (session === s) { s.busy = false; controls(); }
   }
@@ -1168,11 +1205,11 @@ $('rename-name').oninput = controls;
 $('rename-form').onsubmit = event => {
   event.preventDefault();
   const id = session?.currentRoom?.id, name = $('rename-name').value.trim();
-  if (id && name && session.canManage) mutate(s => s.guest.rename_room(id, name), () => $('rename-form').reset(), false);
+  if (settings.open && id && name && session.canManage) mutate(s => s.guest.rename_room(id, name), () => $('rename-form').reset(), false);
 };
 $('close-room').onclick = () => {
   const room = session?.currentRoom;
-  if (room && session.canManage && window.confirm(msg('closeConfirm', room.name))) {
+  if (settings.open && room && session.canManage && window.confirm(msg('closeConfirm', room.name))) {
     mutate(s => s.guest.close_room(room.id), undefined, false);
   }
 };
@@ -1208,7 +1245,12 @@ $('create').onsubmit = e => {
   e.preventDefault();
   const name = $('name').value.trim(), history = $('history').value === 'on';
   if (!name || $('create').querySelector('button').disabled || !confirmRoomChange()) return;
-  mutate(s => s.guest.create(name, history), () => { $('create').reset(); $('create').closest('details').open = false; });
+  label($('create-error'), '');
+  mutate(s => s.guest.create(name, history), () => {
+    $('create').reset();
+    if (createDialog.open) createDialog.close();
+    $('room-name').focus();
+  });
 };
 $('draft').oninput = controls;
 $('draft').onkeydown = e => {

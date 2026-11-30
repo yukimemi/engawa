@@ -17,6 +17,10 @@ def check(host, guest, invite, official, room_id):
             page.locator('#close-settings').click()
 
     def open_preferences(page):
+        row = page.locator(visible).locator('.room-settings')
+        if page.locator('#open-settings').count() and row.is_visible():
+            row.click()
+            return
         if page.locator('#open-settings').count():
             page.locator('#open-settings').click()
         page.locator('#current-room-prefs').click()
