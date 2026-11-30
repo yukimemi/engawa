@@ -155,6 +155,7 @@ def check_lobby(engine, host, guest, room_url, lobby_url, desktop_room, phone_la
         expect(host.locator('#management')).to_be_hidden()
         expect(other.locator('#room-management')).to_be_hidden()
         guest.locator('#open-settings').click()
+        guest.locator('#room-management').click()
         renamed = phone_room + '-renamed'
         guest.locator('#rename-name').fill(renamed)
         guest.locator('#rename-room').click()

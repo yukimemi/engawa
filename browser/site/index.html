@@ -248,16 +248,7 @@
       <p id="live-exit-note" class="muted" hidden data-ja="同じ縁側で部屋を移っても、入室中に届いた発言はメモリーに残ります（最近の16部屋、各7日・200件まで）。不在中は受信せず、縁側の切断・切り替え・再読み込みで消えます。">Posts received while you are in a room stay in memory when you visit other rooms on this veranda (the last 16 rooms, up to 7 days and 200 posts each). You receive nothing while away. Disconnecting, switching verandas, or reloading clears these posts.</p>
       <button id="share-room" type="button" hidden data-ja="この部屋の招待リンクをコピー">Copy room invitation</button>
       <input id="room-link" aria-label="Room invitation link" data-ja-aria-label="部屋の招待リンク" readonly spellcheck="false" hidden>
-      <section id="room-management" aria-label="Room owner controls" data-ja-aria-label="作成者の部屋管理" hidden>
-        <h2 data-ja="作成者の部屋管理">Room owner controls</h2>
-        <form id="rename-form" autocomplete="off">
-          <label for="rename-name" data-ja="新しい部屋名（96バイト以内）">New room name (up to 96 bytes)</label>
-          <input id="rename-name" maxlength="96" required dir="auto">
-          <button id="rename-room" type="submit" data-ja="部屋名を変更">Rename room</button>
-        </form>
-        <button id="close-room" type="button" data-ja="部屋を閉じる">Close room</button>
-        <p class="muted" data-ja="閉鎖は取り消せません。参加者が保存した発言までは消えず、閉鎖を知らない端末や未対応の端末を強制的に退出させることはできません。">Closing a room is permanent. It does not erase saved posts or force out devices that have not received the closure or do not support it.</p>
-      </section>
+      <button id="room-management" type="button" aria-haspopup="dialog" aria-controls="room-manage" data-ja="作成者の部屋管理" hidden>Room owner controls</button>
       <details id="room-moderation"><summary data-ja="この部屋のミュート・ブロック・NGワード">Room filters</summary>
         <p class="muted" data-ja="このブラウザーのこの部屋にだけ適用されます。投稿者の判定には、名前やトリップではなく、この部屋の投稿鍵を使います。ミュートは発言を非表示にします。ブロック中は新たに届く本文を破棄し、このブラウザーからその投稿者の本文を履歴として共有しません。">These rules apply only to this room in this browser. Senders are identified by their room posting key, not their name or tripcode. Muting hides their posts. Blocking also drops newly received bodies and stops this browser from sharing their bodies through history.</p>
         <ul id="moderation-rules" aria-label="Current room filters" data-ja-aria-label="この部屋のルール一覧"></ul>
@@ -294,6 +285,19 @@
         <p id="portable-status" role="status"></p>
       </details>
       <div id="settings-session"></div>
+    </dialog>
+    <dialog id="room-manage" aria-labelledby="manage-title">
+      <h2 id="manage-title" data-ja="作成者の部屋管理">Room owner controls</h2>
+      <p id="manage-room-name" dir="auto"></p>
+      <form id="rename-form" autocomplete="off">
+        <label for="rename-name" data-ja="新しい部屋名（96バイト以内）">New room name (up to 96 bytes)</label>
+        <input id="rename-name" maxlength="96" required dir="auto">
+        <button id="rename-room" type="submit" data-ja="部屋名を変更">Rename room</button>
+      </form>
+      <button id="close-room" type="button" data-ja="部屋を閉じる">Close room</button>
+      <p class="muted" data-ja="閉鎖は取り消せません。参加者が保存した発言までは消えず、閉鎖を知らない端末や未対応の端末を強制的に退出させることはできません。">Closing a room is permanent. It does not erase saved posts or force out devices that have not received the closure or do not support it.</p>
+      <p id="manage-notice" role="alert"></p>
+      <button id="manage-done" type="button" data-ja="閉じる">Close</button>
     </dialog>
     <section id="room-prompt" hidden aria-labelledby="room-prompt-title">
       <h1 id="room-prompt-title" data-ja="部屋を選んでください">Choose a room</h1>

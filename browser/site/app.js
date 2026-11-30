@@ -25,11 +25,13 @@ let postingHandle = '', postingTrip = false;
 const wide = matchMedia('(min-width: 48rem)');
 const settings = $('settings-dialog');
 const createDialog = $('create-dialog');
+const manage = $('room-manage');
 const messages = $('messages');
 const draft = $('draft');
 const footer = document.querySelector('footer');
 const pageHeader = document.querySelector('body > header');
 let settingsTrigger, viewportFrame, following = true, sizedDraft;
+let manageId;
 
 function place(parent, ...nodes) {
   for (const node of nodes) if (node.parentElement !== parent) parent.append(node);
@@ -75,6 +77,7 @@ function roomSurface(inRoom) {
 function closeSettings(restore = true) {
   if (!settings.open) return;
   if (prefs.open) prefs.close();
+  if (manage.open) closeManage(false);
   $('identity-settings').open = false;
   resetPortableTrip();
   settings.close();
@@ -473,7 +476,10 @@ function controls() {
   label($('settings-room-name'), roomLabel);
   label($('room-policy'), room ? policy(room.history, s?.archive) : '');
   $('room-management').hidden = !inRoom || !s.canManage;
-  if (!inRoom || !s.canManage) $('rename-form').reset();
+  if (manage.open) {
+    if (inRoom && s.canManage && room.id === manageId) label($('manage-room-name'), roomLabel);
+    else closeManage();
+  }
   $('current-room-prefs').hidden = directory && (s.rooms.some(r => r.id === room?.id) ||
     ($('hidden-room-list').open && s.hiddenRooms.some(r => r.id === room?.id)));
   if (settings.open && focused === $('current-room-prefs') && $('current-room-prefs').hidden) $('close-settings').focus();
@@ -547,7 +553,7 @@ function controls() {
   $('filter-word').disabled = filtersBusy;
   $('add-word').disabled = filtersBusy || !$('filter-word').value;
   for (const b of document.querySelectorAll('#messages button[data-action], #moderation-rules button[data-action]')) b.disabled = filtersBusy;
-  if (!dialog.open && !prefs.open && !settings.open && !createDialog.open && (revealChat || revealDirectory) &&
+  if (!dialog.open && !prefs.open && !settings.open && !createDialog.open && !manage.open && (revealChat || revealDirectory) &&
       (document.activeElement === document.body || focused?.closest('[hidden]'))) {
     $(revealChat ? 'room-name' : 'directory-title').focus();
   }
@@ -585,6 +591,7 @@ function stop() {
   $('hidden-rooms').replaceChildren(); $('hidden-room-list').open = false;
   label($('hidden-count'), '0');
   if (prefs.open) prefs.close();
+  if (manage.open) closeManage(false);
   label($('veranda-notice'), '');
   $('create').reset();
   $('rename-form').reset();
@@ -1131,6 +1138,7 @@ async function mutate(action, accepted, needsConnection = true) {
     if (session === s) {
       if (prefs.open) label($('pref-notice'), diagnostic(e));
       else if (createDialog.open) label($('create-error'), diagnostic(e));
+      else if (manage.open) label($('manage-notice'), diagnostic(e));
       else error(diagnostic(e));
     }
   } finally {
@@ -1202,14 +1210,40 @@ $('share-room').onclick = async () => {
 };
 $('closed-room-lobby').onclick = () => connect('lobby');
 $('rename-name').oninput = controls;
+function closeManage(restore = true) {
+  manageId = null;
+  manage.close();
+  $('rename-form').reset();
+  if (restore && settings.open) ($('room-management').hidden ? $('close-settings') : $('room-management')).focus();
+}
+function managedRoom() {
+  const room = session?.currentRoom;
+  return manage.open && session?.canManage && room?.id === manageId ? room : null;
+}
+$('room-management').onclick = () => {
+  const room = session?.currentRoom;
+  if (!settings.open || !room || !session.canManage || manage.open) return;
+  manageId = room.id;
+  label($('manage-notice'), '');
+  label($('manage-room-name'), '#' + (room.alias || room.name));
+  manage.showModal();
+  controls();
+  $('rename-name').focus();
+};
+$('manage-done').onclick = () => closeManage();
+manage.oncancel = e => { e.preventDefault(); closeManage(); };
 $('rename-form').onsubmit = event => {
   event.preventDefault();
-  const id = session?.currentRoom?.id, name = $('rename-name').value.trim();
-  if (settings.open && id && name && session.canManage) mutate(s => s.guest.rename_room(id, name), () => $('rename-form').reset(), false);
+  const room = managedRoom(), name = $('rename-name').value.trim();
+  if (room && name) {
+    label($('manage-notice'), '');
+    mutate(s => s.guest.rename_room(room.id, name), () => $('rename-form').reset(), false);
+  }
 };
 $('close-room').onclick = () => {
-  const room = session?.currentRoom;
-  if (settings.open && room && session.canManage && window.confirm(msg('closeConfirm', room.name))) {
+  const room = managedRoom();
+  if (room && window.confirm(msg('closeConfirm', room.name)) && managedRoom()?.id === room.id) {
+    label($('manage-notice'), '');
     mutate(s => s.guest.close_room(room.id), undefined, false);
   }
 };
@@ -1252,6 +1286,15 @@ $('create').onsubmit = e => {
     $('room-name').focus();
   });
 };
+for (const list of [$('rooms'), $('hidden-rooms')]) {
+  list.onkeydown = e => {
+    if ((e.key !== 'ArrowDown' && e.key !== 'ArrowUp') || !e.target.matches('button[data-room-id]')) return;
+    const items = Array.from(list.querySelectorAll('button[data-room-id]:not(:disabled)'));
+    const next = items[items.indexOf(e.target) + (e.key === 'ArrowDown' ? 1 : -1)];
+    e.preventDefault();
+    next?.focus();
+  };
+}
 $('draft').oninput = controls;
 $('draft').onkeydown = e => {
   if (!e.isComposing && e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); $('compose').requestSubmit(); }
