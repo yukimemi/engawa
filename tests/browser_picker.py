@@ -10,7 +10,7 @@ from pathlib import Path
 import re
 import threading
 from datetime import datetime, timedelta, timezone
-from urllib.parse import urlsplit, parse_qs, urlencode
+from urllib.parse import urlsplit, parse_qs
 
 from playwright.sync_api import expect, sync_playwright
 
@@ -53,6 +53,14 @@ def run(base):
         def select(page, name):
             row(page, name).locator('[data-action=open]').click()
             expect(page.locator('#directory')).to_be_visible(timeout=60000)
+
+        def create_room(page, name, history):
+            page.locator('#open-create').click()
+            page.locator('#name').fill(name)
+            page.locator('#history').select_option('on' if history else 'off')
+            page.locator('#create button[type=submit]').click()
+            expect(page.locator('#room-name')).to_contain_text(name)
+            expect(page.locator('#chat')).to_be_visible()
 
         def enter(page, name):
             page.locator('#rooms button').filter(has_text=name).click()
@@ -107,19 +115,28 @@ def run(base):
         create.click()
         expect(home.locator('#veranda-name')).to_contain_text('海の縁側', timeout=60000)
         expect(home.locator('#directory')).to_be_visible(timeout=60000)
+        expect(home.locator('#rooms li')).to_have_count(0)
+        expect(home.locator('#no-rooms')).to_be_visible()
         open_picker(home)
         home.locator('#new-veranda-name').fill('庭の縁側')
         host_warning(home, create.click, accept=True)
         expect(home.locator('#veranda-name')).to_contain_text('庭の縁側', timeout=60000)
         expect(home.locator('#directory')).to_be_visible(timeout=60000)
+        expect(home.locator('#rooms li')).to_have_count(0)
+        expect(home.locator('#no-rooms')).to_be_visible()
         assert not urlsplit(home.url).fragment
         home.locator('#share-veranda').click()
         invite = home.locator('#share-link').input_value()
         fields = parse_qs(urlsplit(invite).fragment)
         assert set(fields) == {'v', 'kind', 'peer', 'relay', 'veranda', 'key'} and fields['v'] == ['2']
 
-        enter(home, 'もくもく')
-        expect(home.locator('#room-management')).to_be_hidden()
+        create_room(home, '作業場', False)
+        home.locator('#open-settings').click()
+        expect(home.locator('#room-management')).to_be_visible()
+        home.locator('#share-room').click()
+        live_direct = home.locator('#room-link').input_value()
+        live_id = parse_qs(urlsplit(live_direct).fragment)['room'][0]
+        home.locator('#close-settings').click()
         draft, incoming = 'まだ送らない下書き', 'スマホから庭へ'
         home.locator('#draft').fill(draft)
         open_picker(home)
@@ -146,7 +163,10 @@ def run(base):
         assert friend.url == invite
         friend.locator('#save-veranda').click()
         expect(friend.locator('#save-veranda')).to_be_disabled()
-        enter(friend, 'もくもく')
+        enter(friend, '作業場')
+        friend.locator('#open-settings').click()
+        expect(friend.locator('#room-management')).to_be_hidden()
+        friend.locator('#close-settings').click()
         # A live-only post made before the room peers meet is not replayed.
         expect(friend.locator('#status')).to_contain_text('部屋に接続しました', timeout=60000)
         # This signed handle is also the Japanese anonymous fallback. It is user data.
@@ -162,7 +182,7 @@ def run(base):
         def still_hosting():
             expect(home.locator('#picker-dialog')).to_be_hidden()
             expect(home.locator('#chat')).to_be_visible()
-            expect(home.locator('#room-name')).to_contain_text('もくもく')
+            expect(home.locator('#room-name')).to_contain_text('作業場')
             expect(home.locator('#messages').get_by_text(incoming, exact=True)).to_be_visible()
             expect(home.locator('#draft')).to_have_value(draft)
             assert home.locator('#share-link').input_value() == invite
@@ -218,16 +238,13 @@ def run(base):
         expect(home.locator('#directory')).to_be_visible()
         post(friend, '不在中の発言')
         expect(friend.locator('#messages')).to_contain_text('不在中の発言')
-        enter(home, 'もくもく')
+        enter(home, '作業場')
         expect(home.locator('#messages')).to_contain_text(incoming)
         expect(home.locator('#messages')).not_to_contain_text('不在中の発言')
         # A direct invite promotes to the same veranda session, without rejoining the room in the background.
-        live_id = friend.locator('#rooms button').filter(has_text='もくもく').get_attribute('data-room-id')
-        direct = {k: v[0] for k, v in fields.items() if k != 'kind'}
-        direct.update(room=live_id, name='もくもく', history='0')
         probe = phone()
         try:
-            probe.goto(base + '#' + urlencode(direct))
+            probe.goto(live_direct)
             probe.locator('#join').click()
             post(probe, '直接招待での発言')
             expect(probe.locator('#messages')).to_contain_text('直接招待での発言')
@@ -253,20 +270,20 @@ def run(base):
             })''', live_id)
             probe.locator('#back-to-lobby').click()
             expect(probe.locator('#directory')).to_be_visible()
-            enter(probe, 'もくもく')
+            enter(probe, '作業場')
             direct_row = probe.locator('#messages li').filter(has_text='直接招待での発言')
             expect(direct_row.locator('.retract')).to_be_visible()
             probe.locator('#open-settings').click()
             probe.locator('#session-menu > summary').click()
             probe.locator('#leave').click()
-            probe.goto(base + '#' + urlencode(direct))
+            probe.goto(live_direct)
             probe.locator('#join').click()
             expect(probe.locator('#chat')).to_be_visible()
             expect(probe.locator('#messages li')).to_have_count(0)
         finally:
             probe.close()
         back.click()
-        enter(home, '雑談')
+        create_room(home, '居間', True)
         expect(home.locator('#room-policy')).to_contain_text('30日・最大1000件')
         archive = '八日前にこの端末だけで受信した発言'
         current_time = datetime.now(timezone.utc)
@@ -290,7 +307,7 @@ def run(base):
         expect(home.locator('#live-exit-note')).to_be_hidden()
         back.click()
         expect(home.locator('#directory')).to_be_visible()
-        enter(home, '雑談')
+        enter(home, '居間')
         expect(home.locator('#messages')).to_contain_text(retained)
         back.click()
         home.locator('#open-create').click()
@@ -309,8 +326,9 @@ def run(base):
         open_picker(home)
         host_warning(home, row(home, '海の縁側').locator('[data-action=open]').click, accept=True)
         expect(home.locator('#directory')).to_be_visible(timeout=60000)
+        expect(home.locator('#rooms li')).to_have_count(0)
         expect(home.locator('#rooms button').filter(has_text=empty_room)).to_have_count(0)
-        enter(home, '雑談')
+        create_room(home, '居間', True)
         expect(home.locator('#messages')).not_to_contain_text(archive)
         expect(home.locator('#messages li')).to_have_count(0)
         post(home, '別の縁側での署名')
@@ -321,7 +339,7 @@ def run(base):
         select(home, 'うちの庭')
         home.locator('#share-veranda').click()
         assert parse_qs(urlsplit(home.locator('#share-link').input_value()).fragment) == fields
-        enter(home, 'もくもく')
+        enter(home, '作業場')
         expect(home.locator('#messages li')).to_have_count(0)
         home.locator('#back-to-lobby').click()
         enter(home, empty_room)
@@ -360,14 +378,14 @@ def run(base):
             expect(second_tab.locator('#error')).to_contain_text('閉じられて', timeout=60000)
         finally:
             second_tab.close()
-        enter(home, '雑談')
+        enter(home, '居間')
         archived_row = home.locator('#messages li').filter(has_text=archive)
         expect(archived_row).to_be_visible()
         expect(archived_row.locator('.mine')).to_be_visible()
         expect(archived_row.locator('.retract')).to_be_hidden()
         friend.goto(base)
         select(friend, '庭の縁側')
-        enter(friend, '雑談')
+        enter(friend, '居間')
         post(home, '同じ招待先で再開')
         expect(friend.locator('#messages')).to_contain_text('同じ招待先で再開', timeout=30000)
         expect(friend.locator('#room-policy')).to_contain_text('7日・最大200件')
@@ -405,7 +423,7 @@ def run(base):
         expect(unsaved).to_contain_text('未保存')
         friend.locator('#close-picker').click()
         expect(friend.locator('#picker-dialog')).to_be_hidden()
-        expect(friend.locator('#room-name')).to_have_text('#雑談')
+        expect(friend.locator('#room-name')).to_have_text('#居間')
         post(friend, '忘れても退室しない')
         expect(home.locator('#messages')).to_contain_text('忘れても退室しない', timeout=30000)
         friend.locator('#open-settings').click()

@@ -48,6 +48,7 @@ def upgrade(previous, current):
         active = current
         page.goto(base)
         page.locator('#verandas li').filter(has_text='Upgrade fixture').locator('[data-action=open]').click()
+        expect(page.locator('#rooms li')).to_have_count(1)
         page.locator('#rooms button').filter(has_text='質問').click()
         expect(post.locator('.retract')).to_be_visible()
         page.locator('#open-settings').click()

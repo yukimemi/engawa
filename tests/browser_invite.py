@@ -46,13 +46,21 @@ def disconnect(page):
     assert not urlsplit(page.url).fragment
 
 
-def check_retention(writer, reader, lobby_url, phone_label):
+def check_retention(writer, reader, lobby_url, phone_label, *, private=False):
     def reconnect(page):
         disconnect(page)
         page.goto('about:blank')  # Drop the Wasm instance; keep only the browser profile.
         page.goto(lobby_url)
         page.locator('#join').click()
         expect(page.locator('#directory')).to_be_visible(timeout=60000)
+
+    def create_room(page, name, history):
+        if not page.locator('#name').is_visible():
+            page.locator('#open-create').click()
+        page.locator('#name').fill(name)
+        page.locator('#history').select_option('on' if history else 'off')
+        page.locator('#create button[type=submit]').click()
+        expect(page.locator('#room-name')).to_contain_text(name)
 
     def enter(page, name):
         page.locator('#rooms button').filter(has_text=name).click()
@@ -63,13 +71,20 @@ def check_retention(writer, reader, lobby_url, phone_label):
         page.locator('#send').click()
         expect(page.locator('#messages').get_by_text(text, exact=True)).to_have_count(1)
 
-    enter(writer, '質問')
+    retained_name = 'retention-history' if private else '質問'
+    live_name = 'retention-live' if private else 'もくもく'
+    if private:
+        create_room(writer, retained_name, True)
+    else:
+        enter(writer, retained_name)
     post(writer, 'A wrote this alone')
+    if private:
+        expect(reader.locator('#rooms button').filter(has_text=retained_name)).to_have_count(1, timeout=60000)
     reconnect(writer)
-    enter(reader, '質問')
+    enter(reader, retained_name)
     post(reader, 'B wrote while A was away')
     expect(reader.locator('#messages')).not_to_contain_text('A wrote this alone')
-    enter(writer, '質問')
+    enter(writer, retained_name)
     owned = writer.locator('#messages li').filter(has_text='A wrote this alone')
     expect(owned.locator('.retract')).to_be_visible()
     for page in (reader, writer):
@@ -90,24 +105,27 @@ def check_retention(writer, reader, lobby_url, phone_label):
     expect(reader.get_by_text('A wrote this alone', exact=True)).to_have_count(0, timeout=30000)
     reconnect(writer)
     reconnect(reader)
-    enter(writer, '質問')
+    enter(writer, retained_name)
     expect(writer.get_by_text('B wrote while A was away', exact=True)).to_be_visible()
     expect(writer.get_by_text('A wrote this alone', exact=True)).to_have_count(0)
     writer.locator('#back-to-lobby').click()
 
-    enter(reader, 'もくもく')
+    if private:
+        create_room(reader, live_name, False)
+    else:
+        enter(reader, live_name)
     post(reader, 'Live only, never restored')
     reader.locator('#back-to-lobby').click()
-    enter(reader, 'もくもく')
+    enter(reader, live_name)
     expect(reader.get_by_text('Live only, never restored', exact=True)).to_be_visible()
     reconnect(reader)
-    enter(reader, 'もくもく')
+    enter(reader, live_name)
     expect(reader.locator('#empty')).to_be_visible()
     expect(reader.get_by_text('Live only, never restored', exact=True)).to_have_count(0)
     reader.locator('#back-to-lobby').click()
 
 
-def check_lobby(engine, host, guest, room_url, lobby_url, desktop_room, phone_label):
+def check_lobby(engine, host, guest, room_url, lobby_url, desktop_room, phone_label, *, private=False):
     back = guest.locator('#back-to-lobby')
     expect(back).to_have_text('← 部屋一覧')
     back.click()
@@ -124,7 +142,7 @@ def check_lobby(engine, host, guest, room_url, lobby_url, desktop_room, phone_la
         expect(other.locator('#invite-target')).to_contain_text(parse_qs(urlsplit(room_url).fragment)['name'][0])
         other.locator('#open-lobby').click()
         expect(other.locator('#directory')).to_be_visible(timeout=60000)
-        check_retention(guest, other, lobby_url, phone_label)
+        check_retention(guest, other, lobby_url, phone_label, private=private)
         # Create the room on a phone: its advertised endpoint is not the inviting PC.
         phone_room = 'from-phone-' + secrets.token_hex(5)
         if not guest.locator('#name').is_visible():
@@ -367,7 +385,11 @@ def smoke(binary, relay, base=None, private=False, *, portable=False, check_pref
         requests = []
         guest.on('request', lambda req: requests.append(req.url))
         host.goto(session['url'] + '/#token=' + session['token'])
-        host.locator('#rooms button').first.wait_for()
+        if private:
+            expect(host.locator('#welcome-create')).to_be_visible(timeout=30000)
+            expect(host.locator('#rooms li')).to_have_count(0)
+        else:
+            expect(host.locator('#rooms li')).to_have_count(3, timeout=30000)
         host.locator('#lobby-invite-details > summary').click()
         field = host.locator('#lobby-invite-url')
         expect(field).to_have_value(invite_pattern, timeout=60000)
@@ -461,7 +483,7 @@ def smoke(binary, relay, base=None, private=False, *, portable=False, check_pref
         guest.goto(invite)
         guest.locator('#join').click()
         expect(guest.locator('#room-name')).to_have_text('#' + renamed, timeout=60000)
-        check_lobby(engine, host, guest, invite, lobby_url, renamed, phone_label)
+        check_lobby(engine, host, guest, invite, lobby_url, renamed, phone_label, private=private)
         assert not any(urlsplit(url).netloc == urlsplit(session['url']).netloc for url in requests)
         if private:
             assert all(key not in u.split('#')[0] for u in requests)

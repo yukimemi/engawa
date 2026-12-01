@@ -187,17 +187,21 @@ impl Chat {
 }
 
 pub(super) fn display(op: &Operation, value: &Value, json: bool) -> Result<()> {
+    display_to(op, value, json, &mut io::stdout().lock())
+}
+
+fn display_to(op: &Operation, value: &Value, json: bool, out: &mut impl Write) -> Result<()> {
     if let Some(error) = value.get("error").and_then(Value::as_str) {
         bail!("{error}");
     }
-    let mut out = io::stdout().lock();
     if json {
-        serde_json::to_writer(&mut out, value)?;
+        serde_json::to_writer(&mut *out, value)?;
         writeln!(out)?;
     } else {
         match op {
             Operation::Rooms { hidden } => {
-                for r in value["rooms"].as_array().context("invalid room listing")? {
+                let rooms = value["rooms"].as_array().context("invalid room listing")?;
+                for r in rooms {
                     let name = r["name"].as_str().context("invalid room name")?;
                     write!(out, "{}\t#", r["id"].as_str().context("invalid room id")?)?;
                     if let Some(alias) = r["alias"].as_str() {
@@ -223,7 +227,18 @@ pub(super) fn display(op: &Operation, value: &Value, json: bool) -> Result<()> {
                     }
                     writeln!(out)?;
                 }
-                writeln!(out, "(locally known rooms; discovery continues)")?;
+                if rooms.is_empty() {
+                    if *hidden {
+                        writeln!(out, "(no muted or blocked rooms)")?;
+                    } else {
+                        writeln!(
+                            out,
+                            "(no rooms known yet; create one in `engawa web` or the browser client, check `rooms --hidden`, or wait for peer discovery)"
+                        )?;
+                    }
+                } else {
+                    writeln!(out, "(locally known rooms; discovery continues)")?;
+                }
             }
             Operation::Read { .. } => {
                 for m in value["messages"].as_array().context("invalid snapshot")? {
@@ -241,11 +256,46 @@ pub(super) fn display(op: &Operation, value: &Value, json: bool) -> Result<()> {
             }
             Operation::Watch { .. } => ensure!(false, "watch requires --jsonl"),
             Operation::Moderate { .. } | Operation::RoomPref { .. } => {
-                serde_json::to_writer_pretty(&mut out, value)?;
+                serde_json::to_writer_pretty(&mut *out, value)?;
                 writeln!(out)?;
             }
         }
     }
     out.flush()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn empty_rooms_display_explains_how_to_create_or_check_hidden_rooms() -> Result<()> {
+        let empty = json!({"rooms": [], "complete": false});
+        let mut buf = Vec::new();
+        display_to(&Operation::Rooms { hidden: false }, &empty, false, &mut buf)?;
+        let text = String::from_utf8(buf)?;
+        assert!(text.contains("no rooms known yet"));
+        assert!(text.contains("engawa web"));
+
+        let mut hidden_buf = Vec::new();
+        display_to(
+            &Operation::Rooms { hidden: true },
+            &empty,
+            false,
+            &mut hidden_buf,
+        )?;
+        assert!(String::from_utf8(hidden_buf)?.contains("no muted or blocked rooms"));
+
+        let mut json_buf = Vec::new();
+        display_to(
+            &Operation::Rooms { hidden: false },
+            &empty,
+            true,
+            &mut json_buf,
+        )?;
+        assert_eq!(serde_json::from_slice::<Value>(&json_buf)?, empty);
+        Ok(())
+    }
 }

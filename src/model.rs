@@ -17,8 +17,7 @@ use crate::config::{Identity, Language};
 use crate::history::{History, LIVE_ROOMS};
 use crate::network::{Cmd, Event};
 use crate::protocol::{
-    Body, DEFAULTS, FRAME, PAGE, POSTS, PRESENCE, Packet, ROOMS, Record, Room, SKEW, WEEK, digest,
-    is_hex,
+    Body, FRAME, PAGE, POSTS, PRESENCE, Packet, ROOMS, Record, Room, SKEW, WEEK, digest, is_hex,
 };
 use crate::scope::Scope;
 
@@ -245,6 +244,11 @@ impl Model {
                 while let Some(row) = rows.next()? {
                     trim_posts(&tx, row.get_ref(0)?.as_str()?, history.posts)?;
                 }
+                for room in scope.legacy_default_rooms() {
+                    if room.history {
+                        trim_posts(&tx, &room.id, history.posts)?;
+                    }
+                }
             }
             tx.commit()?;
         }
@@ -255,8 +259,7 @@ impl Model {
         let mut session = [0; 32];
         getrandom::fill(&mut session)?;
         let mut listings = BTreeMap::new();
-        for (name, _, history) in DEFAULTS {
-            let room = scope.room(name, history)?;
+        for room in scope.default_rooms() {
             listings.insert(
                 room.id.clone(),
                 Listing {
@@ -288,6 +291,30 @@ impl Model {
             "too many configured favorite rooms"
         );
         lifecycle::restore(&scope, &db, &mut listings)?;
+        // Restore existing private legacy default rooms only when unexpired history or
+        // withdrawal receipts remain on disk, even if the legacy `rooms` row was removed.
+        for room in scope.legacy_default_rooms() {
+            if listings.len() >= ROOMS {
+                break;
+            }
+            if room.history
+                && !listings.contains_key(&room.id)
+                && db
+                    .prepare_cached("SELECT 1 FROM records WHERE room=?1 LIMIT 1")?
+                    .exists([&room.id])?
+            {
+                listings.insert(
+                    room.id.clone(),
+                    Listing {
+                        room,
+                        pinned: true,
+                        owned: false,
+                        favorite: false,
+                        seen: None,
+                    },
+                );
+            }
+        }
         {
             let mut rows =
                 db.prepare("SELECT id,name FROM rooms ORDER BY touched DESC LIMIT ?1")?;
@@ -303,7 +330,10 @@ impl Model {
                 if listings.len() >= ROOMS {
                     break;
                 }
-                if scope.accepts(&room) && !listings.contains_key(&room.id) {
+                if scope.accepts(&room)
+                    && !scope.is_legacy_private_default(&room)
+                    && !listings.contains_key(&room.id)
+                {
                     listings.insert(
                         room.id.clone(),
                         Listing {

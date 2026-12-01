@@ -225,12 +225,14 @@ $('open-settings').onclick = () => openSettings($('open-settings'));
 $('posting-identity').onclick = () => openSettings($('posting-identity'), true);
 $('close-settings').onclick = () => closeSettings();
 settings.oncancel = e => { e.preventDefault(); closeSettings(); };
-$('open-create').onclick = () => {
+function openCreateDialog() {
   label($('create-error'), '');
   createDialog.showModal();
   syncNav();
   $('name').focus();
-};
+}
+$('open-create').onclick = openCreateDialog;
+$('prompt-create').onclick = openCreateDialog;
 $('close-create').onclick = () => createDialog.close();
 $('hidden-room-list').ontoggle = controls;
 
@@ -651,6 +653,17 @@ function controls() {
   $('directory').hidden = !directory;
   const browsing = ready && lobby && (split || !s.room) && !s.busy;
   $('open-create').disabled = !browsing;
+  const noRooms = !!s?.hasDirectory && !s.rooms.length && !s.hiddenRooms.length;
+  const allHidden = !!s?.hasDirectory && !s.rooms.length && !!s.hiddenRooms.length;
+  if (s?.hasDirectory) {
+    label($('directory-hint'), msg(noRooms ? 'directoryHintEmpty' : allHidden ? 'directoryHintHidden' : 'directoryHint'));
+    $('no-rooms').hidden = !!s.rooms.length;
+    label($('no-rooms'), msg(allHidden ? 'allRoomsHidden' : 'emptyRooms'));
+    label($('room-prompt-title'), msg(noRooms ? 'promptEmptyTitle' : allHidden ? 'promptHiddenTitle' : 'promptChooseTitle'));
+    label($('room-prompt-body'), msg(noRooms ? 'promptEmptyBody' : allHidden ? 'promptHiddenBody' : 'promptChooseBody'));
+  }
+  $('prompt-create').hidden = !noRooms;
+  $('prompt-create').disabled = !browsing;
   if (!directory && createDialog.open) createDialog.close();
   for (const b of $('directory').querySelectorAll('button[data-room-id]')) {
     if (b.dataset.roomId === s?.room) b.setAttribute('aria-current', 'true');
@@ -1238,11 +1251,11 @@ async function connect(mode, release) {
       s.endpoint = snapshot.endpoint;
       s.relay = snapshot.relay;
       if (Array.isArray(snapshot.rooms)) {
+        s.hasDirectory = true;
         s.room = snapshot.room;
         s.rooms = snapshot.rooms;
         s.hiddenRooms = snapshot.hiddenRooms ?? [];
         renderRooms($('rooms'), s.rooms); renderRooms($('hidden-rooms'), s.hiddenRooms);
-        $('no-rooms').hidden = !!s.rooms.length; label($('no-rooms'), msg('emptyRooms'));
         $('no-hidden-rooms').hidden = !!s.hiddenRooms.length;
         label($('hidden-count'), String(s.hiddenRooms.length));
       }

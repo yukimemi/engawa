@@ -396,6 +396,37 @@ export function loadRoom(room, now) {
   });
 }
 
+// Read-only probe for existing retained history, withdrawal receipts, or floors.
+// Never creates a room signing key or mutates storage.
+export function existingRooms(rooms, now) {
+  const ids = Array.from(rooms);
+  if (!ids.length) return Promise.resolve([]);
+  return transaction(['keys', 'records', 'floors'], (tx, on, finish) => {
+    const keys = tx.objectStore('keys');
+    const rank = tx.objectStore('records').index('rank');
+    const floors = tx.objectStore('floors');
+    readPolicy(keys, on, policy => {
+      const postCutoff = now - day * policy.days;
+      const receiptCutoff = now - 7 * day;
+      const found = [];
+      let pending = ids.length;
+      const done = () => { if (--pending === 0) finish(found); };
+      for (const room of ids) {
+        on(rank.getKey(IDBKeyRange.bound([room, 0, postCutoff, []], [room, 0, []], true, true)), post => {
+          if (post !== undefined) { found.push(room); return done(); }
+          on(rank.getKey(IDBKeyRange.bound([room, 1, receiptCutoff, []], [room, 1, []], true, true)), receipt => {
+            if (receipt !== undefined) { found.push(room); return done(); }
+            on(floors.get(room), floor => {
+              if (floor && floor.stamp > receiptCutoff) found.push(room);
+              done();
+            });
+          });
+        });
+      }
+    });
+  }, 'readonly');
+}
+
 // The floor rejects unknown older bodies after eviction; unrelated bodies already on disk remain readable.
 function trim(records, floors, on, room, dead, limit, done) {
   const rank = records.index('rank');
