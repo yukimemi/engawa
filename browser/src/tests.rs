@@ -336,11 +336,18 @@ fn private_room_invite_binds_the_key_and_policy_but_not_the_display_label() {
     let direct = Invite::parse(&fields.to_string()).unwrap();
     let directory = directory::Directory::new(&direct.bootstrap.scope);
     let topic = room_topic(&direct.room.id).unwrap();
-    assert_eq!(directory.room(topic).unwrap().id, room.id);
-    assert!(
-        directory::Directory::new(&scope::Scope::Public)
-            .room(topic)
-            .is_err()
+    assert_eq!(direct.room.id, room.id);
+    assert!(direct.bootstrap.scope.accepts(&direct.room));
+    // Private verandas do not pre-seed legacy defaults; direct v2 invites still validate.
+    assert!(directory.room(topic).is_err());
+    let public_directory = directory::Directory::new(&scope::Scope::Public);
+    assert!(public_directory.room(topic).is_err());
+    assert_eq!(
+        public_directory
+            .room(room_topic(&Room::new("質問", true).unwrap().id).unwrap())
+            .unwrap()
+            .name,
+        "質問"
     );
 
     let mut renamed = fields.clone();

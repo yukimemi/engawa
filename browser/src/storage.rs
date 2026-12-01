@@ -169,6 +169,8 @@ extern "C" {
     async fn set_portable_trip_key(veranda: &str, seed: Option<Uint8Array>) -> Result<(), JsValue>;
     #[wasm_bindgen(catch, js_name = loadRoom)]
     async fn load_room(room: &str, now: f64) -> Result<Outcome, JsValue>;
+    #[wasm_bindgen(catch, js_name = existingRooms)]
+    async fn existing_rooms_js(rooms: Array, now: f64) -> Result<Array, JsValue>;
     #[wasm_bindgen(catch, js_name = getHistory)]
     async fn get_history() -> Result<Outcome, JsValue>;
     #[wasm_bindgen(catch, js_name = setHistory)]
@@ -312,6 +314,20 @@ fn floor(outcome: &Outcome, now: i64) -> Result<Option<Position>> {
         )
     );
     Ok((stamp > now - WEEK).then_some((stamp, id)))
+}
+
+pub async fn existing_rooms(ids: &[&str], now: i64) -> Result<Vec<String>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rooms = Array::new();
+    for id in ids {
+        rooms.push(&JsValue::from_str(id));
+    }
+    let found = existing_rooms_js(rooms, now as f64)
+        .await
+        .map_err(storage_error)?;
+    Ok(found.iter().filter_map(|v| v.as_string()).collect())
 }
 
 pub async fn load(room: &str, now: i64) -> Result<Stored> {

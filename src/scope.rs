@@ -10,7 +10,7 @@ use iroh_gossip::TopicId;
 
 use crate::{
     lobby_wire::lobby_topic,
-    protocol::{MAX_ROOM_FRAME, ROOM_TRAILER, Room, digest, is_hex},
+    protocol::{DEFAULTS, MAX_ROOM_FRAME, ROOM_TRAILER, Room, digest, is_hex},
 };
 
 // v2: ciphertext | random nonce | version marker | authentication tag. With the v1
@@ -149,6 +149,42 @@ impl Scope {
                 owner: None,
             }),
         }
+    }
+
+    pub(crate) fn default_rooms(&self) -> Vec<Room> {
+        match self {
+            Self::Public => DEFAULTS
+                .iter()
+                .map(|(name, _, history)| self.room(name, *history).expect("valid built-in room"))
+                .collect(),
+            Self::Private(_) => Vec::new(),
+        }
+    }
+
+    pub(crate) fn legacy_default_rooms(&self) -> Vec<Room> {
+        match self {
+            Self::Public => Vec::new(),
+            Self::Private(_) => DEFAULTS
+                .iter()
+                .map(|(name, _, history)| self.room(name, *history).expect("valid built-in room"))
+                .collect(),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn is_legacy_private_default(&self, room: &Room) -> bool {
+        if room.owner.is_some() {
+            return false;
+        }
+        let Self::Private(p) = self else {
+            return false;
+        };
+        DEFAULTS.iter().any(|(name, _, history)| {
+            *name == room.name
+                && *history == room.history
+                && p.room_id(name, *history)
+                    .is_ok_and(|id| id.to_hex().as_str() == room.id)
+        })
     }
 
     pub(crate) fn create_room(&self, name: &str, history: bool) -> Result<(Room, SigningKey)> {
@@ -469,5 +505,49 @@ mod tests {
             assert!(scope.open_room(topic, &wire).is_none());
             assert!(scope.open_room(topic, &[]).is_none());
         }
+    }
+
+    #[test]
+    fn public_keeps_default_rooms_while_private_starts_empty_and_identifies_legacy_defaults()
+    -> Result<()> {
+        let public_defaults = Scope::Public.default_rooms();
+        assert_eq!(public_defaults.len(), DEFAULTS.len());
+        for (room, (name, _, history)) in public_defaults.iter().zip(DEFAULTS) {
+            assert_eq!(room.name, name);
+            assert_eq!(room.history, history);
+            assert!(room.owner.is_none());
+            assert!(Scope::Public.accepts(room));
+            #[cfg(not(target_arch = "wasm32"))]
+            assert!(!Scope::Public.is_legacy_private_default(room));
+        }
+        assert!(Scope::Public.legacy_default_rooms().is_empty());
+
+        let private = Scope::from_key_hex(&"5a".repeat(32))?;
+        let other = Scope::from_key_hex(&"6b".repeat(32))?;
+        assert!(private.default_rooms().is_empty());
+        let legacy_defaults = private.legacy_default_rooms();
+        assert_eq!(legacy_defaults.len(), DEFAULTS.len());
+        for (room, (name, _, history)) in legacy_defaults.iter().zip(DEFAULTS) {
+            assert_eq!(room.name, name);
+            assert_eq!(room.history, history);
+            assert!(room.owner.is_none());
+            assert!(private.accepts(room));
+            assert_ne!(room.id, Scope::Public.room(name, history)?.id);
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                assert!(private.is_legacy_private_default(room));
+                assert!(!other.is_legacy_private_default(room));
+                assert!(!Scope::Public.is_legacy_private_default(room));
+            }
+            // A newly created signed room with the same name/policy is not a legacy default.
+            let (signed, _) = private.create_room(name, history)?;
+            assert_ne!(signed.id, room.id);
+            #[cfg(not(target_arch = "wasm32"))]
+            assert!(!private.is_legacy_private_default(&signed));
+        }
+        let custom = private.room("本棚", true)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        assert!(!private.is_legacy_private_default(&custom));
+        Ok(())
     }
 }

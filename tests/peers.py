@@ -81,6 +81,7 @@ def denied(api, op, data):
 def run(binary, root):
     with peer(binary, root / "alice") as alice:
         assert alice()["language"] == "en"
+        assert {r["name"] for r in alice()["rooms"]} == {"雑談", "もくもく", "質問"}
         expect_bad_input(alice, "Enter a nonblank room name of at most 96 UTF-8 bytes without control characters.")
         try:
             alice(auth=False)
@@ -152,7 +153,40 @@ def run(binary, root):
             denied(restarted, "join", {"id": room})
 
 
+def run_private(binary, root):
+    conf = root / "private.toml"
+    subprocess.run([binary, "veranda", "new", "Private Loopback", "--out", str(conf)], check=True)
+    conf.write_text("auto_update = false\n" + conf.read_text(encoding="utf-8"), encoding="utf-8")
+    prefix = "local peer "
+    with peer(binary, root / "priv-a", config=conf) as alice:
+        assert alice()["rooms"] == []
+        assert alice()["hidden_rooms"] == []
+        addr = until(lambda: (s := alice()["status"]).startswith(prefix) and s[len(prefix):], "private seed address")
+        with peer(binary, root / "priv-b", addr, config=conf) as bob:
+            assert bob()["rooms"] == []
+            assert bob()["hidden_rooms"] == []
+            assert alice()["rooms"] == []
+            alice("rooms", {"name": "雑談", "history": True})
+            room = alice()["room"]
+            until(lambda: any(r["id"] == room and r["name"] == "雑談" and r["managed"] for r in bob()["rooms"]),
+                  "private signed room discovery")
+            bob("join", {"id": room})
+            alice("send", {"text": "private hello"})
+            until(lambda: any(m["text"] == "private hello" for m in bob()["messages"]), "private message sync")
+            alice("rename", {"id": room, "name": "新しい雑談"})
+            until(lambda: any(r["id"] == room and r["name"] == "新しい雑談" for r in bob()["rooms"]), "private rename")
+            alice("close", {"id": room})
+            until(lambda: bob()["room"] is None and bob()["rooms"] == [], "private close returns to empty lobby")
+            assert alice()["rooms"] == []
+    for profile in ("priv-a", "priv-b"):
+        with peer(binary, root / profile, config=conf) as reopened:
+            assert reopened()["rooms"] == []
+            assert reopened()["hidden_rooms"] == []
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as directory:
-        run(str(Path(sys.argv[1]).resolve()), Path(directory))
-    print("PASS: authenticated loopback API, veranda, late join, live chat, withdrawal, retention and ephemeral rooms")
+        root = Path(directory)
+        run(str(Path(sys.argv[1]).resolve()), root)
+        run_private(str(Path(sys.argv[1]).resolve()), root)
+    print("PASS: authenticated loopback API, public defaults, private empty veranda, late join, live chat, withdrawal, retention and ephemeral rooms")

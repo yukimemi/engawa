@@ -31,6 +31,23 @@ def scenario(browser, base, name, options):
     loc('#new-veranda-name').fill(f'History {name}')
     loc('#new-veranda button[type=submit]').click()
     expect(loc('#directory')).to_be_visible()
+    expect(loc('#rooms li')).to_have_count(0)
+    expect(loc('#no-rooms')).to_be_visible()
+
+    def create_room(label, history):
+        loc('#open-create').click()
+        loc('#name').fill(label)
+        loc('#history').select_option('on' if history else 'off')
+        loc('#create button[type=submit]').click()
+        expect(loc('#room-name')).to_have_text('#' + label)
+
+    create_room('居間', True)
+    if name == 'desktop':
+        create_room('作業場', False)
+    page.goto('about:blank')
+    page.goto(base)
+    loc('#verandas li').filter(has_text=f'History {name}').locator('[data-action=open]').click()
+    expect(loc('#directory')).to_be_visible()
     base_len = page.evaluate('history.length')
 
     def room(label):
@@ -71,7 +88,7 @@ def scenario(browser, base, name, options):
     assert '#' not in page.url
 
     # Room: Back returns to the room list without reconnecting; Forward cannot resurrect the room.
-    enter('雑談')
+    enter('居間')
     assert page.evaluate('history.length') == base_len + 1
     saved = state()
     assert set(saved) == {'engawa', 'view', 'pos', 'kind', 'index'} and saved['kind'] == 'room' and saved['pos'] == 1
@@ -85,13 +102,13 @@ def scenario(browser, base, name, options):
 
     # Switching rooms reuses the entry; repeated enter/back cycles do not grow history.
     for _ in range(3):
-        enter('雑談')
+        enter('居間')
         page.go_back()
         in_lobby()
-    enter('雑談')
+    enter('居間')
     if name == 'desktop':
-        room('もくもく').click()
-        expect(loc('#room-name')).to_have_text('#もくもく')
+        room('作業場').click()
+        expect(loc('#room-name')).to_have_text('#作業場')
         assert page.evaluate('history.length') == base_len + 1
         assert state()['pos'] == 1
     assert page.evaluate('history.length') == base_len + 1
@@ -124,7 +141,7 @@ def scenario(browser, base, name, options):
     in_lobby()
 
     # An unsent draft survives sheets but is dropped with the room, as with the in-app back button.
-    enter('雑談')
+    enter('居間')
     loc('#draft').fill('まだ送らない')
     loc('#open-settings').click()
     expect(loc('#settings-dialog')).to_be_visible()
@@ -135,7 +152,7 @@ def scenario(browser, base, name, options):
     in_lobby()
 
     # Rapid traversal settles without reconnecting.
-    enter('雑談')
+    enter('居間')
     sockets_before = len(sockets)
     loc('#open-settings').click()
     expect(loc('#settings-dialog')).to_be_visible()
@@ -160,7 +177,7 @@ def scenario(browser, base, name, options):
         }""")
 
     # Switch from a room with a picker open while the old room is still active.
-    enter('雑談')
+    enter('居間')
     loc('#open-settings').click()
     loc('#show-picker').click()
     at(2)
@@ -170,6 +187,7 @@ def scenario(browser, base, name, options):
     loc('#new-veranda button[type=submit]').click()
     expect(loc('#veranda-name')).to_contain_text(f'History {name} B')
     in_lobby()
+    expect(loc('#rooms li')).to_have_count(0)
     base_state = state()
     assert base_state['index'] == 0
     assert page.evaluate('history.length') == base_len + 2
@@ -177,7 +195,7 @@ def scenario(browser, base, name, options):
     at(0)
     assert state() == base_state
     expect(loc('#picker-dialog')).to_be_hidden()
-    enter('雑談')
+    create_room('居間', True)
     page.go_back()
     in_lobby()
     at(0)
@@ -186,7 +204,7 @@ def scenario(browser, base, name, options):
     # rather than stamping the rejected fragment as another copy of that room.
     loc('#share-veranda').click()
     invite = loc('#share-link').input_value()
-    enter('雑談')
+    enter('居間')
     loc('#draft').fill('keep this draft')
     room_state = state()
     page.evaluate("location.hash = 'invalid'")
@@ -204,13 +222,13 @@ def scenario(browser, base, name, options):
     at(0)
 
     # The in-app back button and the browser agree: the entry is dropped, Back then leaves the page.
-    enter('雑談')
+    enter('居間')
     loc('#back-to-lobby').click()
     in_lobby()
     at(0)
 
     # Disconnect from settings with the same reconciliation race.
-    enter('雑談')
+    enter('居間')
     loc('#open-settings').click()
     loc('#session-menu summary').click()
     update_during_traversal()

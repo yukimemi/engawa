@@ -103,6 +103,16 @@ engawa --config my-veranda.toml web
 
 The file contains a `[veranda]` name and a randomly generated 32-byte key. `--out` refuses to overwrite an existing file; without it the command prints the secret configuration to stdout. Do not commit the file. To use it with Neovim, set `ENGAWA_CONFIG` before starting the editor. Another native peer can use the same configuration. Renaming the veranda does not change its membership; using a different key creates a different veranda and history.
 
+Unlike the public veranda (which starts with the three built-in rooms `雑談`, `もくもく`, and `質問`), **a private veranda starts with zero rooms** on both native and browser clients. Create the first room (which is signed so its creator can rename or close it), or share the veranda invitation link before opening a room.
+
+**Existing private verandas and legacy compatibility:** Updating stops injecting unused legacy default rooms (`雑談`, `もくもく`, `質問`) into private verandas without deleting saved posts, changing room IDs, or forging ownership:
+
+- A legacy private default room is still restored locally if it has unexpired saved posts, unexpired withdrawal receipts/floors, an explicit local room preference (alias, mute, or block), or a configured desktop `[[favorites]]` entry.
+- Direct `v2` invitations to legacy private rooms remain valid.
+- If an older peer is actively occupying a legacy private default room, newer clients display it temporarily while fresh presence announcements arrive and drop it once presence expires, without pinning or persisting it unless you join and retain history.
+- Legacy rooms have no owner key and still cannot be renamed or closed; if you want to hide a retained legacy room locally, mute or block it in room display settings. Creating a new room with the same name (`雑談`, etc.) creates an independent signed room with its own ID.
+- Tradeoff: a legacy private default room with no local history, room preference, or favorite is no longer listed while nobody is in it; reaching it again requires an active peer, a direct invitation, or a desktop `[[favorites]]` entry.
+
 Share the dashboard's invitation via a private channel. The **whole link is a bearer key**, even for a direct room invitation: anyone who receives or forwards it can access the entire veranda and its rooms. The veranda name is a sign, not a verified owner identity. Public and private rooms with the same name have separate IDs and history. To stop using a leaked key, generate a new one and redistribute it; there is no per-person revocation, and already received copies cannot be erased.
 
 The invitation's `#` fragment is consumed by the browser, not sent to the static site's HTTP server. It is still visible to anyone with the URL, browser history, clipboard, or access to the hosting page's scripts. Private gossip payloads are authenticated and encrypted with keys derived from the veranda secret. This does not hide the existence or IP addresses of peers from the underlying network, nor encrypt history at rest.
@@ -151,7 +161,7 @@ Run `python tests/browser_picker.py` for the phone-only path: two isolated WebKi
 
 ## What survives when everyone leaves?
 
-Built-in rooms always appear in the room list. Peers can discover other rooms through signed announcements. An activity indicator means a peer was seen recently, not that an exact number of people are online.
+On the public veranda, the three built-in rooms (`雑談`, `もくもく`, `質問`) always appear in the room list. Private verandas start empty and list only rooms you create, discover, retain, configure as favorites/preferences, or join by invitation. Peers can discover other rooms through signed announcements. An activity indicator means a peer was seen recently, not that an exact number of people are online.
 
 - **Live only:** Switching rooms on the same veranda keeps already received messages in this session's memory (up to 16 recent live rooms, 200 posts per room). You don't receive posts while away from the room. Leaving the veranda, closing the session or reloading the page discards these copies. No live-only history is written to disk or replayed to other peers.
 - **With history:** A peer shares the latest 200 posts it received in that room within seven days, **across all authors**, plus eligible signed withdrawals. A fresh peer cannot fetch anything if nobody with that history is online. By default the local window is also seven days and 200 posts. To keep more **on this device only**, set the following in `config.toml` (or use the standalone browser's device history settings):

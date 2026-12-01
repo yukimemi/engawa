@@ -1,4 +1,5 @@
 use super::*;
+use crate::protocol::DEFAULTS;
 use tempfile::tempdir;
 
 fn public_model(dir: &Path) -> Result<Model> {
@@ -474,9 +475,10 @@ fn private_favorites_defaults_and_adverts_use_scoped_room_ids() -> Result<()> {
         Language::En,
     )?;
     assert_eq!(model.favorites, [favorite.id.as_str()]);
+    assert_eq!(model.state()?["rooms"].as_array().unwrap().len(), 1);
     assert_eq!(model.state()?["rooms"][0]["id"], favorite.id);
     for (name, _, history) in DEFAULTS {
-        assert!(model.listings.contains_key(&scope.room(name, history)?.id));
+        assert!(!model.listings.contains_key(&scope.room(name, history)?.id));
         assert!(!model.listings.contains_key(&Room::new(name, history)?.id));
     }
     let stamp = (now() / 1000) as u64;
@@ -491,6 +493,253 @@ fn private_favorites_defaults_and_adverts_use_scoped_room_ids() -> Result<()> {
     model.event(Event::Lobby(local.clone(), stamp))?;
     model.action("join", json!({"id": local.id}))?;
     assert_eq!(model.state()?["room"], local.id);
+    Ok(())
+}
+
+#[test]
+fn private_veranda_starts_empty_across_reopen_while_public_keeps_defaults() -> Result<()> {
+    let dir = tempdir()?;
+    let mut public = public_model(dir.path())?;
+    let public_rooms = public.state()?["rooms"].as_array().unwrap().clone();
+    assert_eq!(public_rooms.len(), DEFAULTS.len());
+    for (name, _, history) in DEFAULTS {
+        let expected = Room::new(name, history)?;
+        assert!(
+            public_rooms
+                .iter()
+                .any(|r| r["id"] == expected.id && r["name"] == name && r["history"] == history)
+        );
+    }
+
+    let scope = Scope::from_key_hex(&"51".repeat(32))?;
+    for _ in 0..2 {
+        let mut private = Model::open(
+            dir.path(),
+            vec![],
+            scope.clone(),
+            Some("空き縁側".into()),
+            None,
+            History::default(),
+            Language::En,
+        )?;
+        let state = private.state()?;
+        assert_eq!(state["rooms"], json!([]));
+        assert_eq!(state["hidden_rooms"], json!([]));
+        assert!(state["room"].is_null());
+        private.event(Event::InviteEndpoint(Some((
+            "01".repeat(32),
+            "https://relay.example.org/".into(),
+        ))))?;
+        let state = private.state()?;
+        assert_eq!(state["lobby_invite"]["v"], 2);
+        assert_eq!(state["lobby_invite"]["kind"], "lobby");
+        assert!(state["invite"].is_null());
+    }
+    Ok(())
+}
+
+#[test]
+fn private_legacy_migration_restores_only_used_or_configured_defaults_without_forging_ownership()
+-> Result<()> {
+    let dir = tempdir()?;
+    let scope = Scope::from_key_hex(&"62".repeat(32))?;
+    let lounge = scope.room("雑談", true)?;
+    let focus = scope.room("もくもく", false)?;
+    let questions = scope.room("質問", true)?;
+    let custom = scope.room("本棚", true)?;
+    let time = now();
+    let author = SigningKey::from_bytes(&[11; 32]);
+
+    let post = Record::new(&author, &questions.id, time - 60_000, "既存の会話")?;
+    let post_id = post.id(&questions.id);
+    let post_wire = Packet::Item(post).encode()?;
+    let mut receipt = Record::new(&author, &lounge.id, time - 60_000, "取り消し済み")?;
+    receipt.erase(&author, &lounge.id)?;
+    let receipt_id = receipt.id(&lounge.id);
+    let receipt_wire = Packet::Item(receipt).encode()?;
+
+    // Seed an existing pre-migration private veranda database:
+    // - `rooms` has an unused `雑談` row (removed below when testing receipt-only rescue)
+    // - `records` has an unexpired post in `質問` even without a `rooms` row
+    // - `rooms` has a legacy custom room `本棚`
+    // - `room_prefs` has an alias on live-only `もくもく`
+    {
+        let model = Model::open(
+            dir.path(),
+            vec![],
+            scope.clone(),
+            Some("移行テスト".into()),
+            None,
+            History::default(),
+            Language::En,
+        )?;
+        model.durable.execute(
+            "INSERT INTO rooms(id,name,touched) VALUES(?1,?2,?3)",
+            params![lounge.id, lounge.name, time],
+        )?;
+        model.durable.execute(
+            "INSERT INTO rooms(id,name,touched) VALUES(?1,?2,?3)",
+            params![custom.id, custom.name, time],
+        )?;
+        model.durable.execute(
+            "INSERT INTO records(room,id,stamp,dead,packet,local_withdrawal) VALUES(?1,?2,?3,0,?4,NULL)",
+            params![questions.id, post_id, time - 60_000, post_wire],
+        )?;
+        model.durable.execute(
+            "INSERT INTO room_prefs(id,name,history,alias,visibility) VALUES(?1,?2,?3,?4,'normal')",
+            params![focus.id, focus.name, focus.history, "作業部屋"],
+        )?;
+    }
+
+    // Reopen: unused `雑談` (bare `rooms` row, no records) is NOT restored;
+    // `質問` (saved post, no `rooms` row), `本棚` (legacy custom), and `もくもく` (alias pref) ARE.
+    let mut migrated = Model::open(
+        dir.path(),
+        vec![],
+        scope.clone(),
+        Some("移行テスト".into()),
+        None,
+        History::default(),
+        Language::En,
+    )?;
+    let state = migrated.state()?;
+    let rooms = state["rooms"].as_array().unwrap();
+    assert!(!rooms.iter().any(|r| r["id"] == lounge.id));
+    let q_row = rooms.iter().find(|r| r["id"] == questions.id).unwrap();
+    assert_eq!(q_row["name"], "質問");
+    assert_eq!(q_row["managed"], false);
+    assert_eq!(q_row["owned"], false);
+    assert!(rooms.iter().any(|r| r["id"] == custom.id));
+    let focus_row = rooms.iter().find(|r| r["id"] == focus.id).unwrap();
+    assert_eq!(focus_row["alias"], "作業部屋");
+
+    // Existing saved history remains readable; ownership is never forged.
+    migrated.action("join", json!({"id": questions.id}))?;
+    assert_eq!(migrated.state()?["messages"][0]["text"], "既存の会話");
+    assert!(
+        migrated
+            .action("rename", json!({"id": questions.id, "name": "改名"}))
+            .is_err()
+    );
+    assert!(
+        migrated
+            .action("close", json!({"id": questions.id}))
+            .is_err()
+    );
+
+    // An unexpired withdrawal receipt alone also rescues `雑談` even without a `rooms` row.
+    migrated
+        .durable
+        .execute("DELETE FROM rooms WHERE id=?1", [&lounge.id])?;
+    migrated.durable.execute(
+        "INSERT INTO records(room,id,stamp,dead,packet,local_withdrawal) VALUES(?1,?2,?3,1,?4,NULL)",
+        params![lounge.id, receipt_id, time - 60_000, receipt_wire],
+    )?;
+    drop(migrated);
+
+    let mut with_receipt = Model::open(
+        dir.path(),
+        vec![],
+        scope.clone(),
+        Some("移行テスト".into()),
+        None,
+        History::default(),
+        Language::En,
+    )?;
+    assert!(
+        with_receipt.state()?["rooms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["id"] == lounge.id)
+    );
+
+    // Once records expire past the retention window, the legacy default is no longer restored.
+    with_receipt.durable.execute(
+        "UPDATE records SET stamp=?1 WHERE room=?2",
+        params![time - WEEK - 1000, lounge.id],
+    )?;
+    drop(with_receipt);
+
+    let mut expired = Model::open(
+        dir.path(),
+        vec![],
+        scope,
+        Some("移行テスト".into()),
+        None,
+        History::default(),
+        Language::En,
+    )?;
+    assert!(
+        !expired.state()?["rooms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["id"] == lounge.id)
+    );
+    Ok(())
+}
+
+#[test]
+fn private_legacy_default_advert_is_temporary_and_signed_namesake_is_independent() -> Result<()> {
+    let dir = tempdir()?;
+    let scope = Scope::from_key_hex(&"73".repeat(32))?;
+    let legacy = scope.room("雑談", true)?;
+    let mut model = Model::open(
+        dir.path(),
+        vec![],
+        scope.clone(),
+        Some("互換テスト".into()),
+        None,
+        History::default(),
+        Language::En,
+    )?;
+    assert_eq!(model.state()?["rooms"], json!([]));
+
+    // Stale presence for a legacy default is ignored.
+    let seconds = (now() / 1000) as u64;
+    model.event(Event::Lobby(
+        legacy.clone(),
+        seconds - (PRESENCE / 1000) as u64 - 5,
+    ))?;
+    assert_eq!(model.state()?["rooms"], json!([]));
+
+    // Fresh presence from an older peer occupying legacy `雑談` shows it temporarily.
+    model.event(Event::Lobby(legacy.clone(), seconds))?;
+    let rooms = model.state()?["rooms"].as_array().unwrap().clone();
+    assert_eq!(rooms.len(), 1);
+    assert_eq!(rooms[0]["id"], legacy.id);
+    assert_eq!(rooms[0]["active"], true);
+    assert_eq!(rooms[0]["managed"], false);
+    assert!(!model.listings[&legacy.id].pinned);
+
+    // Once presence expires, it disappears without persisting.
+    model.listings.get_mut(&legacy.id).unwrap().seen = Some(now() - PRESENCE - 1000);
+    model.tick()?;
+    assert_eq!(model.state()?["rooms"], json!([]));
+
+    // Reopening also remains empty because the advert never wrote to disk.
+    drop(model);
+    let mut reopened = Model::open(
+        dir.path(),
+        vec![],
+        scope.clone(),
+        Some("互換テスト".into()),
+        None,
+        History::default(),
+        Language::En,
+    )?;
+    assert_eq!(reopened.state()?["rooms"], json!([]));
+
+    // Creating a signed room with the same name/policy is independent of the legacy default.
+    reopened.action("rooms", json!({"name": "雑談", "history": true}))?;
+    let signed = reopened.joined.as_ref().unwrap().room.clone();
+    assert_ne!(signed.id, legacy.id);
+    assert!(signed.owner.is_some());
+    reopened.action("rename", json!({"id": signed.id, "name": "新しい雑談"}))?;
+    assert_eq!(reopened.joined.as_ref().unwrap().room.name, "新しい雑談");
+    reopened.action("close", json!({"id": signed.id}))?;
+    assert_eq!(reopened.state()?["rooms"], json!([]));
     Ok(())
 }
 

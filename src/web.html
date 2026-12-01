@@ -28,12 +28,12 @@
   <main>
     <aside class="panel" aria-label="{{Veranda|縁側}}">
       <p class="kicker">{{VERANDA|縁側}}</p><h2 id="directory-title">{{Rooms|部屋一覧}}</h2>
-      <p class="muted">{{Check the history policy, then choose a room.|履歴の設定を見て、入る部屋を選んでください。}}</p>
+      <p id="directory-hint" class="muted">{{Check the history policy, then choose a room.|履歴の設定を見て、入る部屋を選んでください。}}</p>
       <ul id="rooms" class="rooms"></ul><p id="no-rooms" class="muted">{{Looking for rooms.|部屋を探しています。}}</p>
       <details id="hidden-room-list"><summary>{{Hidden rooms on this device|この端末で非表示の部屋}}</summary>
         <ul id="hidden-rooms" class="rooms"></ul><p id="no-hidden-rooms" class="muted">{{No muted or blocked rooms.|ミュート・ブロック中の部屋はありません。}}</p>
       </details>
-      <details><summary>{{Create a room|部屋を作る}}</summary>
+      <details id="create-details"><summary>{{Create a room|部屋を作る}}</summary>
         <form id="create" autocomplete="off"><label for="name">{{Room name|部屋の名前}}</label><input id="name" required spellcheck="false">
           <label for="policy">{{History (cannot be changed after creation)|履歴（作成後は変更できません）}}</label>
           <select id="policy"><option value="off">{{Live only · no history sync|その場だけ · 履歴同期なし}}</option><option value="on">{{History · sync up to 200 messages from the last 7 days|履歴あり · 直近7日・最大200件を同期}}</option></select>
@@ -54,7 +54,7 @@
     </aside>
     <div>
       <p id="error" role="alert" hidden></p>
-      <section id="welcome" class="panel welcome"><p class="kicker">{{ENGAWA / VERANDA|ENGAWA / 縁側}}</p><h1 id="welcome-title">{{Take a break on the veranda.|作業の合間に、縁側へ。}}</h1><p>{{Choose a room to chat with the people there.|部屋を選ぶと、そこに居合わせた人と話せます。}}</p><p class="muted">{{If no one is around, you are the first to arrive.|誰もいないときは、あなたが最初のひとりです。}}</p></section>
+      <section id="welcome" class="panel welcome"><p class="kicker">{{ENGAWA / VERANDA|ENGAWA / 縁側}}</p><h1 id="welcome-title">{{Take a break on the veranda.|作業の合間に、縁側へ。}}</h1><p id="welcome-body">{{Choose a room to chat with the people there.|部屋を選ぶと、そこに居合わせた人と話せます。}}</p><p id="welcome-note" class="muted">{{If no one is around, you are the first to arrive.|誰もいないときは、あなたが最初のひとりです。}}</p><button id="welcome-create" type="button" class="primary" hidden>{{Create the first room|最初の部屋を作る}}</button></section>
       <section id="chat" class="panel" hidden aria-labelledby="title">
         <div class="room-head"><div><p class="kicker">{{ENGAWA / ROOM|ENGAWA / 部屋}}</p><h1 id="title"></h1></div><button id="leave" type="button">{{Leave room|退室}}</button></div>
         <p id="description" class="muted"></p>
@@ -316,7 +316,28 @@
       reconcile($('hidden-rooms'), hiddenRooms, roomRow, updateRow);
       $('no-hidden-rooms').hidden = !!hiddenRooms.length;
       if (prefs.open) { const r = findRoom(prefId); if (r) updatePrefs(r); else prefs.close(); }
-      $('no-rooms').hidden = !!state.rooms.length; label($('no-rooms'), '{{No rooms found yet. You can create a room.|まだ部屋は見つかっていません。新しく作ることもできます。}}');
+      const noRooms = !directory.length && !hiddenRooms.length;
+      const allHidden = !directory.length && !!hiddenRooms.length;
+      label($('directory-hint'), noRooms
+        ? '{{Create the first room or invite someone to this veranda.|最初の部屋を作るか、この縁側に招待してください。}}'
+        : allHidden
+          ? '{{All known rooms are hidden on this device.|この端末では、わかっている部屋がすべて非表示です。}}'
+          : '{{Check the history policy, then choose a room.|履歴の設定を見て、入る部屋を選んでください。}}');
+      $('no-rooms').hidden = !!directory.length;
+      label($('no-rooms'), allHidden
+        ? '{{All known rooms are in Hidden rooms below. You can restore one or create a new room.|すべての部屋が下の「この端末で非表示の部屋」にあります。一覧に戻すか、新しく部屋を作れます。}}'
+        : '{{No rooms on this veranda yet. Create the first room below, or wait for another participant to open one.|この縁側にはまだ部屋がありません。下の「部屋を作る」から最初の部屋を作るか、他の参加者が部屋を開くのを待ってください。}}');
+      label($('welcome-body'), noRooms
+        ? '{{No rooms yet. Create the first room to start chatting.|まだ部屋がありません。最初の部屋を作って会話を始めましょう。}}'
+        : allHidden
+          ? '{{All known rooms are hidden on this device. Open Hidden rooms to restore one, or create a new room.|この端末では、わかっている部屋がすべて非表示です。「この端末で非表示の部屋」から戻すか、新しく部屋を作れます。}}'
+          : '{{Choose a room to chat with the people there.|部屋を選ぶと、そこに居合わせた人と話せます。}}');
+      label($('welcome-note'), noRooms
+        ? '{{You can also share the veranda invitation link before creating a room.|部屋を作る前でも、縁側の招待リンクを共有できます。}}'
+        : allHidden
+          ? '{{Rooms opened by other peers will also appear in the list once they join.|他の参加者が部屋に入ると、一覧にも表示されます。}}'
+          : '{{If no one is around, you are the first to arrive.|誰もいないときは、あなたが最初のひとりです。}}');
+      $('welcome-create').hidden = !noRooms;
       const current = findRoom(room);
       $('management').hidden = !current?.owned;
       if (changed) { $('management').open = false; $('new-name').value = ''; }
@@ -362,6 +383,7 @@
       e.preventDefault();
       if (room) act('moderate', {room, action: 'add_word', value: $('filter-word').value}, () => $('add-word').reset());
     };
+    $('welcome-create').onclick = () => { $('create-details').open = true; $('name').focus(); };
     $('create').onsubmit = e => { e.preventDefault(); const name = $('name').value.trim(); if (name) act('rooms', {name, history: $('policy').value === 'on'}, () => { $('create').reset(); $('create').closest('details').open = false; }); };
     $('leave').onclick = () => act('leave', {});
     $('rename').onsubmit = e => { e.preventDefault(); if (room) act('rename', {id: room, name: $('new-name').value}, () => $('rename').reset()); };

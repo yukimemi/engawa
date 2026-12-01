@@ -363,7 +363,7 @@ impl Session {
                     )
                 })?;
             }
-            let directory = session.directory();
+            let directory = session.directory().await;
             session.lobby = Some(LobbyState {
                 sub,
                 directory,
@@ -397,7 +397,7 @@ impl Session {
         Ok(session)
     }
 
-    fn directory(&self) -> Directory {
+    async fn directory(&self) -> Directory {
         let mut directory = Directory::new(&self.scope);
         let entries = &self.management.entries;
         for (topic, entry) in entries
@@ -406,6 +406,24 @@ impl Session {
             .chain(entries.iter().filter(|(_, e)| e.key.is_none() && e.visited))
         {
             directory.metadata(*topic, &entry.room, true);
+        }
+        let legacy: Vec<Room> = self
+            .scope
+            .legacy_default_rooms()
+            .into_iter()
+            .filter(|room| room.history)
+            .collect();
+        if !legacy.is_empty() && !self.management.unavailable {
+            let ids: Vec<&str> = legacy.iter().map(|room| room.id.as_str()).collect();
+            if let Ok(found) = storage::existing_rooms(&ids, now()).await {
+                for room in legacy {
+                    if found.iter().any(|id| id == &room.id)
+                        && let Some(topic) = room_topic(&room.id)
+                    {
+                        directory.metadata(topic, &room, true);
+                    }
+                }
+            }
         }
         directory
     }
@@ -969,7 +987,7 @@ impl Session {
                         Subscription::new(&self.gossip, self.scope.lobby_topic(), self.seed, 128)
                             .await?;
                     self.management = Registry::load(&self.scope).await?;
-                    let mut directory = self.directory();
+                    let mut directory = self.directory().await;
                     if let Some(r) = &self.room {
                         directory.select(r.sub.topic, r.transcript.room(), seconds())?;
                     }
@@ -1221,7 +1239,9 @@ impl Session {
         }
         let current = self.current();
         if let Some(p) = &mut self.lobby {
-            changed |= p.directory.expire(seconds(), current);
+            changed |= p.directory.expire(seconds(), current, |room| {
+                p.cache.iter().any(|t| t.room().id == room.id)
+            });
             for cached in &mut p.cache {
                 cached.expire(now());
             }

@@ -641,8 +641,18 @@ mod tests {
             let link = tmp.path().join("symlink");
             symlink(&path, &link)?;
             assert!(write_trip_file(&link, &trip).is_err());
-            assert!(std::fs::read_to_string(path)? == text);
+            assert_eq!(std::fs::read_to_string(path)?, text);
         }
         Ok(())
+    }
+
+    #[test]
+    fn dashboard_template_renders_empty_lobby_guidance_in_both_languages() {
+        let en = String::from_utf8(dashboard(config::Language::En).0.to_vec()).unwrap();
+        let ja = String::from_utf8(dashboard(config::Language::Ja).0.to_vec()).unwrap();
+        assert!(en.contains("Create the first room"));
+        assert!(en.contains("All known rooms are hidden on this device."));
+        assert!(ja.contains("最初の部屋を作る"));
+        assert!(ja.contains("この端末では、わかっている部屋がすべて非表示です。"));
     }
 }
