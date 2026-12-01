@@ -24,14 +24,14 @@ This overwrites `assets/engawa-web-demo.gif`. Pass `--out <file>` to write somew
 2. Starts three synthetic peers (Mika, Ren and Aoi), each with its own config and data directory, using `--veranda private` and `serve --stdio`. `serve --stdio` returns the same router and dashboard as `engawa web`. The difference is that it prints the URL and session token to the script instead of opening a browser.
 3. Seeds the conversation through the peers' local APIs. Mika opens `#Rust` with history and Ren opens `#Coffee break` without history. Aoi reads `#Rust` once and then leaves it.
 4. Loads Aoi's dashboard in a headless, ephemeral Playwright WebKit context and records the viewport. In the recording, Aoi browses the rooms, enters `#Rust`, reads, types and sends a message, and gets Mika's reply. Then Aoi leaves, so the GIF loops back to the room list.
-5. Converts the recording to an optimized looping GIF with ffmpeg (palette generation, duplicate frames dropped).
+5. Converts the recording to an optimized looping GIF with ffmpeg (palette generation, duplicate frames dropped), then runs `gifsicle -O3 --lossy=40` over it when `gifsicle` is on `PATH` (optional).
 6. Stops the peers and deletes the temporary directory, which removes the veranda key, profiles and raw video.
 
-The pointer circle is drawn by the script so that clicks are visible. All clicks, typing and scrolling are real Playwright input events on the unmodified dashboard.
+The pointer circle is drawn by the script so that clicks are visible, and a one-line CSS override hides the header status line (a long throwaway peer address) in the recording only. All clicks, typing and scrolling are real Playwright input events on the otherwise unmodified dashboard.
 
 ## Isolation and privacy
 
-- **Loopback only.** Each peer runs with `ENGAWA_PEER` set: `loopback` for the seed (Mika), and the seed's `<endpoint-id>@127.0.0.1:<port>` address for the others. iroh binds only to `127.0.0.1`, with no DHT discovery, relay, port mapping or public veranda. `ENGAWA_INVITE_RELAY` is removed from the environment. The status in the recording's header is Aoi's own `local peer <endpoint-id>@127.0.0.1:<port>`: a throwaway endpoint ID generated for that run.
+- **Loopback only.** Each peer runs with `ENGAWA_PEER` set: `loopback` for the seed (Mika), and the seed's `<endpoint-id>@127.0.0.1:<port>` address for the others. iroh binds only to `127.0.0.1`, with no DHT discovery, relay, port mapping or public veranda. `ENGAWA_INVITE_RELAY` is removed from the environment. The header status, which would show Aoi's throwaway `local peer <endpoint-id>@127.0.0.1:<port>`, is hidden in the recording.
 - **No updates.** `ENGAWA_NO_AUTOUPDATE=1` is set and each config has `auto_update = false`.
 - **No real data.** Fresh profiles, a fresh veranda key and synthetic handles. Your own config and data directory are never read, because `ENGAWA_CONFIG`, `ENGAWA_DATA_DIR`, `ENGAWA_LANGUAGE` and `ENGAWA_INVITE_BASE` are removed from the environment and every peer gets an explicit `--config` and `--data-dir`.
 - **No browser profile.** The script uses Playwright's bundled WebKit in a new, in-memory context. It never launches or reuses Chrome or Chromium, so no personal browser profile is involved and no fresh Chrome profile is created. On Linux, the same command runs headless as well.
