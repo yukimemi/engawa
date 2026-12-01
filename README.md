@@ -2,6 +2,10 @@
 
 Join the public veranda from your editor, shell, or browser and choose a room to chat in. No account or central chat server is required. The desktop dashboard, CLI peer, and Neovim plugin use the `engawa` binary; the standalone browser can participate without it.
 
+![The engawa web dashboard: browse the rooms, enter #Rust, read the conversation, send a message and get a reply](assets/engawa-web-demo.gif)
+
+*The `engawa web` dashboard, recorded on a disposable loopback-only private veranda with synthetic participants. To re-record it, see [scripts/demo](scripts/demo/README.md).*
+
 ## Get started
 
 Install [engawa-chat](https://crates.io/crates/engawa-chat) with Cargo, then open the dashboard:
