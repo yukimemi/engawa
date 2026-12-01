@@ -45,6 +45,13 @@ addEventListener('DOMContentLoaded', () => {
 """
 
 
+# Capture-only polish: the header status line is a long local peer address.
+HIDE_STATUS = """
+addEventListener('DOMContentLoaded', () => document.head.append(
+  Object.assign(document.createElement('style'), {textContent: '#status { visibility: hidden }'})));
+"""
+
+
 class Peer:
     """`engawa serve --stdio`: the same router and dashboard as `engawa web`, minus opening a browser."""
 
@@ -214,6 +221,7 @@ async def capture(aoi, mika, videos, secrets):
             record_video_dir=videos, record_video_size=VIEWPORT,
         )
         await context.add_init_script(CURSOR)
+        await context.add_init_script(HIDE_STATUS)
         page = await context.new_page()
         opened = time.monotonic()
         await page.goto(f"{aoi.url}/#token={aoi.token}")
@@ -251,6 +259,8 @@ def encode(video, span, out, width):
          "-filter_complex", graph, "-fps_mode", "vfr", "-loop", "0", out],
         check=True,
     )
+    if gifsicle := shutil.which("gifsicle"):
+        subprocess.run([gifsicle, "-O3", "--lossy=40", "-b", str(out)], check=True)
 
 
 def main():
