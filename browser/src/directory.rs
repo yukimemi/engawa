@@ -180,7 +180,12 @@ impl Directory {
             })
     }
 
-    pub fn expire(&mut self, now: u64, current: Option<TopicId>) -> bool {
+    pub fn expire(
+        &mut self,
+        now: u64,
+        current: Option<TopicId>,
+        cached: impl Fn(&Room) -> bool,
+    ) -> bool {
         self.hints.retain(|id, peers| {
             peers.retain(|(_, stamp)| now.saturating_sub(*stamp) < HINT_TTL.as_secs());
             current == Some(*id) || !peers.is_empty()
@@ -191,7 +196,7 @@ impl Directory {
                 l.seen = None;
                 changed = true;
             }
-            let keep = l.pinned || current == Some(*id) || l.seen.is_some();
+            let keep = l.pinned || current == Some(*id) || l.seen.is_some() || cached(&l.room);
             changed |= !keep;
             keep
         });
@@ -250,7 +255,7 @@ mod tests {
         assert!(!dir.observe(topic, room.clone(), peer, 10, 99));
         assert_eq!(dir.room(topic).unwrap().name, room.name);
         assert_eq!(dir.peers(topic, 99).collect::<Vec<_>>(), [peer]);
-        assert!(dir.expire(100, None));
+        assert!(dir.expire(100, None, |_| false));
         assert!(dir.room(topic).is_err());
         assert_eq!(dir.peers(topic, 129).count(), 1);
         assert!(!dir.observe(topic, room, peer, 10, 130));
@@ -283,11 +288,11 @@ mod tests {
         let peers: Vec<_> = dir.peers(topic, 12).collect();
         assert_eq!(peers.len(), MAX_ROOM_PEERS);
         assert!(peers.contains(&last));
-        assert!(dir.expire(500, Some(topic)));
+        assert!(dir.expire(500, Some(topic), |_| false));
         assert_eq!(dir.hints.len(), 1);
         assert_eq!(dir.peers(topic, 500).count(), 0);
         assert!(dir.room(topic).is_ok());
-        assert!(dir.expire(500, None));
+        assert!(dir.expire(500, None, |_| false));
         assert!(dir.room(topic).is_err());
     }
 
@@ -305,7 +310,7 @@ mod tests {
         // An older peer actively occupying legacy `雑談` makes it visible only while fresh.
         assert!(dir.observe(legacy_topic, legacy.clone(), peer, 100, 110));
         assert_eq!(dir.room(legacy_topic).unwrap().id, legacy.id);
-        assert!(dir.expire(190, None));
+        assert!(dir.expire(190, None, |_| false));
         assert!(dir.room(legacy_topic).is_err());
         assert!(dir.rooms.is_empty());
 
@@ -314,7 +319,23 @@ mod tests {
         let signed_topic = room_topic(&signed.id).unwrap();
         assert_ne!(signed_topic, legacy_topic);
         assert!(dir.metadata(signed_topic, &signed, true));
-        assert!(!dir.expire(500, None));
+        assert!(!dir.expire(500, None, |_| false));
         assert_eq!(dir.room(signed_topic).unwrap().id, signed.id);
+    }
+
+    #[test]
+    fn private_legacy_live_room_remains_reopenable_until_cache_eviction() {
+        let scope = Scope::from_key_hex(&"ab".repeat(32)).unwrap();
+        let mut dir = Directory::new(&scope);
+        let room = scope.room("もくもく", false).unwrap();
+        let topic = room_topic(&room.id).unwrap();
+        dir.select(topic, &room, 100).unwrap();
+
+        let cached = |r: &Room| r.id == room.id;
+        assert!(dir.expire(500, None, cached));
+        assert_eq!(dir.room(topic).unwrap().id, room.id);
+        assert!(!dir.expire(600, None, cached));
+        assert!(dir.expire(601, None, |_| false));
+        assert!(dir.room(topic).is_err());
     }
 }

@@ -1239,7 +1239,9 @@ impl Session {
         }
         let current = self.current();
         if let Some(p) = &mut self.lobby {
-            changed |= p.directory.expire(seconds(), current);
+            changed |= p.directory.expire(seconds(), current, |room| {
+                p.cache.iter().any(|t| t.room().id == room.id)
+            });
             for cached in &mut p.cache {
                 cached.expire(now());
             }
