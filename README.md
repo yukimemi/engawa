@@ -141,6 +141,10 @@ On a wide browser window (48rem or more), the lobby shows the room list alongsid
 
 The phone runs its own iroh endpoint and signs its own posts; it never receives a native peer's local API token. Both link types carry a bootstrap endpoint and relay; private invitations also contain a veranda membership key. Keep the inviter online for a link's initial connection. The permanent public entry, unlike a link, can start with zero other participants and discover arrivals.
 
+The browser transport is iroh over relays, not WebRTC. Switching tabs or hiding the app does not intentionally disconnect it. Returning to the app or regaining connectivity triggers discovery and history reconciliation again. Mobile operating systems and browsers can nevertheless throttle timers, freeze execution, close network connections, or terminate the page without warning. [WebKit explicitly suspends iOS tabs when possible](https://webkit.org/blog/8970/how-web-content-can-affect-power-usage/); [Chrome's Page Lifecycle documentation](https://developer.chrome.com/docs/web-platform/page-lifecycle-api) describes hidden, frozen and discarded pages. Installing Engawa as a PWA does not remove these restrictions, and a service worker cannot guarantee a continuously running peer.
+
+For reliable availability, keep an `engawa --veranda public peer` running on an always-online desktop or server; for a private veranda use the matching private configuration instead. Keep that machine awake and its network reachable. It is another P2P participant, not a central history server. Catch-up requires a reachable peer that still has the records within the synchronization window.
+
 Room listings come from signed gossip announcements, not a central directory. To reach a participant on another relay, the browser can use iroh's public address lookup for an endpoint ID and relay address. Room names, policies, and chat messages are not published to that lookup service.
 
 For invitation-free discovery, the public browser entry and desktop's default public node use [Nostr ephemeral events](https://github.com/nostr-protocol/nips/blob/master/01.md) as a meeting point. Native peers also retain Mainline DHT discovery. The Nostr relays see public session endpoint IDs, iroh relay addresses, freshness timestamps, proofs, and normal connection metadata such as IP addresses. They do **not** carry the list of rooms, chat messages, history, private veranda names, or membership keys. Engawa rejects stale announcements; ephemeral delivery does not guarantee a third party never records them. Joining a private veranda does not use this meeting point. If discovery relays are unreachable, finding new peers may fail; existing invitations still work independently.
@@ -167,6 +171,8 @@ Run `python tests/browser_picker.py` for the phone-only path: two isolated WebKi
 
 On the public veranda, the three built-in rooms (`雑談`, `もくもく`, `質問`) always appear in the room list. Private verandas start empty and list only rooms you create, discover, retain, configure as favorites/preferences, or join by invitation. Peers can discover other rooms through signed announcements. An activity indicator means a peer was seen recently, not that an exact number of people are online.
 
+History synchronization follows the selected veranda rather than the displayed room. Retained rooms can be discovered and reconciled without opening each one; the activity indicator still refers to recent room presence. Switching verandas ends synchronization of the previous veranda. Live-only rooms are not synchronized in the background, and a legacy direct invitation remains room-scoped until the lobby is explicitly opened.
+
 - **Live only:** Switching rooms on the same veranda keeps already received messages in this session's memory (up to 16 recent live rooms, 200 posts per room). You don't receive posts while away from the room. Leaving the veranda, closing the session or reloading the page discards these copies. No live-only history is written to disk or replayed to other peers.
 - **With history:** A peer shares the latest 200 posts it received in that room within seven days, **across all authors**, plus eligible signed withdrawals. A fresh peer cannot fetch anything if nobody with that history is online. By default the local window is also seven days and 200 posts. To keep more **on this device only**, set the following in `config.toml` (or use the standalone browser's device history settings):
 
@@ -186,7 +192,7 @@ The default profile lives under `engawa` in your OS's local application data dir
 
 Engawa discovers veranda peers through the Mainline DHT with `distributed-topic-tracker`, connects over iroh, and uses `iroh-gossip` for room announcements and messages. Chat logs are not published to the DHT. Networks that block UDP may prevent public peer discovery.
 
-No account or real name is required. Anyone in a veranda can read and record the rooms they join. Encrypted transport does **not** hide your IP address from a direct peer, and the local database is not encrypted.
+No account or real name is required. Anyone in a veranda can read and record its accessible rooms, including retained history without entering the room's conversation view. Encrypted transport does **not** hide your IP address from a direct peer, and the local database is not encrypted.
 
 ## Limit floods and filter a room
 

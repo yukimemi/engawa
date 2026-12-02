@@ -27,6 +27,8 @@ const settings = $('settings-dialog');
 const createDialog = $('create-dialog');
 const manage = $('room-manage');
 
+const maxRetryDelay = 30_000, watchdogWindow = 55_000;
+
 // History model. The base entry is the current view (lobby, picker or invitation review).
 // Every transient screen above it owns exactly one in-document entry, in the order of
 // levels(): room, then one sheet (settings or picker), then child dialogs. The UI is the
@@ -44,7 +46,7 @@ function levels() {
   const s = session, room = s?.currentRoom;
   if (roomExit && !(roomExit.session === s && room?.id === roomExit.id)) roomExit = null;
   const out = [];
-  if (s?.guest && room && !roomExit) out.push('room');
+  if ((s?.guest || s?.recovering) && room && !roomExit) out.push('room');
   if (settings.open) out.push('settings');
   if (dialog.open) out.push('picker');
   if (prefs.open) out.push('prefs');
@@ -103,12 +105,28 @@ function closeSheets() {
 
 function leaveRoom() {
   const id = session?.currentRoom?.id;
+  if (session?.recovering && id) {
+    const s = session;
+    // Leaving during recovery cancels the room restoration, including any pending enter.
+    s.mode = 'lobby';
+    s.currentRoom = null;
+    s.room = null;
+    s.restoreRoom = null;
+    $('draft').value = '';
+    renderMessages([]);
+    resetPortableTrip();
+    resetModeration();
+    s.moderation = null;
+    roomExit = {session: s, id};
+    retrySession(s, true);
+    return Promise.resolve(true);
+  }
   return mutate(s => s.guest.leave_room(), s => { s.mode = 'lobby'; roomExit = {session: s, id}; }, false);
 }
 
 async function leaveByHistory() {
   const s = session;
-  if (!s?.guest || !s.currentRoom) { syncNav(); return; }
+  if (!s?.currentRoom) { syncNav(); return; }
   leaving = true;
   const left = await leaveRoom();
   if (!leaving) return; // The view was replaced meanwhile.
@@ -406,8 +424,13 @@ const archiveChanges = typeof BroadcastChannel === 'function' ? new BroadcastCha
 async function refreshArchive() {
   const s = session;
   if (s?.start) {
-    const guest = await s.start;
-    if (session === s) await guest.reload_history();
+    const controller = s.controller;
+    try {
+      const guest = await s.start;
+      if (session === s && s.controller === controller) await guest.reload_history();
+    } catch (e) {
+      if (session === s && s.controller === controller) throw e;
+    }
   }
 }
 if (archiveChanges) archiveChanges.onmessage = () => {
@@ -529,7 +552,7 @@ prefs.onclose = () => {
 $('pref-alias').oninput = () => { aliasEdited = true; };
 function roomPref(action) {
   const r = preferenceRoom();
-  if (!prefs.open || !r || session.busy) return;
+  if (!prefs.open || !r || session.recovering || session.busy) return;
   if (action === 'block' && !confirm(msg('blockRoomConfirm', r.name, r.id))) return;
   const value = $('pref-alias').value;
   label($('pref-notice'), '');
@@ -562,7 +585,9 @@ async function refreshInviteRoom() {
     }
   }
 }
-document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshInviteRoom(); });
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) resumeSession();
+});
 $('restore-invite').onclick = async () => {
   const source = invite;
   if (session || source?.roomView?.visibility !== 'blocked' || source.restoring) return;
@@ -581,13 +606,13 @@ $('restore-invite').onclick = async () => {
 };
 
 function controls() {
-  const s = session, ready = !!s?.guest && s.ready;
+  const s = session, ready = !!s?.guest && !s.recovering && s.ready;
   const lobby = s ? s.mode === 'lobby' : invite?.data?.kind === 'lobby';
   const room = s?.currentRoom;
-  const inRoom = !!s?.guest && !!room;
+  const inRoom = !!room && !!(s.guest || s.recovering);
   const display = verandaName();
-  const split = wide.matches && !!s?.guest && lobby;
-  const directory = !!s?.guest && lobby && (split || !s.room);
+  const split = wide.matches && !!(s?.guest || s?.recovering) && lobby;
+  const directory = !!(s?.guest || s?.recovering) && lobby && (split || !s.room);
   const focused = document.activeElement;
   const enteringChat = inRoom && $('chat').hidden, enteringDirectory = directory && $('directory').hidden;
   const revealChat = inRoom && (enteringChat || (focused?.closest('#directory') && !directory));
@@ -602,9 +627,9 @@ function controls() {
   label($('room-name'), roomLabel);
   label($('settings-room-name'), roomLabel);
   label($('room-policy'), room ? policy(room.history, s?.archive) : '');
-  $('room-management').hidden = !inRoom || !s.canManage;
+  $('room-management').hidden = !inRoom || !s.guest || s.recovering || !s.canManage;
   if (manage.open) {
-    if (inRoom && s.canManage && room.id === manageId) label($('manage-room-name'), roomLabel);
+    if (inRoom && !s.recovering && s.canManage && room.id === manageId) label($('manage-room-name'), roomLabel);
     else closeManage();
   }
   $('current-room-prefs').hidden = directory && (s.rooms.some(r => r.id === room?.id) ||
@@ -612,7 +637,7 @@ function controls() {
   if (settings.open && focused === $('current-room-prefs') && $('current-room-prefs').hidden) $('close-settings').focus();
   $('rename-room').disabled = !!s?.busy || !$('rename-name').value.trim();
   $('close-room').disabled = !!s?.busy;
-  $('share-room').hidden = !inRoom || !s.relay;
+  $('share-room').hidden = !inRoom || s.recovering || !s.guest || !s.relay;
   if (!$('room-link').hidden && $('room-link').value !== directLink()) {
     $('room-link').hidden = true;
     $('room-link').value = '';
@@ -643,7 +668,7 @@ function controls() {
   }
   label($('join'), msg(invite?.direct ? 'joinRoom' : 'joinRooms'));
   $('open-lobby').hidden = !invite?.direct || retryMode === 'lobby';
-  $('retry').hidden = s ? !s.guest || s.connected : !retryMode;
+  $('retry').hidden = s ? (!s.guest && !s.recovering) || s.connected && !s.recovering : !retryMode;
   $('retry').disabled = retryMode === 'direct' && !!directUnavailable;
   label($('retry'), msg(inRoom ? 'retryConnection' : (s?.mode || retryMode) === 'lobby' ? 'retryVeranda' : 'retryRoom'));
   const live = inRoom && room?.history === false;
@@ -685,7 +710,7 @@ function controls() {
   if (inRoom && (enteringChat || sizedDraft !== text)) resizeDraft();
   $('send').disabled = !inRoom || !ready || s.busy || !text.trim() || length > 1024;
   for (const b of $('messages').querySelectorAll('.retract:not([hidden])')) b.disabled = !inRoom || !ready || s.busy;
-  const filtersBusy = !inRoom || s.busy;
+  const filtersBusy = !inRoom || !s.guest || s.recovering || s.busy;
   $('generate-trip').disabled = $('forget-trip').disabled = $('trip-code').disabled = filtersBusy;
   $('import-trip').disabled = $('clear-trip').disabled = filtersBusy || !$('trip-code').value;
   $('filter-word').disabled = filtersBusy;
@@ -709,22 +734,33 @@ function confirmRoomChange() {
     confirm(msg('switchLiveRoom'));
 }
 
+// Retire one endpoint before starting another. Keep a host lock through retries,
+// and ignore updates from an attempt as soon as its controller is retired.
+function retireAttempt(s, releaseHost = false) {
+  clearTimeout(s.retryTimer);
+  s.retryTimer = null;
+  const start = s.start;
+  s.controller?.abort();
+  s.controller = null;
+  s.start = null;
+  s.guest = null;
+  s.pendingSnapshot = null;
+  closing = closing.then(async () => {
+    if (start) {
+      const guest = await start.catch(() => null);
+      if (guest) await guest.close();
+    }
+    if (releaseHost && !closeFailed) await s.release?.();
+  }).catch(() => {
+    closeFailed = true;
+    if (!session || session === s) error(msg('disconnectFailed'));
+  });
+}
+
 function stop() {
   const old = session;
   session = null;
-  if (old) {
-    old.controller.abort();
-    // join can still be resolving when the user leaves. Close that handle, too.
-    if (old.start) {
-      closing = old.start.then(guest => guest.close(), () => {}).then(() => old.release?.(), () => {
-        // The endpoint did not confirm shutdown. Retain any host lock until the page exits.
-        closeFailed = true;
-        if (!session) error(msg('disconnectFailed'));
-      });
-    } else if (old.release) {
-      old.release();
-    }
-  }
+  if (old) retireAttempt(old, true);
   $('draft').value = '';
   $('rooms').replaceChildren();
   $('hidden-rooms').replaceChildren(); $('hidden-room-list').open = false;
@@ -1191,9 +1227,9 @@ function holdHostLock(peer) {
   });
 }
 
-async function startSession(s, source, update) {
+async function startSession(s, source, controller, update) {
   const {module, lobby, direct, hostSeed} = source;
-  const signal = s.controller.signal;
+  const signal = controller.signal;
   if (source.builtin) return module.join_public(update, signal);
   if (!hostSeed) return s.mode === 'lobby' ? module.join_lobby(lobby, update, signal) : module.join(direct, update, signal);
   s.release ??= await holdHostLock(source.route.peer);
@@ -1201,99 +1237,252 @@ async function startSession(s, source, update) {
   return module.host_lobby(lobby, hostSeed, update, signal);
 }
 
-async function connect(mode, release) {
+function connectingStatus(s) {
+  const source = s.source;
+  label($('status'), msg(source.builtin ? 'publicConnecting' : source.hostSeed ? 'hostConnecting' : s.mode === 'lobby' ? 'verandaConnecting' : 'roomConnecting'));
+}
+
+function connect(mode, release) {
   if (!invite || (mode === 'direct' && !session && (invite.checkingRoom || !invite.roomView || invite.roomView.visibility === 'blocked'))) return;
   retryMode = null;
   if (session) stop();
   error();
-  const source = invite;
-  const isLobby = mode === 'lobby';
-  const s = {mode, room: null, rooms: [], hiddenRooms: [], controller: new AbortController(), connected: false, ready: false, busy: false, guest: null, start: null, release};
+  const s = {source: invite, mode, room: null, rooms: [], hiddenRooms: [], controller: null, connected: false, ready: false, busy: false, guest: null, start: null, retryDelay: 0, release};
   session = s;
-  label($('status'), msg(source.builtin ? 'publicConnecting' : source.hostSeed ? 'hostConnecting' : isLobby ? 'verandaConnecting' : 'roomConnecting'));
+  beginAttempt(s);
+}
+
+function retrySession(s, immediate = false) {
+  if (session !== s) return;
+  s.restoreRoom = s.currentRoom?.id ?? null;
+  retireAttempt(s);
+  s.recovering = true;
+  s.connected = s.roomConnected = s.ready = s.busy = false;
+  s.canManage = false;
+  // The draft belongs to the selected room, but the old transcript is no longer
+  // authoritative once its connection is replaced.
+  renderMessages([]);
+  s.statusDetail = true;
+  s.relay = null;
+  s.relayLostAt = null;
+  s.nextRestoreAttempt = 0;
+  s.restoringRoom = false;
+  connectingStatus(s);
   controls();
-  try {
-    await closing;
-    if (session !== s) return;
-    if (closeFailed) throw new UiError(msg('previousConnection'));
-    s.start = startSession(s, source, data => {
-      if (session !== s) return;
-      const snapshot = JSON.parse(data);
-      s.connected = snapshot.connected;
-      s.roomConnected = snapshot.roomConnected;
-      s.statusDetail = snapshot.statusDetail;
-      s.ready = source.builtin ? snapshot.ready : snapshot.connected;
-      s.publicInvite = snapshot.publicInvite;
-      s.archive = snapshot.archive;
-      if (snapshot.closed) {
-        const mode = s.mode;
-        stop();
-        retryMode = mode;
-        label($('status'), diagnostic(snapshot.status, msg('offline')));
-        controls();
-        return;
-      }
-      const active = snapshot.currentRoom;
-      if (s.currentRoom?.id !== active?.id) {
-        closeSettings(false);
-        if (!active && snapshot.hiddenRooms?.some(r => r.id === s.currentRoom?.id && r.visibility === 'blocked') && Array.isArray(snapshot.rooms)) s.mode = 'lobby';
-        $('draft').value = '';
-        $('rename-form').reset();
-        $('messages').replaceChildren();
-        resetPortableTrip();
-        resetModeration();
-        s.moderation = null;
-        s.scrollEnd = true;
-      }
-      s.currentRoom = active;
-      if (active) renderRules(s, snapshot.moderation);
-      s.canManage = snapshot.canManage;
-      s.endpoint = snapshot.endpoint;
-      s.relay = snapshot.relay;
-      if (Array.isArray(snapshot.rooms)) {
-        s.hasDirectory = true;
-        s.room = snapshot.room;
-        s.rooms = snapshot.rooms;
-        s.hiddenRooms = snapshot.hiddenRooms ?? [];
-        renderRooms($('rooms'), s.rooms); renderRooms($('hidden-rooms'), s.hiddenRooms);
-        $('no-hidden-rooms').hidden = !!s.hiddenRooms.length;
-        label($('hidden-count'), String(s.hiddenRooms.length));
-      }
-      label($('status'), snapshot.status);
-      renderMessages(snapshot.messages);
-      controls();
-    });
-    const guest = await s.start;
-    if (session !== s) return;
-    s.guest = guest;
+  scheduleRetry(s, immediate);
+}
+
+function scheduleRetry(s, immediate = false) {
+  if (session !== s || s.controller) return;
+  clearTimeout(s.retryTimer);
+  const delay = immediate ? Math.max(0, 1_000 - (Date.now() - (s.lastAttemptAt ?? 0))) : s.retryDelay || 1_000;
+  if (!immediate) s.retryDelay = Math.min(maxRetryDelay, delay * 2);
+  s.retryTimer = setTimeout(() => {
+    s.retryTimer = null;
+    if (session === s && !document.hidden && navigator.onLine) beginAttempt(s);
+  }, delay);
+}
+
+function restoreSelection(s) {
+  if (session !== s || !s.guest || !s.restoreRoom || s.restoringRoom) return;
+  const now = Date.now();
+  const id = s.restoreRoom;
+  const forbidden = s.closedRooms?.includes(id) || s.hiddenRooms.some(r => r.id === id && r.visibility === 'blocked');
+  if (!forbidden && (document.hidden || !navigator.onLine)) return;
+  if (forbidden || s.mode === 'direct') {
+    // Known closure or blocking is authoritative. Otherwise keep waiting for
+    // discovery: a long suspension or an absent holder must not lose the draft.
+    s.restoreRoom = null;
+    s.recovering = false;
+    s.currentRoom = null;
+    s.room = null;
+    s.retryDelay = 0;
+    label($('status'), s.lastStatus);
+    $('draft').value = '';
+    renderMessages([]);
+    resetPortableTrip();
+    resetModeration();
+    s.moderation = null;
+    error();
     controls();
-  } catch (e) {
-    if (session !== s) return;
-    retryMode = mode;
-    stop();
-    label($('status'), msg(source.builtin ? 'publicFailed' : source.hostSeed ? 'hostFailed' : isLobby ? 'verandaFailed' : 'roomFailed'));
-    error(diagnostic(e));
+  } else if (now >= s.nextRestoreAttempt && [...s.rooms, ...s.hiddenRooms].some(r => r.id === id)) {
+    const controller = s.controller;
+    s.restoringRoom = true;
+    s.nextRestoreAttempt = now + 2_000;
+    s.guest.enter(id).catch(() => {
+      // Metadata may have changed while entering. Reconsider on the next snapshot.
+    }).finally(() => {
+      if (session === s && s.controller === controller) s.restoringRoom = false;
+    });
   }
 }
 
+function applySnapshot(s, snapshot) {
+  s.lastUpdate = Date.now();
+  if (snapshot.closed) {
+    if (snapshot.retryable) {
+      retrySession(s);
+      return;
+    }
+    const mode = s.mode;
+    stop();
+    retryMode = mode;
+    label($('status'), diagnostic(snapshot.status, msg('offline')));
+    controls();
+    return;
+  }
+  s.connected = snapshot.connected;
+  s.roomConnected = snapshot.roomConnected;
+  s.statusDetail = snapshot.statusDetail;
+  s.ready = s.source.builtin ? snapshot.ready : snapshot.connected;
+  s.publicInvite = snapshot.publicInvite;
+  s.archive = snapshot.archive;
+  s.relay = snapshot.relay;
+  s.lastStatus = snapshot.status;
+  s.relayLostAt = s.relay ? null : s.relayLostAt ?? s.lastUpdate;
+  if (Array.isArray(snapshot.rooms)) {
+    s.hasDirectory = true;
+    s.rooms = snapshot.rooms;
+    s.hiddenRooms = snapshot.hiddenRooms ?? [];
+    s.closedRooms = snapshot.closedRooms ?? [];
+    renderRooms($('rooms'), s.rooms); renderRooms($('hidden-rooms'), s.hiddenRooms);
+    $('no-hidden-rooms').hidden = !!s.hiddenRooms.length;
+    label($('hidden-count'), String(s.hiddenRooms.length));
+  }
+  const active = snapshot.currentRoom;
+  if (s.restoreRoom && !active) {
+    restoreSelection(s);
+    if (s.restoreRoom) { controls(); return; }
+  }
+  if (s.currentRoom?.id !== active?.id) {
+    closeSettings(false);
+    if (!active && snapshot.hiddenRooms?.some(r => r.id === s.currentRoom?.id && r.visibility === 'blocked') && Array.isArray(snapshot.rooms)) s.mode = 'lobby';
+    $('draft').value = '';
+    $('rename-form').reset();
+    $('messages').replaceChildren();
+    resetPortableTrip();
+    resetModeration();
+    s.moderation = null;
+    s.scrollEnd = true;
+  }
+  if (s.recovering) error();
+  s.restoreRoom = null;
+  s.recovering = false;
+  // A flap that fails immediately after joining must still increase retry backoff.
+  if (s.lastUpdate - s.lastAttemptAt >= 20_000) s.retryDelay = 0;
+  s.currentRoom = active;
+  if (active) renderRules(s, snapshot.moderation);
+  s.canManage = snapshot.canManage;
+  s.endpoint = snapshot.endpoint;
+  if (Array.isArray(snapshot.rooms)) s.room = snapshot.room;
+  label($('status'), snapshot.status);
+  renderMessages(snapshot.messages);
+  controls();
+}
+
+async function beginAttempt(s) {
+  if (session !== s || s.controller) return;
+  const controller = new AbortController(), source = s.source;
+  s.controller = controller;
+  s.lastUpdate = s.resumeAt = s.lastAttemptAt = Date.now();
+  connectingStatus(s);
+  controls();
+  try {
+    await closing;
+    if (session !== s || s.controller !== controller) return;
+    if (closeFailed) throw new UiError(msg('previousConnection'));
+    if (s.recovering && s.mode === 'direct') {
+      const view = JSON.parse(await source.module.invite_room_view(source.direct));
+      if (session !== s || s.controller !== controller) return;
+      if (view.visibility === 'blocked' || view.closed) {
+        stop();
+        label($('status'), msg('offline'));
+        return;
+      }
+    }
+    s.start = startSession(s, source, controller, data => {
+      if (session !== s || s.controller !== controller) return;
+      const snapshot = JSON.parse(data);
+      if (s.guest) applySnapshot(s, snapshot);
+      else s.pendingSnapshot = snapshot;
+    });
+    const guest = await s.start;
+    if (session !== s || s.controller !== controller) return;
+    s.guest = guest;
+    const snapshot = s.pendingSnapshot;
+    s.pendingSnapshot = null;
+    if (snapshot) applySnapshot(s, snapshot);
+    if (session !== s || s.controller !== controller) return;
+    guest.resume();
+    controls();
+  } catch (e) {
+    if (session !== s || s.controller !== controller) return;
+    if (s.recovering && !closeFailed) {
+      retrySession(s);
+      error(diagnostic(e));
+    } else {
+      retryMode = s.mode;
+      stop();
+      label($('status'), msg(source.builtin ? 'publicFailed' : source.hostSeed ? 'hostFailed' : s.mode === 'lobby' ? 'verandaFailed' : 'roomFailed'));
+      error(diagnostic(e));
+      controls();
+    }
+  }
+}
+
+function resumeSession() {
+  refreshInviteRoom();
+  const s = session;
+  if (!s || document.hidden || !navigator.onLine) return;
+  const now = Date.now();
+  if (s.guest) {
+    if (now >= s.resumeAt && now - s.resumeAt < 1_000) return;
+    s.resumeAt = now;
+    s.guest.resume();
+    restoreSelection(s);
+  } else if (s.recovering && !s.controller) {
+    scheduleRetry(s, true);
+  } else if (s.controller) s.resumeAt = now;
+}
+
+let watchdogAt = Date.now();
+setInterval(() => {
+  const now = Date.now(), elapsed = now - watchdogAt;
+  watchdogAt = now;
+  const s = session;
+  if (!s || document.hidden || !navigator.onLine) return;
+  if (elapsed > 15_000 || elapsed < 0) {
+    resumeSession();
+    return;
+  }
+  if (s.start && now - Math.max(s.lastUpdate, s.resumeAt) >= watchdogWindow) {
+    retrySession(s, true);
+  } else if (s.guest && s.relayLostAt != null && now - Math.max(s.relayLostAt, s.resumeAt) >= watchdogWindow) {
+    retrySession(s, true);
+  } else if (s.recovering && !s.controller && !s.retryTimer) {
+    scheduleRetry(s);
+  } else if (s.restoreRoom) restoreSelection(s);
+}, 5_000);
+
 async function mutate(action, accepted, needsConnection = true) {
   const s = session;
-  if (!s?.guest || (needsConnection && !s.ready) || s.busy) return false;
+  if (!s?.guest || s.recovering || (needsConnection && !s.ready) || s.busy) return false;
+  const controller = s.controller;
   s.busy = true; error(); controls();
   let ok = false;
   try {
     await action(s);
-    ok = session === s;
+    ok = session === s && s.controller === controller;
     if (ok && accepted) accepted(s);
   } catch (e) {
-    if (session === s) {
+    if (session === s && s.controller === controller) {
       if (prefs.open) label($('pref-notice'), diagnostic(e));
       else if (createDialog.open) label($('create-error'), diagnostic(e));
       else if (manage.open) label($('manage-notice'), diagnostic(e));
       else error(diagnostic(e));
     }
   } finally {
-    if (session === s) { s.busy = false; controls(); }
+    if (session === s && s.controller === controller) { s.busy = false; controls(); }
   }
   return ok;
 }
@@ -1331,7 +1520,7 @@ $('save-veranda').onclick = async () => {
   }
 };
 function shareRoute() {
-  if (!session?.guest || !session.ready) return null;
+  if (!session?.guest || session.recovering || !session.ready) return null;
   return invite.builtin ? session.publicInvite : invite.route;
 }
 
@@ -1418,7 +1607,10 @@ $('share-veranda').onclick = async () => {
   }
 };
 $('join').onclick = () => connect(invite?.direct ? 'direct' : 'lobby');
-$('retry').onclick = () => { if (confirmDisconnect()) connect(session?.mode || retryMode); };
+$('retry').onclick = () => {
+  if (session) retrySession(session, true);
+  else connect(retryMode);
+};
 $('open-lobby').onclick = () => connect('lobby');
 $('back-to-lobby').onclick = leaveRoom;
 $('leave').onclick = async () => {
@@ -1488,6 +1680,11 @@ window.addEventListener('hashchange', () => {
   if (history.state?.engawa === pageKey || pendingRoute === location.href) return;
   traverse(history.state);
 });
-window.addEventListener('pagehide', () => { ++routeRequest; hidePicker(); invite = null; stop(); });
-window.addEventListener('pageshow', e => { if (e.persisted) prepare(); });
+window.addEventListener('pageshow', resumeSession);
+window.addEventListener('online', resumeSession);
+window.addEventListener('offline', () => {
+  // Let the active endpoint observe the loss, but never start a new endpoint while offline.
+  session?.guest?.resume();
+});
+navigator.connection?.addEventListener('change', resumeSession);
 prepare();

@@ -18,6 +18,7 @@ struct Listing {
     room: Room,
     pinned: bool,
     seen: Option<u64>,
+    holding: Option<u64>,
 }
 
 pub struct Directory {
@@ -39,6 +40,7 @@ impl Directory {
                     room,
                     pinned: true,
                     seen: None,
+                    holding: None,
                 },
             );
         }
@@ -78,6 +80,7 @@ impl Directory {
                 room: room.clone(),
                 pinned: true,
                 seen: None,
+                holding: None,
             },
         );
         true
@@ -103,6 +106,7 @@ impl Directory {
             room: room.clone(),
             pinned: false,
             seen: None,
+            holding: None,
         });
         l.pinned |= room.history;
         l.seen = Some(now);
@@ -132,6 +136,32 @@ impl Directory {
         stamp: u64,
         now: u64,
     ) -> bool {
+        self.observe_kind(topic, room, peer, stamp, now, true)
+    }
+
+    pub fn hold(
+        &mut self,
+        topic: TopicId,
+        room: Room,
+        peer: EndpointId,
+        stamp: u64,
+        now: u64,
+    ) -> bool {
+        self.observe_kind(topic, room, peer, stamp, now, false)
+    }
+
+    fn observe_kind(
+        &mut self,
+        topic: TopicId,
+        room: Room,
+        peer: EndpointId,
+        stamp: u64,
+        now: u64,
+        live: bool,
+    ) -> bool {
+        if !live && (!room.history || room.closed()) {
+            return false;
+        }
         let stamp = stamp.min(now);
         if now - stamp >= HINT_TTL.as_secs() {
             return false;
@@ -148,10 +178,14 @@ impl Directory {
                 *oldest = (peer, stamp);
             }
         }
-        if !recent(stamp, now) {
+        if live && !recent(stamp, now) {
             return false;
         }
         if let Some(l) = self.rooms.get_mut(&topic) {
+            if !live {
+                l.holding = Some(l.holding.map_or(stamp, |old| old.max(stamp)));
+                return false;
+            }
             let changed = l.seen.is_none_or(|old| !recent(old, now));
             l.seen = Some(l.seen.map_or(stamp, |old| old.max(stamp)));
             changed
@@ -161,7 +195,8 @@ impl Directory {
                 Listing {
                     room,
                     pinned: false,
-                    seen: Some(stamp),
+                    seen: live.then_some(stamp),
+                    holding: (!live).then_some(stamp),
                 },
             );
             true
@@ -180,6 +215,17 @@ impl Directory {
             })
     }
 
+    // The scheduler rotates only verified retained rooms, never blocked rooms.
+    pub fn sync_candidates<'a>(
+        &'a self,
+        prefs: &'a Preferences,
+    ) -> impl Iterator<Item = &'a Room> + 'a {
+        self.rooms
+            .iter()
+            .filter(move |(id, listing)| listing.room.history && !prefs.blocked(**id))
+            .map(|(_, listing)| &listing.room)
+    }
+
     pub fn expire(
         &mut self,
         now: u64,
@@ -196,7 +242,16 @@ impl Directory {
                 l.seen = None;
                 changed = true;
             }
-            let keep = l.pinned || current == Some(*id) || l.seen.is_some() || cached(&l.room);
+            if l.holding
+                .is_some_and(|t| now.saturating_sub(t) >= HINT_TTL.as_secs())
+            {
+                l.holding = None;
+            }
+            let keep = l.pinned
+                || current == Some(*id)
+                || l.seen.is_some()
+                || l.holding.is_some()
+                || cached(&l.room);
             changed |= !keep;
             keep
         });
@@ -337,5 +392,57 @@ mod tests {
         assert!(!dir.expire(600, None, cached));
         assert!(dir.expire(601, None, |_| false));
         assert!(dir.room(topic).is_err());
+    }
+
+    #[test]
+    fn holding_discovery_does_not_create_live_presence() {
+        let scope = Scope::Public;
+        let mut dir = Directory::new(&scope);
+        let prefs = Preferences::new(&scope);
+        let room = Room::new("holding", true).unwrap();
+        let topic = room_topic(&room.id).unwrap();
+        let peer = SecretKey::from_bytes(&[17; 32]).public();
+        assert!(dir.hold(topic, room, peer, 10, 11));
+        assert_eq!(dir.rooms[&topic].seen, None);
+        assert_eq!(dir.peers(topic, 11).collect::<Vec<_>>(), [peer]);
+        assert!(
+            dir.sync_candidates(&prefs)
+                .any(|r| room_topic(&r.id) == Some(topic))
+        );
+        assert!(dir.expire(130, None, |_| false));
+        assert!(dir.room(topic).is_err());
+    }
+
+    #[test]
+    fn background_candidates_include_muted_but_not_blocked_or_live_rooms() {
+        let scope = Scope::Public;
+        let mut dir = Directory::new(&scope);
+        let mut prefs = Preferences::new(&scope);
+        let mut included = Vec::new();
+        let mut excluded = Vec::new();
+        for (name, history, visibility) in [
+            ("muted-history", true, "muted"),
+            ("blocked-history", true, "blocked"),
+            ("live-only", false, "muted"),
+        ] {
+            let room = Room::new(name, history).unwrap();
+            let topic = room_topic(&room.id).unwrap();
+            dir.metadata(topic, &room, true);
+            prefs.rows.insert(
+                topic,
+                serde_json::from_value(serde_json::json!({
+                    "room": &room, "visibility": visibility, "alias": null,
+                }))
+                .unwrap(),
+            );
+            if history && visibility == "muted" {
+                included.push(room.id);
+            } else {
+                excluded.push(room.id);
+            }
+        }
+        let ids: Vec<_> = dir.sync_candidates(&prefs).map(|room| &room.id).collect();
+        assert!(included.iter().all(|id| ids.contains(&id)));
+        assert!(excluded.iter().all(|id| !ids.contains(&id)));
     }
 }

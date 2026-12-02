@@ -19,6 +19,15 @@ pub(super) fn blocked(db: &Connection, id: &str) -> Result<bool> {
         .exists([id])?)
 }
 
+pub(super) fn available(db: &Connection, id: &str) -> Result<bool> {
+    Ok(!db
+        .prepare_cached(
+            "SELECT 1 FROM room_prefs WHERE id=?1 AND visibility='blocked'
+         UNION ALL SELECT 1 FROM managed_rooms WHERE id=?1 AND closed=1 LIMIT 1",
+        )?
+        .exists([id])?)
+}
+
 impl Model {
     pub(super) fn ensure_room_allowed(&self, id: &str) -> Result<()> {
         ensure!(
@@ -264,12 +273,17 @@ impl Model {
                 params![id,room.name,room.history,alias,visibility])?;
         }
         tx.commit()?;
+        let mut cmds = Vec::new();
+        if visibility == "blocked" && self.background.remove(id).is_some() {
+            cmds.push(self.background_snapshot()?);
+        }
         if (was_blocked || visibility == "blocked")
             && self.joined.as_ref().is_some_and(|j| j.room.id == id)
         {
             self.invalidate_current_room();
             self.pref_leave_pending = false;
-            return Ok(vec![Cmd::Leave]);
+            cmds.push(Cmd::Leave);
+            return Ok(cmds);
         }
         if action == "block" {
             self.cancel_queued_room = Some(id.to_owned());
@@ -286,7 +300,7 @@ impl Model {
                 },
             );
         }
-        Ok(vec![])
+        Ok(cmds)
     }
 
     pub(super) fn invalidate_current_room(&mut self) {

@@ -27,11 +27,16 @@ class Relay:
         self.peers = set()
         self.errors = []
         self.connections = 0
+        self.first_presence = asyncio.Event()
+        self.reject_next_connection = False
+        self.rejected = None
 
     async def handle(self, request):
         ws = web.WebSocketResponse(max_msg_size=32768)
         await ws.prepare(request)
         self.connections += 1
+        reject = self.reject_next_connection
+        self.reject_next_connection = False
         try:
             async for msg in ws:
                 if msg.type != WSMsgType.TEXT:
@@ -49,7 +54,12 @@ class Relay:
                     assert set(presence) == {'peer', 'relay', 'proof'}
                     assert re.fullmatch(r'[0-9a-f]{64}', presence['peer']) and re.fullmatch(r'[0-9a-f]{128}', presence['proof'])
                     self.peers.add(presence['peer'])
+                    if reject:
+                        self.rejected = ws
+                        await ws.send_json(['OK', e['id'], False, 'rate-limited: fixture'])
+                        continue
                     await ws.send_json(['OK', e['id'], True, ''])
+                    self.first_presence.set()
                     for dest, sub in list(self.subs.items()):
                         if not dest.closed:
                             try:
@@ -104,10 +114,15 @@ async def run():
         await a.locator('#open-create').click(); await a.locator('#name').fill(name)
         await a.locator('#history').select_option('on'); await a.locator('#create button[type=submit]').click()
         await a.locator('#draft').fill('Before finding a neighbor'); await a.locator('#send').click()
+        await asyncio.wait_for(relay.first_presence.wait(), 60)
+        # The second browser can receive announcements but cannot publish its own.
+        relay.reject_next_connection = True
         await join_b.click(); await b.locator('#rooms button').filter(has_text=name).click(timeout=100000)
         await expect(b.locator('#messages')).to_contain_text('Before finding a neighbor',timeout=45000)
         await b.locator('#draft').fill('Found without any invitation'); await b.locator('#send').click()
         await expect(a.locator('#messages')).to_contain_text('Found without any invitation',timeout=30000)
+        assert relay.rejected is not None and relay.rejected in relay.subs
+        assert not relay.rejected.closed, 'publication rejection disconnected discovery'
         assert len(relay.peers) >= 2, 'no independent presence announcements'
         profile = Path(stack.enter_context(tempfile.TemporaryDirectory()))
         config = profile/'config.toml'; config.write_text('language = "ja"\nauto_update = false\n',encoding='utf-8')
