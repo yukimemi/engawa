@@ -2,6 +2,7 @@
 import json
 import os
 import subprocess
+import sqlite3
 import sys
 import tempfile
 import time
@@ -184,9 +185,58 @@ def run_private(binary, root):
             assert reopened()["hidden_rooms"] == []
 
 
+def run_veranda_sync(binary, root):
+    prefix = "local peer "
+    with peer(binary, root / "sync-a") as alice:
+        addr = until(lambda: (s := alice()["status"]).startswith(prefix) and s[len(prefix):], "sync seed")
+        alice("rooms", {"name": "retained A", "history": True})
+        first = alice()["room"]
+        alice("send", {"text": "first offline history"})
+        alice("rooms", {"name": "retained B", "history": True})
+        second = alice()["room"]
+        alice("send", {"text": "second offline history"})
+        with peer(binary, root / "sync-b", addr) as bob:
+            until(lambda: {first, second} <= {r["id"] for r in bob()["rooms"]}, "discover unoccupied retained room")
+            bob("join", {"id": first})
+            until(lambda: any(m["text"] == "first offline history" for m in bob()["messages"]), "different-room catch-up")
+            bob("send", {"text": "reply while Alice is elsewhere"})
+            assert alice()["room"] == second
+            reply = next(m["id"] for m in bob()["messages"] if m["text"] == "reply while Alice is elsewhere")
+            first_post = next(m["id"] for m in bob()["messages"] if m["text"] == "first offline history")
+            second_post = next(m["id"] for m in alice()["messages"] if m["text"] == "second offline history")
+
+            def stored(profile, room, post):
+                with sqlite3.connect(root / profile / "history.sqlite3") as db:
+                    return db.execute(
+                        "SELECT 1 FROM records WHERE room=? AND id=? AND dead=0", (room, post)
+                    ).fetchone()
+
+            until(lambda: stored("sync-a", first, reply), "background history on Alice")
+            until(lambda: stored("sync-b", second, second_post), "background history on Bob")
+            bob("leave", {})
+            alice("join", {"id": first})
+            alice("retract", {"id": first_post})
+            until(lambda: not stored("sync-b", first, first_post), "background withdrawal on Bob")
+    with peer(binary, root / "sync-a") as alice:
+        alice("join", {"id": first})
+        assert any(m["text"] == "reply while Alice is elsewhere" for m in alice()["messages"])
+        alice("send", {"text": "written while Bob is offline"})
+        offline = next(m["id"] for m in alice()["messages"] if m["text"] == "written while Bob is offline")
+        addr = until(lambda: (s := alice()["status"]).startswith(prefix) and s[len(prefix):], "restarted sync seed")
+        alice("join", {"id": second})
+        with peer(binary, root / "sync-b", addr) as bob:
+            assert bob()["room"] is None
+            until(lambda: stored("sync-b", first, offline), "offline history on reconnect without entering room")
+            assert bob()["room"] is None
+    with peer(binary, root / "sync-b") as bob:
+        bob("join", {"id": second})
+        assert any(m["text"] == "second offline history" for m in bob()["messages"])
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         run(str(Path(sys.argv[1]).resolve()), root)
         run_private(str(Path(sys.argv[1]).resolve()), root)
-    print("PASS: authenticated loopback API, public defaults, private empty veranda, late join, live chat, withdrawal, retention and ephemeral rooms")
+        run_veranda_sync(str(Path(sys.argv[1]).resolve()), root)
+    print("PASS: authenticated loopback API, public defaults, private empty veranda, veranda-wide catch-up, withdrawal, retention and ephemeral rooms")

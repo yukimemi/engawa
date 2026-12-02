@@ -9,6 +9,7 @@ mod protocol;
 mod public_lobby;
 mod rendezvous;
 mod scope;
+mod sync_rooms;
 mod trip_search;
 
 use std::{
@@ -294,11 +295,11 @@ fn enqueue_background(pending: &mut VecDeque<network::Cmd>, batch: Vec<network::
     use network::Cmd;
     for cmd in batch {
         // A history burst can drop packets, not the subscription change that stops stale presence.
-        if matches!(cmd, Cmd::Update(_) | Cmd::Leave) {
-            if matches!(pending.back(), Some(Cmd::Update(_))) {
-                pending.pop_back();
-            }
-        } else if pending.len() >= 2048 {
+        if matches!(cmd, Cmd::SyncRooms(_)) {
+            // A complete newer desired set supersedes queued snapshots. Dropped
+            // history pages reconcile again on the next room handshake.
+            pending.retain(|old| !matches!(old, Cmd::SyncRooms(_)));
+        } else if !matches!(cmd, Cmd::Update(_) | Cmd::Leave) && pending.len() >= 2048 {
             continue;
         }
         pending.push_back(cmd);
@@ -334,6 +335,17 @@ async fn worker(
                 if let Err(error) = model.sync_room_block() {
                     model.close_watches();
                     eprintln!("engawa: could not check current room preference: {error}");
+                }
+                if online {
+                    match model.sync_background_blocks() {
+                        Ok((removed, batch)) => {
+                            for id in removed {
+                                dispatch.cancel_room(&id, &mut pending);
+                            }
+                            enqueue_background(&mut pending, batch);
+                        }
+                        Err(error) => eprintln!("engawa: could not check background room preferences: {error}"),
+                    }
                 }
             }
             permit = commands.reserve(), if online && !pending.is_empty() => match permit {

@@ -18,6 +18,8 @@ mod rendezvous;
 mod scope;
 mod session;
 mod storage;
+#[path = "../../src/sync_rooms.rs"]
+mod sync_rooms;
 mod transcript;
 
 use std::time::Duration;
@@ -149,7 +151,27 @@ pub async fn invite_room_view(json: &str) -> Result<String, JsError> {
     let mut prefs = preferences::Preferences::new(scope);
     prefs.refresh(scope).await.map_err(app_error)?;
     let topic = room_topic(&invite.room.id).expect("validated invite");
-    serde_json::to_string(&prefs.view(topic, &invite.room, false)).map_err(js)
+    #[derive(serde::Serialize)]
+    struct View<'a> {
+        #[serde(flatten)]
+        room: preferences::RoomView<'a>,
+        closed: bool,
+    }
+    let closed = if invite.room.owner.is_some() {
+        let registry = management::Registry::load(scope).await.map_err(app_error)?;
+        invite.room.closed()
+            || registry
+                .entries
+                .get(&topic)
+                .is_some_and(|entry| entry.room.closed())
+    } else {
+        false
+    };
+    serde_json::to_string(&View {
+        room: prefs.view(topic, &invite.room, false),
+        closed,
+    })
+    .map_err(js)
 }
 
 #[wasm_bindgen]
@@ -239,6 +261,7 @@ struct Command(Action, oneshot::Sender<Result<()>>);
 #[wasm_bindgen]
 pub struct Guest {
     commands: mpsc::Sender<Command>,
+    resume: watch::Sender<()>,
     stop: CancellationToken,
     finished: watch::Receiver<Option<Result<(), String>>>,
 }
@@ -284,6 +307,11 @@ impl Guest {
 
     pub async fn reload_history(&self) -> Result<(), JsError> {
         self.command(Action::ReloadHistory).await
+    }
+
+    /// Coalesce lifecycle notifications instead of queuing commands behind a slow network.
+    pub fn resume(&self) {
+        self.resume.send_replace(());
     }
 
     pub async fn send(
@@ -474,9 +502,11 @@ async fn start(
     };
     let router = router.expect("connected session has a router");
     let (commands, input) = mpsc::channel(8);
+    let (resume, resumed) = watch::channel(());
     let (complete, finished) = watch::channel(None);
     let guest = Guest {
         commands,
+        resume,
         stop: stop.clone(),
         finished,
     };
@@ -484,17 +514,15 @@ async fn start(
         let serving = tokio::select! {
             biased;
             _ = stop.cancelled() => Ok(()),
-            result = session.serve(input, language, &on_update, router.endpoint()) => result,
+            result = session.serve(input, language, &on_update, router.endpoint(), resumed) => result,
         };
         stop.cancel();
         drop(session);
         drop(listener);
-        let result = router
-            .shutdown()
-            .await
-            .map_err(anyhow::Error::from)
-            .and(serving);
-        let status = result.as_ref().map_or_else(
+        let shutdown = router.shutdown().await.map_err(anyhow::Error::from);
+        let retryable = serving.is_err() && shutdown.is_ok();
+        let status_result = shutdown.as_ref().and(serving.as_ref());
+        let status = status_result.map_or_else(
             |err| {
                 format!(
                     "{}: {}",
@@ -504,9 +532,11 @@ async fn start(
             },
             |_| tr("You have left", "退出しました").into(),
         );
-        let snapshot = serde_json::json!({"status": status, "closed": true, "connected": false, "ready": false, "publicInvite": null, "room": null, "currentRoom": null, "rooms": [], "hiddenRooms": [], "messages": []});
+        let snapshot = serde_json::json!({"status": status, "closed": true, "retryable": retryable, "connected": false, "ready": false, "publicInvite": null, "room": null, "currentRoom": null, "rooms": [], "hiddenRooms": [], "messages": []});
         let _ = notify(&on_update, &snapshot.to_string());
-        complete.send_replace(Some(result.map_err(|err| diagnostic(&err))));
+        // A serving error does not mean the endpoint failed to shut down. Retain the
+        // host lock only if shutdown itself could not be confirmed.
+        complete.send_replace(Some(shutdown.map_err(|err| diagnostic(&err))));
     });
     Ok(guest)
 }

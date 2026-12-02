@@ -1407,5 +1407,208 @@ fn concurrent_owner_sessions_advance_one_revision_and_honor_a_stored_close() -> 
     Ok(())
 }
 
+#[test]
+fn retained_history_reconciles_in_background_without_presence_or_selection() -> Result<()> {
+    let sender_dir = tempdir()?;
+    let reader_dir = tempdir()?;
+    let mut sender = public_model(sender_dir.path())?;
+    let mut reader = public_model(reader_dir.path())?;
+    sender.action("rooms", json!({"name":"background history","history":true}))?;
+    let room = sender.joined.as_ref().unwrap().room.clone();
+    let other = enter(&mut reader, "foreground only", false)?;
+    let removed = sent(sender.action("send", json!({"text":"withdrawn while offline"}))?)
+        .pop()
+        .unwrap();
+    let kept = sent(sender.action("send", json!({"text":"retained while offline"}))?)
+        .pop()
+        .unwrap();
+    let Packet::Item(removed_item) = serde_json::from_slice(&removed)? else {
+        panic!()
+    };
+    let removed_id = removed_item.id(&room.id);
+    sender.action("retract", json!({"id":removed_id}))?;
+    reader.event(Event::Holding(room.clone(), (now() / 1000) as u64))?;
+    let listed = reader.state()?["rooms"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["id"] == room.id)
+        .unwrap()
+        .clone();
+    assert_eq!(listed["active"], false);
+    assert_eq!(reader.state()?["room"], other);
+    let watch = reader
+        .peer_command(
+            crate::cli_peer::Operation::Watch {
+                room: other.clone(),
+            },
+            &mut VecDeque::new(),
+        )?
+        .events
+        .unwrap();
+    let mut stream = watch.messages;
+    // Exchange the existing inventory protocol, but replies must route to the
+    // retained room rather than the active watch on the unrelated live room.
+    for bytes in sent(sender.event(Event::Ready(room.id.clone()))?) {
+        for command in reader.event(Event::Room(room.id.clone(), bytes))? {
+            let Cmd::SendRoom(id, need) = command else {
+                panic!("wrong reply route")
+            };
+            assert_eq!(id, room.id);
+            for payload in sent(sender.event(Event::Room(id.clone(), need))?) {
+                reader.event(Event::Room(id.clone(), payload))?;
+            }
+        }
+    }
+    // A duplicate body and a replay of a withdrawn body cannot add either row again.
+    reader.event(Event::Room(room.id.clone(), kept))?;
+    reader.event(Event::Room(room.id.clone(), removed))?;
+    assert!(matches!(
+        stream.try_recv(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+    ));
+    assert_eq!(reader.state()?["messages"], json!([]));
+    assert_eq!(
+        reader.durable.query_row(
+            "SELECT count(*),sum(dead) FROM records WHERE room=?1",
+            [&room.id],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+        )?,
+        (2, 1)
+    );
+    drop(reader);
+    let mut reader = public_model(reader_dir.path())?;
+    assert!(reader.joined.is_none());
+    assert!(reader.listings.contains_key(&room.id));
+    let reply = reader.peer_command(
+        crate::cli_peer::Operation::Read {
+            room: room.id.clone(),
+            limit: POSTS,
+        },
+        &mut VecDeque::new(),
+    )?;
+    assert_eq!(reply.value["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(reply.value["messages"][0]["text"], "retained while offline");
+    Ok(())
+}
+
+#[test]
+fn passive_rooms_apply_moderation_closure_and_veranda_scope() -> Result<()> {
+    let sender_dir = tempdir()?;
+    let reader_dir = tempdir()?;
+    let mut sender = public_model(sender_dir.path())?;
+    let mut reader = public_model(reader_dir.path())?;
+    sender.action(
+        "rooms",
+        json!({"name":"controlled retained","history":true}),
+    )?;
+    let room = sender.joined.as_ref().unwrap().room.clone();
+    let key = sender.joined.as_ref().unwrap().author.clone();
+    let old = sent(sender.action("send", json!({"text":"old body"}))?)
+        .pop()
+        .unwrap();
+    let Packet::Item(item) = serde_json::from_slice(&old)? else {
+        panic!()
+    };
+    let old_id = item.id(&room.id);
+    reader.event(Event::Holding(room.clone(), (now() / 1000) as u64))?;
+    reader.event(Event::Room(room.id.clone(), old))?;
+    reader.action("join", json!({"id":room.id}))?;
+    reader.action(
+        "moderate",
+        json!({"room":room.id,"action":"block","value":key}),
+    )?;
+    let other = enter(&mut reader, "different foreground", false)?;
+    let batch = reader.refresh_background(now(), Some(&room.id), false)?;
+    let mut dispatch = DispatchPolicy::default();
+    for mut command in batch {
+        assert!(dispatch.permits(&reader, &mut command)?);
+    }
+    let payload = sent(sender.action("send", json!({"text":"blocked body"}))?)
+        .pop()
+        .unwrap();
+    assert!(!dispatch.permits(
+        &reader,
+        &mut Cmd::SendRoom(room.id.clone(), payload.clone())
+    )?);
+    reader.event(Event::Room(room.id.clone(), payload))?;
+    let mark = sent(sender.action("retract", json!({"id":old_id}))?)
+        .pop()
+        .unwrap();
+    assert!(dispatch.permits(&reader, &mut Cmd::SendRoom(room.id.clone(), mark.clone()))?);
+    reader.event(Event::Room(room.id.clone(), mark.clone()))?;
+    assert_eq!(
+        reader.durable.query_row(
+            "SELECT count(*),sum(dead) FROM records WHERE room=?1",
+            [&room.id],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+        )?,
+        (1, 1)
+    );
+    reader.room_pref(&room.id, "block", None)?;
+    assert!(!dispatch.permits(&reader, &mut Cmd::SendRoom(room.id.clone(), mark))?);
+    assert!(reader.event(Event::Ready(room.id.clone()))?.is_empty());
+    assert!(!reader.background.contains_key(&room.id));
+    assert_eq!(reader.state()?["room"], other);
+    reader.room_pref(&room.id, "show", None)?;
+    reader.refresh_background(now(), Some(&room.id), false)?;
+    let close = sender
+        .action("close", json!({"id":room.id}))?
+        .into_iter()
+        .find_map(|command| {
+            if let Cmd::Metadata(r) = command {
+                Some(r)
+            } else {
+                None
+            }
+        })
+        .unwrap();
+    reader.event(Event::Metadata(close))?;
+    assert!(!reader.background.contains_key(&room.id));
+    reader.event(Event::Holding(room.clone(), (now() / 1000) as u64))?;
+    assert!(!reader.listings.contains_key(&room.id));
+    assert!(reader.event(Event::Ready(room.id.clone()))?.is_empty());
+
+    let private_dir = tempdir()?;
+    let scope = Scope::from_key_hex(&"3a".repeat(32))?;
+    let mut private = Model::open(
+        private_dir.path(),
+        vec![],
+        scope.clone(),
+        Some("isolated".into()),
+        None,
+        History::default(),
+        Language::En,
+    )?;
+    let stamp = (now() / 1000) as u64;
+    private.event(Event::Holding(room, stamp))?;
+    let live = scope.room("private live", false)?;
+    private.event(Event::Holding(live.clone(), stamp))?;
+    assert!(private.listings.is_empty());
+    private.event(Event::Lobby(live.clone(), stamp))?;
+    private.refresh_background(now(), None, true)?;
+    assert!(private.background.is_empty());
+    let rec = Record::new(
+        &SigningKey::from_bytes(&[12; 32]),
+        &live.id,
+        now(),
+        "must not retain",
+    )?;
+    private.event(Event::Room(live.id, Packet::Item(rec).encode()?))?;
+    assert_eq!(
+        private
+            .durable
+            .query_row("SELECT count(*) FROM records", [], |r| r.get::<_, i64>(0))?,
+        0
+    );
+    assert_eq!(
+        private
+            .volatile
+            .query_row("SELECT count(*) FROM records", [], |r| r.get::<_, i64>(0))?,
+        0
+    );
+    Ok(())
+}
+
 mod moderation;
 mod room_preferences;

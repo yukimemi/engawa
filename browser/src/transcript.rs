@@ -230,6 +230,9 @@ impl Transcript {
         self.room.history
     }
 
+    pub fn has_history(&self) -> bool {
+        !self.entries.is_empty() || self.floor.is_some()
+    }
     pub fn post(
         &self,
         text: &str,

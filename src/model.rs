@@ -20,6 +20,7 @@ use crate::protocol::{
     Body, FRAME, PAGE, POSTS, PRESENCE, Packet, ROOMS, Record, Room, SKEW, WEEK, digest, is_hex,
 };
 use crate::scope::Scope;
+use crate::sync_rooms::Rotation;
 
 mod lifecycle;
 
@@ -160,6 +161,33 @@ struct Joined {
     last_offer: Option<i64>,
 }
 
+impl Joined {
+    fn new(room: Room, time: i64, session: &[u8; 32]) -> Self {
+        let key =
+            SigningKey::from_bytes(blake3::keyed_hash(session, room.id.as_bytes()).as_bytes());
+        let author = hex::encode(key.verifying_key().to_bytes());
+        Self {
+            key,
+            author,
+            room,
+            subscribed: false,
+            since: time,
+            visible: vec![],
+            policy: Policy::default(),
+            offer_after: None,
+            last_offer: None,
+        }
+    }
+}
+
+fn room_send(id: &str, foreground: bool, bytes: Vec<u8>) -> Cmd {
+    if foreground {
+        Cmd::Send(bytes)
+    } else {
+        Cmd::SendRoom(id.to_owned(), bytes)
+    }
+}
+
 struct Watchers {
     messages: tokio::sync::broadcast::Sender<std::sync::Arc<Value>>,
     current: tokio::sync::watch::Sender<()>,
@@ -180,6 +208,10 @@ pub struct Model {
     listings: BTreeMap<String, Listing>,
     favorites: Vec<String>,
     joined: Option<Joined>,
+    background: BTreeMap<String, Joined>,
+    offer_progress: BTreeMap<String, String>,
+    holdings: BTreeMap<String, i64>,
+    rotation: Rotation,
     invite_endpoint: Option<(String, String)>,
     watchers: Option<Watchers>,
     status: String,
@@ -370,6 +402,10 @@ impl Model {
             forgotten_floor: None,
             session,
             identity,
+            background: BTreeMap::new(),
+            offer_progress: BTreeMap::new(),
+            holdings: BTreeMap::new(),
+            rotation: Rotation::default(),
             listings,
             favorites: favorite_ids,
             joined: None,
@@ -532,6 +568,7 @@ impl Model {
         if self.joined.as_ref().is_some_and(|j| j.room.id == room.id) {
             return Ok(vec![]);
         }
+        let mut evicted_background = false;
         if !self.listings.contains_key(&room.id) && self.listings.len() >= ROOMS {
             let evict = self
                 .listings
@@ -541,6 +578,8 @@ impl Model {
                 .map(|(id, _)| id.clone());
             if let Some(id) = evict {
                 self.listings.remove(&id);
+                self.holdings.remove(&id);
+                evicted_background = self.background.remove(&id).is_some();
             } else {
                 bail!(self.language.text(
                     "The room limit has been reached.",
@@ -548,21 +587,7 @@ impl Model {
                 ));
             }
         }
-        let key = SigningKey::from_bytes(
-            blake3::keyed_hash(&self.session, room.id.as_bytes()).as_bytes(),
-        );
-        let author = hex::encode(key.verifying_key().to_bytes());
-        let mut joined = Joined {
-            key,
-            author,
-            room,
-            subscribed: false,
-            since: time,
-            visible: vec![],
-            policy: Policy::default(),
-            offer_after: None,
-            last_offer: None,
-        };
+        let mut joined = Joined::new(room, time, &self.session);
         policy::sync(&self.durable, &mut joined, &mut self.watchers)?;
         let room = &joined.room;
         if room.history {
@@ -578,7 +603,11 @@ impl Model {
             Self::refresh(&self.volatile, &mut joined, time, History::default())?;
         }
         let room = &joined.room;
-        let cmds = vec![Cmd::Join(room.clone())];
+        let mut cmds = vec![Cmd::Join(room.clone())];
+        self.background.remove(&room.id);
+        if evicted_background {
+            cmds.push(self.background_snapshot());
+        }
         let listing = self
             .listings
             .entry(room.id.clone())
@@ -707,7 +736,20 @@ impl Model {
     }
 
     fn apply(&mut self, rec: Record, bytes: &[u8]) -> Result<Admission> {
-        let Some(j) = self.joined.as_mut() else {
+        let Some(id) = self.joined.as_ref().map(|j| j.room.id.clone()) else {
+            return Ok(Admission::Duplicate);
+        };
+        self.apply_room(&id, rec, bytes)
+    }
+
+    fn apply_room(&mut self, id: &str, rec: Record, bytes: &[u8]) -> Result<Admission> {
+        let foreground = self.joined.as_ref().is_some_and(|j| j.room.id == id);
+        let mut no_watchers = None;
+        let (j, watchers) = if foreground {
+            (self.joined.as_mut().unwrap(), &mut self.watchers)
+        } else if let Some(j) = self.background.get_mut(id) {
+            (j, &mut no_watchers)
+        } else {
             return Ok(Admission::Duplicate);
         };
         // In a retained room, read policy and reserve quota under the same writer lock
@@ -718,11 +760,11 @@ impl Model {
         } else {
             rusqlite::TransactionBehavior::Deferred
         })?;
-        if preferences::blocked(&policy_tx, &j.room.id)? {
+        if !preferences::available(&policy_tx, &j.room.id)? {
             return Ok(Admission::RoomBlocked);
         }
         if !rec.dead() {
-            policy::sync(&policy_tx, j, &mut self.watchers)?;
+            policy::sync(&policy_tx, j, watchers)?;
         }
         if !rec.dead() && j.policy.rules.is_blocked(&rec.author) {
             return Ok(Admission::Blocked);
@@ -773,6 +815,19 @@ impl Model {
                 )?;
             }
         }
+        // Persist directory metadata with the first retained item, so a room learned
+        // in the background can be restored without having ever been viewed.
+        if j.room.history && retained {
+            if j.room.owner.is_some() {
+                tx.execute(
+                    "UPDATE managed_rooms SET visited=1 WHERE id=?1 AND visited=0",
+                    [room],
+                )?;
+            } else {
+                tx.execute("INSERT INTO rooms(id,name,touched) VALUES(?1,?2,?3) ON CONFLICT(id) DO UPDATE SET touched=MAX(touched,excluded.touched)",
+                    params![room, j.room.name, rec.stamp])?;
+            }
+        }
         if let Some(tx) = live_tx {
             tx.commit()?;
         }
@@ -780,12 +835,20 @@ impl Model {
         if !retained {
             return Ok(Admission::Accepted);
         }
+        if j.room.history
+            && let Some(l) = self.listings.get_mut(room)
+        {
+            l.pinned = true;
+        }
+        if !foreground {
+            return Ok(Admission::Accepted);
+        }
         if floor.is_some() {
             let live = self.live_rooms.back_mut().expect("current live room");
             live.floor = live.floor.take().max(floor);
         }
         if rec.dead() {
-            if let Some(watch) = &self.watchers
+            if let Some(watch) = watchers
                 && watch.messages.receiver_count() > 0
                 && j.visible
                     .iter()
@@ -797,7 +860,7 @@ impl Model {
             }
             j.visible.retain(|v| v.id != id);
         } else if let Some(v) = View::from_record(id, &j.author, rec) {
-            if let Some(watch) = &self.watchers
+            if let Some(watch) = watchers
                 && watch.messages.receiver_count() > 0
                 && !j.policy.rules.hidden(&v.sender_key, &v.text)
             {
@@ -821,9 +884,25 @@ impl Model {
 
     // Keyset paging bounds both the gossip fanout and memory, even with many unexpired withdrawals.
     fn offers(&mut self, time: i64, first: bool) -> Result<Vec<Cmd>> {
-        let Some(j) = self.joined.as_mut().filter(|j| j.room.history) else {
+        let Some(id) = self.joined.as_ref().map(|j| j.room.id.clone()) else {
             return Ok(vec![]);
         };
+        self.offers_room(&id, time, first)
+    }
+
+    fn offers_room(&mut self, id: &str, time: i64, first: bool) -> Result<Vec<Cmd>> {
+        let foreground = self.joined.as_ref().is_some_and(|j| j.room.id == id);
+        let mut no_watchers = None;
+        let (j, watchers) = if foreground {
+            (self.joined.as_mut().unwrap(), &mut self.watchers)
+        } else if let Some(j) = self.background.get_mut(id) {
+            (j, &mut no_watchers)
+        } else {
+            return Ok(vec![]);
+        };
+        if !j.room.history {
+            return Ok(vec![]);
+        }
         if first {
             if j.last_offer.is_some_and(|last| last > time - 2000) {
                 return Ok(vec![]);
@@ -836,10 +915,10 @@ impl Model {
         }
         const CHUNK: usize = PAGE * 10;
         let tx = self.durable.unchecked_transaction()?;
-        if preferences::blocked(&tx, &j.room.id)? {
+        if !preferences::available(&tx, &j.room.id)? {
             return Ok(vec![]);
         }
-        policy::sync(&tx, j, &mut self.watchers)?;
+        policy::sync(&tx, j, watchers)?;
         let after = j.offer_after.as_ref().unwrap();
         let (stamp, id) = transfer_floor(&tx, &j.room.id, time)?;
         let mut stmt = tx.prepare_cached(
@@ -875,15 +954,174 @@ impl Model {
             }
             batch.push((id, r.get(1)?));
             if batch.len() == PAGE {
-                cmds.push(Cmd::Send(
+                cmds.push(room_send(
+                    &j.room.id,
+                    foreground,
                     Packet::Offer(std::mem::take(&mut batch)).encode()?,
                 ));
             }
         }
         if !batch.is_empty() {
-            cmds.push(Cmd::Send(Packet::Offer(batch).encode()?));
+            cmds.push(room_send(
+                &j.room.id,
+                foreground,
+                Packet::Offer(batch).encode()?,
+            ));
         }
         j.offer_after = next;
+        Ok(cmds)
+    }
+
+    fn room_context(&self, id: &str) -> Option<&Joined> {
+        self.joined
+            .as_ref()
+            .filter(|j| j.room.id == id)
+            .or_else(|| self.background.get(id))
+    }
+
+    fn background_snapshot(&self) -> Cmd {
+        Cmd::SyncRooms(self.background.values().map(|j| j.room.clone()).collect())
+    }
+
+    fn refresh_background(
+        &mut self,
+        time: i64,
+        priority: Option<&str>,
+        retry: bool,
+    ) -> Result<Vec<Cmd>> {
+        let mut candidates = Vec::with_capacity(self.listings.len());
+        for (id, listing) in &self.listings {
+            if listing.room.history
+                && !listing.room.closed()
+                && preferences::available(&self.durable, id)?
+            {
+                candidates.push(id.as_str());
+            }
+        }
+        let current = self.joined.as_ref().map(|j| j.room.id.as_str());
+        let ids = self.rotation.select(
+            time,
+            candidates,
+            current,
+            self.background.keys().map(String::as_str),
+            priority,
+        );
+        let mut changed = false;
+        self.background.retain(|id, j| {
+            let retain = ids.binary_search(id).is_ok();
+            if !retain
+                && self.listings.contains_key(id)
+                && let Some(after) = &j.offer_after
+            {
+                self.offer_progress.insert(id.clone(), after.clone());
+            }
+            // Keep only the small keyset cursor across rotations, not room bodies.
+            changed |= !retain;
+            retain
+        });
+        for id in ids {
+            let room = &self.listings[&id].room;
+            if let Some(j) = self.background.get_mut(&id) {
+                if room.supersedes(&j.room) {
+                    j.room = room.clone();
+                    changed = true;
+                }
+            } else {
+                let mut room = Joined::new(room.clone(), time, &self.session);
+                room.offer_after = self.offer_progress.remove(&id);
+                self.background.insert(id, room);
+                changed = true;
+            }
+        }
+        if changed || retry {
+            Ok(vec![self.background_snapshot()])
+        } else {
+            Ok(vec![])
+        }
+    }
+
+    // A room block or close in another local process takes effect even before the
+    // next history rotation. Pending sends are independently checked at dispatch.
+    pub(crate) fn sync_background_blocks(&mut self) -> Result<(Vec<String>, Vec<Cmd>)> {
+        let mut removed = Vec::new();
+        for id in self.background.keys() {
+            if !preferences::available(&self.durable, id)? {
+                removed.push(id.clone());
+            }
+        }
+        for id in &removed {
+            self.background.remove(id);
+            self.offer_progress.remove(id);
+        }
+        let cmds = if removed.is_empty() {
+            vec![]
+        } else {
+            vec![self.background_snapshot()]
+        };
+        Ok((removed, cmds))
+    }
+
+    fn receive_notice(
+        &mut self,
+        room: Room,
+        stamp: u64,
+        time: i64,
+        live: bool,
+    ) -> Result<Vec<Cmd>> {
+        // Presence ages from the origin's signed time; a holding notice is never presence.
+        let seen = (stamp.saturating_mul(1000).min(i64::MAX as u64) as i64).min(time);
+        if seen <= time - PRESENCE || !self.scope.accepts(&room) || (!live && !room.history) {
+            return Ok(vec![]);
+        }
+        let id = room.id.clone();
+        let mut cmds = Vec::new();
+        if room.owner.is_some() {
+            cmds = self.receive_managed(room, live.then_some(seen))?;
+            if !live
+                && !self.listings.contains_key(&id)
+                && self.listings.len() < ROOMS
+                && let Some((room, owned)) = lifecycle::lookup(&self.durable, &id)?
+                && !room.closed()
+                && self.scope.accepts(&room)
+            {
+                self.listings.insert(
+                    id.clone(),
+                    Listing {
+                        room,
+                        pinned: owned,
+                        favorite: false,
+                        owned,
+                        seen: None,
+                    },
+                );
+            }
+        } else if let Some(l) = self.listings.get_mut(&id) {
+            if live {
+                l.seen = l.seen.max(Some(seen));
+            }
+        } else if self.listings.len() < ROOMS {
+            self.listings.insert(
+                id.clone(),
+                Listing {
+                    room,
+                    pinned: false,
+                    favorite: false,
+                    owned: false,
+                    seen: live.then_some(seen),
+                },
+            );
+        }
+        if self.listings.get(&id).is_some_and(|l| l.room.history)
+            && preferences::available(&self.durable, &id)?
+        {
+            if !live {
+                let holding = self.holdings.entry(id.clone()).or_insert(seen);
+                *holding = (*holding).max(seen);
+            }
+            if cmds.is_empty() && self.room_context(&id).is_none() {
+                cmds.extend(self.refresh_background(time, Some(&id), false)?);
+            }
+        }
         Ok(cmds)
     }
 
@@ -908,51 +1146,38 @@ impl Model {
                     j.subscribed = j.room.id == id;
                 }
             }
-            Event::Lobby(room, stamp) => {
-                // Presence ages from the origin's signed time, not when a relay forwarded it.
-                let seen = ((stamp as i64) * 1000).min(time);
-                if seen <= time - PRESENCE || !self.scope.accepts(&room) {
-                    return Ok(vec![]);
-                }
-                if room.owner.is_some() {
-                    return self.receive_managed(room, Some(seen));
-                }
-                if let Some(l) = self.listings.get_mut(&room.id) {
-                    l.seen = l.seen.max(Some(seen));
-                } else if self.listings.len() < ROOMS {
-                    self.listings.insert(
-                        room.id.clone(),
-                        Listing {
-                            room,
-                            pinned: false,
-                            favorite: false,
-                            owned: false,
-                            seen: Some(seen),
-                        },
-                    );
-                }
-            }
+            Event::Lobby(room, stamp) => return self.receive_notice(room, stamp, time, true),
+            Event::Holding(room, stamp) => return self.receive_notice(room, stamp, time, false),
             Event::Metadata(room) => {
                 if room.owner.is_some() && self.scope.accepts(&room) {
                     return self.receive_managed(room, None);
                 }
             }
             Event::Ready(id) => {
-                if self
-                    .joined
-                    .as_ref()
-                    .is_some_and(|j| j.room.id == id && j.room.history)
+                let foreground = self.joined.as_ref().is_some_and(|j| j.room.id == id);
+                if self.room_context(&id).is_some_and(|j| j.room.history)
+                    && preferences::available(&self.durable, &id)?
                 {
-                    let mut cmds = self.offers(time, true)?;
-                    cmds.push(Cmd::Send(Packet::Hello.encode()?));
+                    if let Some(j) = self.background.get_mut(&id) {
+                        j.subscribed = true;
+                    }
+                    let mut cmds = self.offers_room(&id, time, true)?;
+                    cmds.push(room_send(&id, foreground, Packet::Hello.encode()?));
                     return Ok(cmds);
                 }
             }
+            Event::Idle(id) => {
+                if let Some(j) = self.background.get_mut(&id) {
+                    j.subscribed = false;
+                    j.last_offer = None;
+                }
+            }
             Event::Room(id, bytes) => {
-                let Some(j) = self.joined.as_ref().filter(|j| j.room.id == id) else {
+                let foreground = self.joined.as_ref().is_some_and(|j| j.room.id == id);
+                let Some(j) = self.room_context(&id) else {
                     return Ok(vec![]);
                 };
-                if bytes.len() > FRAME {
+                if bytes.len() > FRAME || !preferences::available(&self.durable, &id)? {
                     return Ok(vec![]);
                 }
                 let Ok(packet) = serde_json::from_slice::<Packet>(&bytes) else {
@@ -974,10 +1199,10 @@ impl Model {
                             return Ok(vec![]);
                         }
                         if r.verified(&id, oldest, time) {
-                            self.apply(r, &bytes)?;
+                            self.apply_room(&id, r, &bytes)?;
                         }
                     }
-                    Packet::Hello if j.room.history => return self.offers(time, true),
+                    Packet::Hello if j.room.history => return self.offers_room(&id, time, true),
                     Packet::Offer(items) if j.room.history && items.len() <= PAGE => {
                         let mut stmt = self
                             .durable
@@ -994,14 +1219,23 @@ impl Model {
                             }
                         }
                         if !need.is_empty() {
-                            return Ok(vec![Cmd::Send(Packet::Need(need).encode()?)]);
+                            return Ok(vec![room_send(
+                                &id,
+                                foreground,
+                                Packet::Need(need).encode()?,
+                            )]);
                         }
                     }
                     Packet::Need(mut keys) if j.room.history && keys.len() <= PAGE => {
                         let tx = self.durable.unchecked_transaction()?;
-                        let j = self.joined.as_mut().unwrap();
-                        policy::sync(&tx, j, &mut self.watchers)?;
-                        if preferences::blocked(&tx, &id)? {
+                        let mut no_watchers = None;
+                        let (j, watchers) = if foreground {
+                            (self.joined.as_mut().unwrap(), &mut self.watchers)
+                        } else {
+                            (self.background.get_mut(&id).unwrap(), &mut no_watchers)
+                        };
+                        policy::sync(&tx, j, watchers)?;
+                        if !preferences::available(&tx, &id)? {
                             return Ok(vec![]);
                         }
                         let (stamp, floor_id) = transfer_floor(&tx, &id, time)?;
@@ -1026,7 +1260,7 @@ impl Model {
                                     )?))
                             {
                                 let bytes = row.get(0)?;
-                                cmds.push(Cmd::Send(bytes));
+                                cmds.push(room_send(&id, foreground, bytes));
                             }
                         }
                         return Ok(cmds);
@@ -1060,27 +1294,50 @@ impl Model {
         let current = self.joined.as_ref().map(|j| &j.room.id);
         self.volatile
             .execute("DELETE FROM records WHERE stamp<=?1", [time - WEEK])?;
+        self.holdings.retain(|_, seen| *seen > time - PRESENCE);
         self.listings.retain(|id, l| {
             l.pinned
                 || current == Some(id)
                 || l.seen.is_some_and(|s| s > time - PRESENCE)
+                || self.holdings.contains_key(id)
                 || self.live_rooms.iter().any(|r| r.id == *id)
         });
-        let Some(j) = self.joined.as_mut() else {
-            return Ok(updates);
-        };
-        if j.room.history && profile_changed {
-            Self::refresh(&self.durable, j, time, self.history)?;
+        self.offer_progress
+            .retain(|id, _| self.listings.contains_key(id));
+        updates.extend(self.refresh_background(time, None, true)?);
+        if let Some(j) = self.joined.as_mut() {
+            if j.room.history && profile_changed {
+                Self::refresh(&self.durable, j, time, self.history)?;
+            }
+            let age = if j.room.history {
+                self.history.age_ms()
+            } else {
+                WEEK
+            };
+            j.visible.retain(|v| v.stamp > time - age);
+            // Reconcile again after dropped packets without continuously replaying chat bodies.
+            let restart =
+                j.last_offer.is_some_and(|s| s <= time - 60_000) && j.offer_after.is_none();
+            updates.extend(self.offers(time, restart)?);
         }
-        let age = if j.room.history {
-            self.history.age_ms()
-        } else {
-            WEEK
-        };
-        j.visible.retain(|v| v.stamp > time - age);
-        // Reconcile again after dropped packets without continuously replaying chat bodies.
-        let restart = j.last_offer.is_some_and(|s| s <= time - 60_000) && j.offer_after.is_none();
-        updates.extend(self.offers(time, restart)?);
+        let backgrounds: Vec<_> = self
+            .background
+            .iter()
+            .filter(|(_, j)| j.subscribed)
+            .map(|(id, j)| {
+                (
+                    id.clone(),
+                    j.last_offer.is_some_and(|s| s <= time - 60_000) && j.offer_after.is_none(),
+                )
+            })
+            .collect();
+        for (id, restart) in backgrounds {
+            // A failure for one room must not suppress the other rooms' reconciliation.
+            match self.offers_room(&id, time, restart) {
+                Ok(batch) => updates.extend(batch),
+                Err(e) => eprintln!("engawa: background history synchronization failed: {e:#}"),
+            }
+        }
         Ok(updates)
     }
 }

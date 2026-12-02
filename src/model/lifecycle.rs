@@ -186,8 +186,11 @@ impl Model {
 
     fn show_metadata(&mut self, room: &Room, owned: bool, seen: Option<i64>) -> Result<Vec<Cmd>> {
         let joined = self.joined.as_mut().filter(|j| j.room.id == room.id);
+        let mut cmds = Vec::new();
         if room.closed() {
             self.listings.remove(&room.id);
+            self.holdings.remove(&room.id);
+            let background_removed = self.background.remove(&room.id).is_some();
             if !room.history {
                 self.volatile
                     .execute("DELETE FROM records WHERE room=?1", [&room.id])?;
@@ -196,7 +199,10 @@ impl Model {
             if joined.is_some() {
                 self.watchers = None;
                 self.joined = None;
-                return Ok(vec![Cmd::Leave]);
+                cmds.push(Cmd::Leave);
+            }
+            if background_removed {
+                cmds.push(self.background_snapshot());
             }
         } else {
             if let Some(l) = self.listings.get_mut(&room.id) {
@@ -220,10 +226,16 @@ impl Model {
                 && room.supersedes(&j.room)
             {
                 j.room = room.clone();
-                return Ok(vec![Cmd::Update(room.clone())]);
+                cmds.push(Cmd::Update(room.clone()));
+            }
+            if let Some(j) = self.background.get_mut(&room.id)
+                && room.supersedes(&j.room)
+            {
+                j.room = room.clone();
+                cmds.push(Cmd::Update(room.clone()));
             }
         }
-        Ok(vec![])
+        Ok(cmds)
     }
 
     pub(super) fn refresh_managed(&mut self, cmds: &mut Vec<Cmd>) -> Result<()> {

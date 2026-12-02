@@ -3,10 +3,11 @@
 //! `<endpoint-id>@127.0.0.1:<port>` connects to a seed's `local peer ...` status.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     env,
-    future::pending,
+    future::poll_fn,
     net::{Ipv4Addr, SocketAddrV4},
+    task::Poll,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -14,6 +15,7 @@ use anyhow::{Context, Result, anyhow, ensure};
 use distributed_topic_tracker::{AutoDiscoveryGossip, RecordPublisher, TopicId as TrackerId};
 use ed25519_dalek::SigningKey;
 use futures_lite::StreamExt;
+use futures_util::Stream;
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, SecretKey, Watcher,
     address_lookup::memory::MemoryLookup,
@@ -27,12 +29,13 @@ use tokio::{sync::mpsc, task::JoinSet, time};
 
 use crate::config::Language;
 use crate::lobby_wire::{
-    HINT_TTL, InviteRelay, MAX_HINT_ROOMS, MAX_ROOM_PEERS, REFRESH, open_notice, room_topic,
-    signed_metadata, signed_notice,
+    HINT_TTL, InviteRelay, MAX_HINT_ROOMS, MAX_ROOM_PEERS, NoticeKind, REFRESH, open_notice,
+    room_topic, signed_holding, signed_metadata, signed_notice,
 };
 use crate::protocol::{MAX_ROOM_FRAME, Room, public_relay};
 use crate::public_lobby;
 use crate::scope::Scope;
+use crate::sync_rooms::BACKGROUND_LIMIT;
 
 const LOBBY: &str = "engawa/public-lobby/v1";
 
@@ -49,6 +52,8 @@ pub enum Cmd {
     Join(Room),
     Leave,
     Send(Vec<u8>),
+    SendRoom(String, Vec<u8>),
+    SyncRooms(Vec<Room>),
     Update(Room),
     Metadata(Room),
 }
@@ -56,11 +61,13 @@ pub enum Cmd {
 #[derive(Debug)]
 pub enum Event {
     Lobby(Room, u64),
+    Holding(Room, u64),
     Metadata(Room),
     Room(String, Vec<u8>),
     Subscribed(String),
     InviteEndpoint(Option<(String, String)>),
     Ready(String),
+    Idle(String),
     Status(String),
 }
 
@@ -119,14 +126,62 @@ fn unix_seconds() -> u64 {
 async fn announce(
     scope: &Scope,
     tx: &GossipSender,
-    room: Option<&Subscription>,
+    room: &Subscription,
+    current: bool,
     key: &SecretKey,
     seq: &mut u64,
 ) -> Result<()> {
-    if let Some(r) = room {
+    *seq += 1;
+    let sign = if current {
+        signed_notice
+    } else {
+        signed_holding
+    };
+    tx.broadcast(sign(scope, key, unix_seconds(), *seq, &room.room)?.into())
+        .await?;
+    Ok(())
+}
+
+async fn subscribe(
+    scope: &Scope,
+    gossip: &Gossip,
+    hints: &Hints,
+    meta: Room,
+) -> Result<Subscription> {
+    ensure!(
+        scope.accepts(&meta) && !meta.closed(),
+        "room is closed or does not belong to this veranda"
+    );
+    let topic = room_topic(&meta.id).context("invalid room id")?;
+    ensure!(
+        topic != scope.lobby_topic(),
+        "cannot open the veranda as a room"
+    );
+    let opts = JoinOptions::with_bootstrap(hints.peers(topic, unix_seconds()))
+        .with_subscription_capacity(256);
+    let (tx, rx) = gossip.subscribe_with_opts(topic, opts).await?.split();
+    Ok(Subscription {
+        topic,
+        room: meta,
+        tx,
+        rx,
+    })
+}
+
+async fn send_room(
+    scope: &Scope,
+    room: Option<&Subscription>,
+    payload: Vec<u8>,
+    me: EndpointId,
+    seq: &mut u64,
+) -> Result<()> {
+    if let Some(r) = room
+        && !payload.is_empty()
+        && payload.len() <= MAX_ROOM_FRAME
+    {
         *seq += 1;
-        tx.broadcast(signed_notice(scope, key, unix_seconds(), *seq, &r.room)?.into())
-            .await?;
+        let wire = scope.seal_room(r.topic, payload, me, *seq)?;
+        r.tx.broadcast(wire.into()).await?;
     }
     Ok(())
 }
@@ -273,7 +328,10 @@ pub async fn run(
         private_search.into()
     };
     emit(&events, Event::Status(status)).await?;
-    let mut room: Option<Subscription> = None;
+    let mut rooms = BTreeMap::<String, Subscription>::new();
+    let mut current: Option<String> = None;
+    let mut background = BTreeSet::<String>::new();
+    let mut room_cursor = 0;
     let mut hints = Hints::default();
     let mut seq = 0u64;
     let mut refresh = time::interval_at(time::Instant::now() + REFRESH, REFRESH);
@@ -322,58 +380,120 @@ pub async fn run(
             },
             command = cmd.recv() => match command {
                 None => break,
-                Some(Cmd::Leave) => room = None,
+                Some(Cmd::Leave) => {
+                    if let Some(id) = current.take() {
+                        if let Some(r) = rooms.get(&id) && background.contains(&id) {
+                            announce(&scope, &lobby_tx, r, false, key, &mut seq).await?;
+                        } else {
+                            rooms.remove(&id);
+                        }
+                    }
+                }
                 Some(Cmd::Join(meta)) => {
                     ensure!(scope.accepts(&meta) && !meta.closed(), "room is closed or does not belong to this veranda");
-                    let topic = room_topic(&meta.id).context("invalid room id")?;
-                    ensure!(topic != lobby_id, "cannot open the veranda as a room");
-                    if room.as_ref().is_some_and(|r| r.topic == topic) { continue; }
-                    let opts = JoinOptions::with_bootstrap(hints.peers(topic, unix_seconds())).with_subscription_capacity(256);
-                    let (tx, rx) = gossip.subscribe_with_opts(topic, opts).await?.split();
-                    emit(&events, Event::Subscribed(meta.id.clone())).await?;
-                    room = Some(Subscription { topic, room: meta, tx, rx });
-                    announce(&scope, &lobby_tx, room.as_ref(), key, &mut seq).await?;
+                    let id = meta.id.clone();
+                    background.remove(&id);
+                    if let Some(old) = current.replace(id.clone()) && old != id {
+                        if let Some(r) = rooms.get(&old) && background.contains(&old) {
+                            announce(&scope, &lobby_tx, r, false, key, &mut seq).await?;
+                        } else {
+                            rooms.remove(&old);
+                        }
+                    }
+                    if let Some(r) = rooms.get_mut(&id) {
+                        if meta.supersedes(&r.room) {
+                            r.room = meta;
+                        }
+                    } else {
+                        rooms.insert(id.clone(), subscribe(&scope, &gossip, &hints, meta).await?);
+                    }
+                    let r = &rooms[&id];
+                    emit(&events, Event::Subscribed(id.clone())).await?;
+                    announce(&scope, &lobby_tx, r, true, key, &mut seq).await?;
+                    if r.rx.is_joined() {
+                        emit(&events, Event::Ready(id)).await?;
+                    }
+                }
+                Some(Cmd::SyncRooms(desired)) => {
+                    let desired: Vec<_> = desired.into_iter()
+                        .filter(|r| r.history && !r.closed() && scope.accepts(r))
+                        .take(BACKGROUND_LIMIT).collect();
+                    background = desired.iter().map(|r| r.id.clone()).collect();
+                    rooms.retain(|id, _| current.as_ref() == Some(id) || background.contains(id));
+                    for meta in desired {
+                        let id = meta.id.clone();
+                        if let Some(r) = rooms.get_mut(&id) {
+                            if meta.supersedes(&r.room) {
+                                r.room = meta;
+                            }
+                            continue;
+                        }
+                        match subscribe(&scope, &gossip, &hints, meta).await {
+                            Ok(r) => {
+                                announce(&scope, &lobby_tx, &r, false, key, &mut seq).await?;
+                                rooms.insert(id, r);
+                            }
+                            Err(e) => eprintln!("engawa: background room subscription unavailable: {e:#}"),
+                        }
+                    }
                 }
                 Some(Cmd::Update(meta)) => {
-                    if let Some(r) = &mut room && r.room.id == meta.id
+                    if let Some(r) = rooms.get_mut(&meta.id)
                         && scope.accepts(&meta) && !meta.closed() && meta.supersedes(&r.room) {
                         r.room = meta;
-                        announce(&scope, &lobby_tx, room.as_ref(), key, &mut seq).await?;
+                        announce(&scope, &lobby_tx, r, current.as_ref() == Some(&r.room.id), key, &mut seq).await?;
                     }
                 }
                 Some(Cmd::Metadata(meta)) => {
+                    if meta.closed() {
+                        rooms.remove(&meta.id);
+                        background.remove(&meta.id);
+                        if current.as_ref() == Some(&meta.id) { current = None; }
+                    }
                     seq += 1;
                     lobby_tx.broadcast(signed_metadata(&scope, key, unix_seconds(), seq, &meta)?.into()).await?;
                 }
                 Some(Cmd::Send(payload)) => {
-                    if let Some(r) = &room && !payload.is_empty() && payload.len() <= MAX_ROOM_FRAME {
-                        seq += 1;
-                        let wire = scope.seal_room(r.topic, payload, me, seq)?;
-                        r.tx.broadcast(wire.into()).await?;
+                    send_room(&scope, current.as_ref().and_then(|id| rooms.get(id)), payload, me, &mut seq).await?;
+                }
+                Some(Cmd::SendRoom(id, payload)) => {
+                    if let Err(e) = send_room(&scope, rooms.get(&id), payload, me, &mut seq).await {
+                        if current.as_ref() == Some(&id) {
+                            return Err(e);
+                        }
+                        eprintln!("engawa: background room send failed: {e:#}");
+                        rooms.remove(&id);
+                        emit(&events, Event::Idle(id)).await?;
                     }
                 }
             },
             event = lobby_rx.next() => match event.context("veranda subscription closed")?? {
                 GossipEvent::Received(msg) => {
                     let now = unix_seconds();
-                    if let Some((peer, topic, meta, stamp, live)) = open_notice(&scope, &msg.content, now)
+                    if let Some((peer, topic, meta, stamp, kind)) = open_notice(&scope, &msg.content, now)
                         && peer != me {
-                        if !live {
+                        if kind == NoticeKind::Metadata {
                             emit(&events, Event::Metadata(meta)).await?;
                             continue;
                         }
                         hints.remember(topic, peer, stamp.min(now));
-                        if let Some(r) = &room && r.topic == topic
-                            && (!r.rx.is_joined() || (public
-                                && !r.rx.neighbors().any(|id| id == peer)
-                                && hints.peers(topic, now).any(|id| id == peer))) {
+                        if let Some(r) = rooms.get(&meta.id)
+                            && !r.rx.neighbors().any(|id| id == peer)
+                            && (!r.rx.is_joined() || hints.peers(topic, now).any(|id| id == peer)) {
                             r.tx.join_peers(vec![peer]).await?;
                         }
-                        emit(&events, Event::Lobby(meta, stamp)).await?;
+                        let event = if kind == NoticeKind::Live {
+                            Event::Lobby(meta, stamp)
+                        } else {
+                            Event::Holding(meta, stamp)
+                        };
+                        emit(&events, event).await?;
                     }
                 }
                 GossipEvent::NeighborUp(_) => {
-                    announce(&scope, &lobby_tx, room.as_ref(), key, &mut seq).await?;
+                    for (id, r) in &rooms {
+                        announce(&scope, &lobby_tx, r, current.as_ref() == Some(id), key, &mut seq).await?;
+                    }
                     if public {
                         emit(&events, Event::Status(public_status(true, available).into())).await?;
                     } else if discover {
@@ -386,17 +506,54 @@ pub async fn run(
                 }
                 _ => {}
             },
-            event = async { match &mut room { Some(r) => r.rx.next().await, None => pending().await } } => {
-                let r = room.as_ref().expect("room event requires subscription");
-                match event.context("room subscription closed")?? {
-                    GossipEvent::Received(msg) => {
-                        if let Some(payload) = scope.open_room(r.topic, &msg.content) {
-                            emit(&events, Event::Room(r.room.id.clone(), payload.into_owned())).await?;
+            (id, event) = poll_fn(|cx| {
+                // Round robin across streams so a busy room cannot suppress another's
+                // withdrawals, presence, or reconciliation.
+                let start = room_cursor.min(rooms.len());
+                let mut ready = None;
+                for (index, (id, r)) in rooms.iter_mut().enumerate().skip(start) {
+                    if let Poll::Ready(event) = Pin::new(&mut r.rx).poll_next(cx) {
+                        ready = Some((index, id.clone(), event));
+                        break;
+                    }
+                }
+                if ready.is_none() {
+                    for (index, (id, r)) in rooms.iter_mut().enumerate().take(start) {
+                        if let Poll::Ready(event) = Pin::new(&mut r.rx).poll_next(cx) {
+                            ready = Some((index, id.clone(), event));
+                            break;
                         }
                     }
-                    GossipEvent::NeighborUp(_) | GossipEvent::Lagged => {
-                        emit(&events, Event::Ready(r.room.id.clone())).await?;
+                }
+                match ready {
+                    Some((index, id, event)) => {
+                        room_cursor = index + 1;
+                        Poll::Ready((id, event))
                     }
+                    None => Poll::Pending,
+                }
+            }) => {
+                let r = &rooms[&id];
+                match event {
+                    Some(Ok(GossipEvent::Received(msg))) => {
+                        if let Some(payload) = scope.open_room(r.topic, &msg.content) {
+                            emit(&events, Event::Room(id, payload.into_owned())).await?;
+                        }
+                    }
+                    Some(Ok(GossipEvent::NeighborUp(_) | GossipEvent::Lagged)) => {
+                        emit(&events, Event::Ready(id)).await?;
+                    }
+                    Some(Ok(GossipEvent::NeighborDown(_))) if !r.rx.is_joined() => {
+                        emit(&events, Event::Idle(id)).await?;
+                    }
+                    None | Some(Err(_)) if current.as_ref() != Some(&id) => {
+                        // Other subscriptions and the lobby remain usable. The next
+                        // snapshot from the model retries the failed room.
+                        rooms.remove(&id);
+                        emit(&events, Event::Idle(id)).await?;
+                    }
+                    None => anyhow::bail!("room subscription closed"),
+                    Some(Err(e)) => return Err(e.into()),
                     _ => {}
                 }
             },
@@ -405,12 +562,14 @@ pub async fn run(
                 if !lobby_rx.is_joined() && let Some(seed) = seed {
                     lobby_tx.join_peers(vec![seed]).await?;
                 }
-                announce(&scope, &lobby_tx, room.as_ref(), key, &mut seq).await?;
+                for (id, r) in &rooms {
+                    announce(&scope, &lobby_tx, r, current.as_ref() == Some(id), key, &mut seq).await?;
+                }
             }
             _ = events.closed() => break,
         }
     }
-    drop((room, lobby_tx, lobby_rx, tracker));
+    drop((rooms, lobby_tx, lobby_rx, tracker));
     router.shutdown().await?;
     Ok(())
 }
@@ -453,8 +612,8 @@ mod tests {
         let room = Room::new("本棚", false).unwrap();
         let key = SecretKey::generate();
         let wire = signed_notice(&Scope::Public, &key, 1000, 7, &room).unwrap();
-        let (peer, topic, _, stamp, live) = open_notice(&Scope::Public, &wire, 1119).unwrap();
-        assert!(live);
+        let (peer, topic, _, stamp, kind) = open_notice(&Scope::Public, &wire, 1119).unwrap();
+        assert_eq!(kind, NoticeKind::Live);
         hints.remember(topic, peer, stamp);
         assert_eq!(hints.peers(topic, 1120).next(), Some(key.public()));
         assert!(hints.peers(topic, 1121).next().is_none());

@@ -239,13 +239,16 @@ pub(super) fn charge(db: &Connection, room: &str, id: &str, rec: &Record) -> Res
 // A queued sync reply may outlive a local policy edit, including one from a different
 // process. Track the actual FIFO subscription rather than the actor's latest selection.
 #[derive(Default)]
-pub(crate) struct DispatchPolicy(Option<(String, Policy)>);
+pub(crate) struct DispatchPolicy {
+    current: Option<(String, Policy)>,
+    background: BTreeMap<String, Policy>,
+}
 
 impl DispatchPolicy {
     // A rapid restore must not release chat/requests queued before the block.
     // Preserve other rooms' FIFO transitions; untagged Send belongs to the last Join.
     pub(crate) fn cancel_room(&mut self, id: &str, pending: &mut VecDeque<Cmd>) {
-        let subscribed = self.0.as_ref().is_some_and(|(room, _)| room == id);
+        let subscribed = self.current.as_ref().is_some_and(|(room, _)| room == id);
         let mut blocked = subscribed;
         pending.retain_mut(|cmd| match cmd {
             Cmd::Join(room) => {
@@ -260,10 +263,16 @@ impl DispatchPolicy {
                 true
             }
             Cmd::Send(_) => !blocked,
+            Cmd::SendRoom(room, _) => room != id,
+            Cmd::SyncRooms(rooms) => {
+                rooms.retain(|room| room.id != id);
+                true
+            }
             Cmd::Update(room) | Cmd::Metadata(room) => room.id != id,
         });
+        self.background.remove(id);
         if subscribed {
-            self.0 = None;
+            self.current = None;
             pending.push_front(Cmd::Leave);
         }
     }
@@ -271,72 +280,134 @@ impl DispatchPolicy {
     pub(crate) fn permits(&mut self, model: &Model, cmd: &mut Cmd) -> Result<bool> {
         match cmd {
             Cmd::Join(room) => {
-                if preferences::blocked(&model.durable, &room.id)? {
-                    self.0 = None;
+                let tx = model.durable.unchecked_transaction()?;
+                if !validate_room(&tx, &model.scope, room, false)? {
+                    self.current = None;
                     *cmd = Cmd::Leave;
                 } else {
-                    self.0 = Some((room.id.clone(), Policy::default()));
+                    self.background.remove(&room.id);
+                    self.current = Some((room.id.clone(), Policy::default()));
                 }
             }
-            Cmd::Leave => self.0 = None,
-            Cmd::Send(bytes) => {
-                let Some((room, policy)) = &mut self.0 else {
-                    return Ok(false);
-                };
+            Cmd::Leave => self.current = None,
+            Cmd::SyncRooms(rooms) => {
+                let mut desired = BTreeMap::new();
+                let mut allowed = Vec::with_capacity(rooms.len());
                 let tx = model.durable.unchecked_transaction()?;
-                if preferences::blocked(&tx, room)? {
-                    return Ok(false);
-                }
-                let packet: Packet = serde_json::from_slice(bytes)?;
-                if matches!(&packet, Packet::Item(rec) if rec.dead()) {
-                    return Ok(true);
-                }
-                policy.sync(&tx, room)?;
-                if !policy.rules.blocked_authors().is_empty() {
-                    match packet {
-                        Packet::Item(rec) => {
-                            return Ok(rec.dead() || !policy.rules.is_blocked(&rec.author));
-                        }
-                        Packet::Offer(mut items) => {
-                            let n = items.len();
-                            let mut stmt = tx.prepare_cached(
-                                "SELECT packet FROM records WHERE room=?1 AND id=?2 AND dead=0",
-                            )?;
-                            let mut keep = 0;
-                            for i in 0..n {
-                                let (id, dead) = &items[i];
-                                let allowed = if *dead {
-                                    true
-                                } else {
-                                    let mut rows = stmt.query(params![room.as_str(), id])?;
-                                    match rows.next()? {
-                                        Some(row) => !policy
-                                            .rules
-                                            .is_blocked(&sender_key(row.get_ref(0)?.as_blob()?)?),
-                                        None => false,
-                                    }
-                                };
-                                if allowed {
-                                    items.swap(keep, i);
-                                    keep += 1;
-                                }
-                            }
-                            if keep == 0 {
-                                return Ok(false);
-                            }
-                            if keep != n {
-                                items.truncate(keep);
-                                *bytes = Packet::Offer(items).encode()?;
-                            }
-                        }
-                        _ => {}
+                for mut room in std::mem::take(rooms) {
+                    if validate_room(&tx, &model.scope, &mut room, false)? {
+                        let policy = self.background.remove(&room.id).unwrap_or_default();
+                        desired.insert(room.id.clone(), policy);
+                        allowed.push(room);
                     }
                 }
+                *rooms = allowed;
+                self.background = desired;
             }
-            Cmd::Update(room) | Cmd::Metadata(room) => {
-                return Ok(!preferences::blocked(&model.durable, &room.id)?);
+            Cmd::Send(bytes) => {
+                let Some((room, policy)) = &mut self.current else {
+                    return Ok(false);
+                };
+                return permits_packet(&model.durable, room, policy, bytes);
+            }
+            Cmd::SendRoom(room, bytes) => {
+                let policy = self
+                    .current
+                    .as_mut()
+                    .filter(|(id, _)| id == room)
+                    .map(|(_, p)| p)
+                    .or_else(|| self.background.get_mut(room));
+                let Some(policy) = policy else {
+                    return Ok(false);
+                };
+                return permits_packet(&model.durable, room, policy, bytes);
+            }
+            Cmd::Update(room) => {
+                let tx = model.durable.unchecked_transaction()?;
+                return validate_room(&tx, &model.scope, room, false);
+            }
+            Cmd::Metadata(room) => {
+                let tx = model.durable.unchecked_transaction()?;
+                return validate_room(&tx, &model.scope, room, true);
             }
         }
         Ok(true)
     }
+}
+
+// A queued subscription/announcement can outlive a certificate revision, too.
+fn validate_room(
+    db: &Connection,
+    scope: &Scope,
+    room: &mut Room,
+    allow_closed: bool,
+) -> Result<bool> {
+    if preferences::blocked(db, &room.id)? {
+        return Ok(false);
+    }
+    if room.owner.is_some() {
+        let Some((latest, _)) = lifecycle::lookup(db, &room.id)? else {
+            return Ok(false);
+        };
+        *room = latest;
+    }
+    Ok((allow_closed || !room.closed()) && scope.accepts(room))
+}
+
+fn permits_packet(
+    db: &Connection,
+    room: &str,
+    policy: &mut Policy,
+    bytes: &mut Vec<u8>,
+) -> Result<bool> {
+    let tx = db.unchecked_transaction()?;
+    if !preferences::available(&tx, room)? {
+        return Ok(false);
+    }
+    let packet: Packet = serde_json::from_slice(bytes)?;
+    if matches!(&packet, Packet::Item(rec) if rec.dead()) {
+        return Ok(true);
+    }
+    policy.sync(&tx, room)?;
+    if !policy.rules.blocked_authors().is_empty() {
+        match packet {
+            Packet::Item(rec) => {
+                return Ok(!policy.rules.is_blocked(&rec.author));
+            }
+            Packet::Offer(mut items) => {
+                let n = items.len();
+                let mut stmt = tx.prepare_cached(
+                    "SELECT packet FROM records WHERE room=?1 AND id=?2 AND dead=0",
+                )?;
+                let mut keep = 0;
+                for i in 0..n {
+                    let (id, dead) = &items[i];
+                    let allowed = if *dead {
+                        true
+                    } else {
+                        let mut rows = stmt.query(params![room, id])?;
+                        match rows.next()? {
+                            Some(row) => !policy
+                                .rules
+                                .is_blocked(&sender_key(row.get_ref(0)?.as_blob()?)?),
+                            None => false,
+                        }
+                    };
+                    if allowed {
+                        items.swap(keep, i);
+                        keep += 1;
+                    }
+                }
+                if keep == 0 {
+                    return Ok(false);
+                }
+                if keep != n {
+                    items.truncate(keep);
+                    *bytes = Packet::Offer(items).encode()?;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(true)
 }

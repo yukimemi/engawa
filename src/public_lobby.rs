@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 
 use futures_lite::{Stream, StreamExt, stream};
 use iroh::{Endpoint, EndpointId, address_lookup::memory::MemoryLookup};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use crate::rendezvous;
 
@@ -17,10 +17,26 @@ pub(crate) fn events(
     endpoint: &Endpoint,
     routes: Option<MemoryLookup>,
 ) -> impl Stream<Item = Event> + use<> {
+    events_impl(endpoint, routes, None)
+}
+
+pub(crate) fn events_with_resume(
+    endpoint: &Endpoint,
+    routes: Option<MemoryLookup>,
+    resume: watch::Receiver<()>,
+) -> impl Stream<Item = Event> + use<> {
+    events_impl(endpoint, routes, Some(resume))
+}
+
+fn events_impl(
+    endpoint: &Endpoint,
+    routes: Option<MemoryLookup>,
+    resume: Option<watch::Receiver<()>>,
+) -> impl Stream<Item = Event> + use<> {
     let endpoint = endpoint.clone();
     stream::iter(routes).flat_map(move |routes| {
         let (send, mut recv) = mpsc::channel(16);
-        let run = rendezvous::run(endpoint.clone(), send);
+        let run = rendezvous::run(endpoint.clone(), send, resume.clone());
         let mut known = VecDeque::new();
         let updates = stream::poll_fn(move |cx| {
             recv.poll_recv(cx).map(|event| {

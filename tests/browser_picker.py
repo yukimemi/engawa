@@ -303,6 +303,26 @@ def run(base):
         author = home.locator('#messages li').filter(has_text=retained).locator('small')
         expect(author).to_have_text(trip)
         garden_mark = author.inner_text()
+        # Friend is still looking at the live room. Require a durable copy of the
+        # retained post before opening the retained room on that phone.
+        expect(friend.locator('#room-name')).to_contain_text('作業場')
+        home.locator('#open-settings').click()
+        home.locator('#share-room').click()
+        retained_id = parse_qs(urlsplit(home.locator('#room-link').input_value()).fragment)['room'][0]
+        home.locator('#close-settings').click()
+        friend.wait_for_function('''room => new Promise((resolve, reject) => {
+            const open = indexedDB.open('engawa-guest-history');
+            open.onupgradeneeded = () => { open.transaction.abort(); resolve(false); };
+            open.onerror = () => reject(open.error);
+            open.onsuccess = () => {
+                const db = open.result;
+                const tx = db.transaction('records');
+                const records = tx.objectStore('records').count(IDBKeyRange.bound([room], [room, []]));
+                tx.oncomplete = () => { db.close(); resolve(records.result > 0); };
+                tx.onabort = () => { db.close(); reject(tx.error); };
+            };
+        })''', arg=retained_id, timeout=60000)
+        expect(friend.locator('#room-name')).to_contain_text('作業場')
         expect(back).to_have_text('← 部屋一覧')
         expect(home.locator('#live-exit-note')).to_be_hidden()
         back.click()

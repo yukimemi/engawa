@@ -1,7 +1,7 @@
 //! Seed discovery for explicit participation in the default public lobby only.
 //! NIP-01 ephemeral events carry a route, never a gossip packet or an invite.
 
-use std::{collections::HashMap, time::Duration};
+use std::{collections::HashMap, future::pending, time::Duration};
 
 use anyhow::{Context, Result, bail};
 use futures_util::{StreamExt, future::join_all};
@@ -12,7 +12,7 @@ use nostr_sdk::prelude::{
     RelayMessage, RelayNotification, RelayOptions, RelayUrl as NostrUrl, Tag, Timestamp,
 };
 use serde::{Deserialize, Serialize};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 const KIND: Kind = Kind::Custom(20978);
 #[cfg(not(feature = "rendezvous-test"))]
@@ -160,6 +160,15 @@ struct Session {
     reports: mpsc::Sender<Report>,
 }
 
+async fn resumed(resume: &mut Option<watch::Receiver<()>>) {
+    if let Some(receiver) = resume
+        && receiver.changed().await.is_ok()
+    {
+        return;
+    }
+    pending().await
+}
+
 impl Session {
     fn publishable_home(&self) -> Option<RelayUrl> {
         self.endpoint
@@ -170,7 +179,12 @@ impl Session {
             .map(|s| s.url().clone())
     }
 
-    async fn connected(&self, index: usize, url: &NostrUrl) -> Result<()> {
+    async fn connected(
+        &self,
+        index: usize,
+        url: &NostrUrl,
+        resume: &mut Option<watch::Receiver<()>>,
+    ) -> Result<()> {
         let mut limits = RelayLimits::default();
         limits.messages.max_size = Some(2048);
         limits.events.max_num_tags = Some(1);
@@ -213,14 +227,29 @@ impl Session {
         tick.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
         let mut budget = 0;
         let mut reset_at = Instant::now();
+        let mut last_publish: Option<Instant> = None;
         loop {
             tokio::select! {
-                _ = tick.tick() => {
+                _ = async {
+                    tokio::select! {
+                        _ = tick.tick() => {}
+                        _ = resumed(resume) => {}
+                    }
+                } => {
+                    if let Some(last) = last_publish {
+                        let elapsed = last.elapsed();
+                        let minimum = Duration::from_secs(2);
+                        if elapsed < minimum {
+                            // Coalesce nearby resumes without losing the prompt announcement.
+                            time::sleep(minimum - elapsed).await;
+                        }
+                    }
+                    last_publish = Some(Instant::now());
                     let home = self.publishable_home().context("no connected official iroh relay")?;
                     let ev = announcement(self.endpoint.secret_key(), &self.signer, &home, Timestamp::now().as_secs())?;
-                    // OK=false and acknowledgement timeout are both failures, not 'connected'.
-                    let ack = relay.send_event(&ev).ok_timeout(IO_TIMEOUT).await;
-                    self.reports.send(Report::Health(index, ack.is_ok())).await?;
+                    // OK=false and acknowledgement timeout indicate an unusable socket.
+                    relay.send_event(&ev).ok_timeout(IO_TIMEOUT).await?;
+                    self.reports.send(Report::Health(index, true)).await?;
                 }
                 msg = notices.next() => match msg.context("public discovery socket closed")? {
                     RelayNotification::Event { subscription_id, event } if subscription_id == sub => {
@@ -248,9 +277,9 @@ impl Session {
         }
     }
 
-    async fn follow(&self, index: usize, url: NostrUrl) {
+    async fn follow(&self, index: usize, url: NostrUrl, mut resume: Option<watch::Receiver<()>>) {
         loop {
-            let _ = self.connected(index, &url).await;
+            let _ = self.connected(index, &url, &mut resume).await;
             if self
                 .reports
                 .send(Report::Health(index, false))
@@ -259,14 +288,23 @@ impl Session {
             {
                 break;
             }
-            time::sleep(Duration::from_secs(30)).await;
+            // Resume may interrupt a long retry delay, but cannot create a tight reconnect loop.
+            time::sleep(Duration::from_secs(2)).await;
+            tokio::select! {
+                _ = time::sleep(Duration::from_secs(28)) => {}
+                _ = resumed(&mut resume) => {}
+            }
         }
     }
 }
 
 /// Dropping the future, closing the endpoint, or dropping the receiver ends all subscriptions.
 /// No task, signer or database is shared with the next lobby session.
-pub(crate) async fn run(endpoint: Endpoint, updates: mpsc::Sender<Update>) {
+pub(crate) async fn run(
+    endpoint: Endpoint,
+    updates: mpsc::Sender<Update>,
+    resume: Option<watch::Receiver<()>>,
+) {
     let urls = relay_urls();
     if urls.is_empty() {
         let _ = updates.send(Update::Available(false)).await;
@@ -285,7 +323,7 @@ pub(crate) async fn run(endpoint: Endpoint, updates: mpsc::Sender<Update>) {
     let workers = join_all(
         urls.into_iter()
             .enumerate()
-            .map(|(i, url)| session.follow(i, url)),
+            .map(|(i, url)| session.follow(i, url, resume.clone())),
     );
     tokio::pin!(workers);
     loop {
