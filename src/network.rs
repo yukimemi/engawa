@@ -332,6 +332,7 @@ pub async fn run(
     let mut current: Option<String> = None;
     let mut background = BTreeSet::<String>::new();
     let mut room_cursor = 0;
+    let mut holding_cursor: Option<String> = None;
     let mut hints = Hints::default();
     let mut seq = 0u64;
     let mut refresh = time::interval_at(time::Instant::now() + REFRESH, REFRESH);
@@ -558,12 +559,32 @@ pub async fn run(
                 }
             },
             _ = refresh.tick() => {
-                hints.expire(unix_seconds());
+                let now = unix_seconds();
+                hints.expire(now);
                 if !lobby_rx.is_joined() && let Some(seed) = seed {
                     lobby_tx.join_peers(vec![seed]).await?;
                 }
-                for (id, r) in &rooms {
-                    announce(&scope, &lobby_tx, r, current.as_ref() == Some(id), key, &mut seq).await?;
+                if let Some(r) = current.as_ref().and_then(|id| rooms.get(id)) {
+                    announce(&scope, &lobby_tx, r, true, key, &mut seq).await?;
+                }
+                let retained: Vec<_> = rooms.keys()
+                    .filter(|id| current.as_ref() != Some(*id))
+                    .collect();
+                if !retained.is_empty() {
+                    let start = retained.partition_point(|id| holding_cursor.as_ref().is_some_and(|last| *id <= last));
+                    for offset in 0..retained.len().min(8) {
+                        let id = retained[(start + offset) % retained.len()];
+                        announce(&scope, &lobby_tx, &rooms[id], false, key, &mut seq).await?;
+                        holding_cursor = Some(id.clone());
+                    }
+                }
+                for r in rooms.values() {
+                    let peers: Vec<_> = hints.peers(r.topic, now)
+                        .filter(|id| !r.rx.neighbors().any(|neighbor| neighbor == *id))
+                        .collect();
+                    if !peers.is_empty() {
+                        r.tx.join_peers(peers).await?;
+                    }
                 }
             }
             _ = events.closed() => break,

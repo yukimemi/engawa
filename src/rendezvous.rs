@@ -128,6 +128,10 @@ fn open_presence(
 struct Seen(HashMap<EndpointId, u64>);
 
 impl Seen {
+    fn clear(&mut self) {
+        self.0.clear();
+    }
+
     fn admit(&mut self, peer: EndpointId, stamp: u64, now: u64) -> bool {
         // Cross-relay replay suppression. Never evict a still-valid proof to admit a new id.
         if let Some(last) = self.0.get_mut(&peer) {
@@ -303,7 +307,7 @@ impl Session {
 pub(crate) async fn run(
     endpoint: Endpoint,
     updates: mpsc::Sender<Update>,
-    resume: Option<watch::Receiver<()>>,
+    mut resume: Option<watch::Receiver<()>>,
 ) {
     let urls = relay_urls();
     if urls.is_empty() {
@@ -331,6 +335,10 @@ pub(crate) async fn run(
             _ = updates.closed() => break,
             _ = session.endpoint.closed() => break,
             _ = &mut workers => break,
+            _ = resumed(&mut resume) => {
+                seen.clear();
+                continue;
+            }
             Some(report) = rx.recv() => match report {
                 Report::Health(i, value) => {
                     health[i] = Some(value);
@@ -448,5 +456,7 @@ mod tests {
         assert!(seen.admit(peer, 1040, 1040));
         assert!(!seen.admit(peer, 1000, 1041));
         assert!(seen.admit(extra, 1090, 1090));
+        seen.clear();
+        assert!(seen.admit(peer, 1040, 1041));
     }
 }
