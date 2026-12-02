@@ -304,7 +304,7 @@ pub async fn run(
         });
     }
     let mut relay_status = endpoint.home_relay_status().stream();
-    let mut public_events = std::pin::pin!(public_lobby::events(&endpoint, public_routes));
+    let mut public_events = std::pin::pin!(public_lobby::events(&endpoint, public_routes, None));
     let mut available = None;
     let public_status = |joined, available| match language {
         Language::En => public_lobby::status_pair(joined, available).0,

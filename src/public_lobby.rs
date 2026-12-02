@@ -16,21 +16,6 @@ pub(crate) enum Event {
 pub(crate) fn events(
     endpoint: &Endpoint,
     routes: Option<MemoryLookup>,
-) -> impl Stream<Item = Event> + use<> {
-    events_impl(endpoint, routes, None)
-}
-
-pub(crate) fn events_with_resume(
-    endpoint: &Endpoint,
-    routes: Option<MemoryLookup>,
-    resume: watch::Receiver<()>,
-) -> impl Stream<Item = Event> + use<> {
-    events_impl(endpoint, routes, Some(resume))
-}
-
-fn events_impl(
-    endpoint: &Endpoint,
-    routes: Option<MemoryLookup>,
     resume: Option<watch::Receiver<()>>,
 ) -> impl Stream<Item = Event> + use<> {
     let endpoint = endpoint.clone();

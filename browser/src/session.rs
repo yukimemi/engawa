@@ -1833,10 +1833,10 @@ impl Session {
         tick.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
         let relay_events = endpoint.home_relay_status();
         let public = self.public_routes.is_some();
-        let mut public_events = std::pin::pin!(public_lobby::events_with_resume(
+        let mut public_events = std::pin::pin!(public_lobby::events(
             endpoint,
             self.public_routes.clone(),
-            resume.clone()
+            Some(resume.clone())
         ));
         let mut relays = relay_events.stream();
         loop {
