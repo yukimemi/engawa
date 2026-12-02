@@ -202,7 +202,7 @@ impl Model {
                 cmds.push(Cmd::Leave);
             }
             if background_removed {
-                cmds.push(self.background_snapshot());
+                cmds.push(self.background_snapshot()?);
             }
         } else {
             if let Some(l) = self.listings.get_mut(&room.id) {

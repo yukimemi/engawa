@@ -606,7 +606,7 @@ impl Model {
         let mut cmds = vec![Cmd::Join(room.clone())];
         self.background.remove(&room.id);
         if evicted_background {
-            cmds.push(self.background_snapshot());
+            cmds.push(self.background_snapshot()?);
         }
         let listing = self
             .listings
@@ -979,8 +979,20 @@ impl Model {
             .or_else(|| self.background.get(id))
     }
 
-    fn background_snapshot(&self) -> Cmd {
-        Cmd::SyncRooms(self.background.values().map(|j| j.room.clone()).collect())
+    fn background_snapshot(&self) -> Result<Cmd> {
+        let time = now();
+        let mut stmt = self.durable.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM records WHERE room=?1 AND stamp>?2 AND (dead=0 OR stamp>?3))",
+        )?;
+        let mut rooms = Vec::with_capacity(self.background.len());
+        for j in self.background.values() {
+            let has_history = stmt.query_row(
+                params![j.room.id, time - self.history.age_ms(), time - WEEK],
+                |r| r.get::<_, bool>(0),
+            )?;
+            rooms.push((j.room.clone(), has_history));
+        }
+        Ok(Cmd::SyncRooms(rooms))
     }
 
     fn refresh_background(
@@ -1034,7 +1046,7 @@ impl Model {
             }
         }
         if changed || retry {
-            Ok(vec![self.background_snapshot()])
+            Ok(vec![self.background_snapshot()?])
         } else {
             Ok(vec![])
         }
@@ -1056,7 +1068,7 @@ impl Model {
         let cmds = if removed.is_empty() {
             vec![]
         } else {
-            vec![self.background_snapshot()]
+            vec![self.background_snapshot()?]
         };
         Ok((removed, cmds))
     }

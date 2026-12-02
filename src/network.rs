@@ -53,7 +53,7 @@ pub enum Cmd {
     Leave,
     Send(Vec<u8>),
     SendRoom(String, Vec<u8>),
-    SyncRooms(Vec<Room>),
+    SyncRooms(Vec<(Room, bool)>),
     Update(Room),
     Metadata(Room),
 }
@@ -74,6 +74,7 @@ pub enum Event {
 struct Subscription {
     room: Room,
     topic: TopicId,
+    has_history: bool,
     tx: GossipSender,
     rx: GossipReceiver,
 }
@@ -131,6 +132,9 @@ async fn announce(
     key: &SecretKey,
     seq: &mut u64,
 ) -> Result<()> {
+    if !current && !room.has_history {
+        return Ok(());
+    }
     *seq += 1;
     let sign = if current {
         signed_notice
@@ -163,6 +167,7 @@ async fn subscribe(
     Ok(Subscription {
         topic,
         room: meta,
+        has_history: false,
         tx,
         rx,
     })
@@ -417,20 +422,26 @@ pub async fn run(
                 }
                 Some(Cmd::SyncRooms(desired)) => {
                     let desired: Vec<_> = desired.into_iter()
-                        .filter(|r| r.history && !r.closed() && scope.accepts(r))
+                        .filter(|(r, _)| r.history && !r.closed() && scope.accepts(r))
                         .take(BACKGROUND_LIMIT).collect();
-                    background = desired.iter().map(|r| r.id.clone()).collect();
+                    background = desired.iter().map(|(r, _)| r.id.clone()).collect();
                     rooms.retain(|id, _| current.as_ref() == Some(id) || background.contains(id));
-                    for meta in desired {
+                    for (meta, has_history) in desired {
                         let id = meta.id.clone();
                         if let Some(r) = rooms.get_mut(&id) {
+                            let became_holder = has_history && !r.has_history;
+                            r.has_history = has_history;
                             if meta.supersedes(&r.room) {
                                 r.room = meta;
+                            }
+                            if became_holder && current.as_ref() != Some(&id) {
+                                announce(&scope, &lobby_tx, r, false, key, &mut seq).await?;
                             }
                             continue;
                         }
                         match subscribe(&scope, &gossip, &hints, meta).await {
-                            Ok(r) => {
+                            Ok(mut r) => {
+                                r.has_history = has_history;
                                 announce(&scope, &lobby_tx, &r, false, key, &mut seq).await?;
                                 rooms.insert(id, r);
                             }
@@ -568,7 +579,7 @@ pub async fn run(
                     announce(&scope, &lobby_tx, r, true, key, &mut seq).await?;
                 }
                 let retained: Vec<_> = rooms.keys()
-                    .filter(|id| current.as_ref() != Some(*id))
+                    .filter(|id| current.as_ref() != Some(*id) && rooms[*id].has_history)
                     .collect();
                 if !retained.is_empty() {
                     let start = retained.partition_point(|id| holding_cursor.as_ref().is_some_and(|last| *id <= last));

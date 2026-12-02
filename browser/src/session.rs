@@ -1038,10 +1038,15 @@ impl Session {
             self.management.reload(room, false).await?;
             self.apply_metadata(topic);
         }
-        let lobby = self.lobby.as_ref().expect("background requires veranda");
-        let Some(joined) = lobby.background.get(&topic) else {
+        let lobby = self.lobby.as_mut().expect("background requires veranda");
+        let Some(joined) = lobby.background.get_mut(&topic) else {
             return Ok(());
         };
+        joined.refresh_if_stale().await?;
+        joined.transcript.expire(now());
+        if !joined.transcript.has_history() {
+            return Ok(());
+        }
         let room = joined.transcript.room();
         self.sequence += 1;
         let wire = signed_holding(&self.scope, &self.key, seconds(), self.sequence, room)?;
@@ -1199,8 +1204,6 @@ impl Session {
             return Ok(());
         };
         self.prefs.ensure_allowed(&r.transcript.room().id).await?;
-        r.refresh_if_stale().await?;
-        r.transcript.expire(now());
         if !r.sub.rx.is_joined() {
             if !peers.is_empty() {
                 r.sub.tx.join_peers(peers).await?;

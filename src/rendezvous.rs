@@ -249,11 +249,14 @@ impl Session {
                         }
                     }
                     last_publish = Some(Instant::now());
-                    let home = self.publishable_home().context("no connected official iroh relay")?;
-                    let ev = announcement(self.endpoint.secret_key(), &self.signer, &home, Timestamp::now().as_secs())?;
-                    // OK=false and acknowledgement timeout indicate an unusable socket.
-                    relay.send_event(&ev).ok_timeout(IO_TIMEOUT).await?;
-                    self.reports.send(Report::Health(index, true)).await?;
+                    let published = if let Some(home) = self.publishable_home() {
+                        let ev = announcement(self.endpoint.secret_key(), &self.signer, &home, Timestamp::now().as_secs())?;
+                        relay.send_event(&ev).ok_timeout(IO_TIMEOUT).await.is_ok()
+                    } else {
+                        false
+                    };
+                    // Publication can fail independently of the receive subscription.
+                    self.reports.send(Report::Health(index, published)).await?;
                 }
                 msg = notices.next() => match msg.context("public discovery socket closed")? {
                     RelayNotification::Event { subscription_id, event } if subscription_id == sub => {

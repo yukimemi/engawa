@@ -1408,6 +1408,49 @@ fn concurrent_owner_sessions_advance_one_revision_and_honor_a_stored_close() -> 
 }
 
 #[test]
+fn empty_background_rooms_are_not_holders_and_expire() -> Result<()> {
+    let dir = tempdir()?;
+    let mut model = public_model(dir.path())?;
+    let empty = model.scope.room("abandoned empty room", true)?;
+    let retained = model.scope.room("retained room", true)?;
+    let time = now();
+    for room in [&empty, &retained] {
+        model.event(Event::Lobby(room.clone(), (time / 1000) as u64))?;
+    }
+    let record = Record::new(
+        &SigningKey::from_bytes(&[12; 32]),
+        &retained.id,
+        time,
+        "retained history",
+    )?;
+    model.event(Event::Room(
+        retained.id.clone(),
+        Packet::Item(record).encode()?,
+    ))?;
+    let Cmd::SyncRooms(rooms) = model.background_snapshot()? else {
+        unreachable!();
+    };
+    assert!(
+        rooms
+            .iter()
+            .any(|(room, held)| room.id == empty.id && !held)
+    );
+    assert!(
+        rooms
+            .iter()
+            .any(|(room, held)| room.id == retained.id && *held)
+    );
+    for listing in model.listings.values_mut() {
+        listing.seen = Some(time - PRESENCE - 1);
+    }
+    model.tick()?;
+    assert!(!model.listings.contains_key(&empty.id));
+    assert!(!model.background.contains_key(&empty.id));
+    assert!(model.listings.contains_key(&retained.id));
+    Ok(())
+}
+
+#[test]
 fn retained_history_reconciles_in_background_without_presence_or_selection() -> Result<()> {
     let sender_dir = tempdir()?;
     let reader_dir = tempdir()?;

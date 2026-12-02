@@ -265,7 +265,7 @@ impl DispatchPolicy {
             Cmd::Send(_) => !blocked,
             Cmd::SendRoom(room, _) => room != id,
             Cmd::SyncRooms(rooms) => {
-                rooms.retain(|room| room.id != id);
+                rooms.retain(|(room, _)| room.id != id);
                 true
             }
             Cmd::Update(room) | Cmd::Metadata(room) => room.id != id,
@@ -294,11 +294,11 @@ impl DispatchPolicy {
                 let mut desired = BTreeMap::new();
                 let mut allowed = Vec::with_capacity(rooms.len());
                 let tx = model.durable.unchecked_transaction()?;
-                for mut room in std::mem::take(rooms) {
+                for (mut room, has_history) in std::mem::take(rooms) {
                     if validate_room(&tx, &model.scope, &mut room, false)? {
                         let policy = self.background.remove(&room.id).unwrap_or_default();
                         desired.insert(room.id.clone(), policy);
-                        allowed.push(room);
+                        allowed.push((room, has_history));
                     }
                 }
                 *rooms = allowed;

@@ -275,7 +275,7 @@ impl Model {
         tx.commit()?;
         let mut cmds = Vec::new();
         if visibility == "blocked" && self.background.remove(id).is_some() {
-            cmds.push(self.background_snapshot());
+            cmds.push(self.background_snapshot()?);
         }
         if (was_blocked || visibility == "blocked")
             && self.joined.as_ref().is_some_and(|j| j.room.id == id)
