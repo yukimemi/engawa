@@ -27,7 +27,10 @@ def stop_peer(proc, timeout):
         except BaseException as kill_error:
             errors.append(kill_error)
         finally:
-            proc.wait()
+            try:
+                proc.wait()
+            except BaseException as wait_error:
+                errors.append(wait_error)
     finally:
         try:
             proc.stdout.close()
@@ -35,10 +38,7 @@ def stop_peer(proc, timeout):
             errors.append(exc)
     if proc.returncode != 0:
         errors.append(AssertionError(f"engawa exited {proc.returncode}"))
-    if errors:
-        for error in errors[1:]:
-            errors[0].add_note(f"Peer cleanup: {error!r}")
-        raise errors[0]
+    return errors
 
 
 @contextmanager
@@ -73,14 +73,14 @@ def peer(binary, directory, seed="", language=None, *, config=None,
         failure = exc
         raise
     finally:
-        try:
-            stop_peer(proc, shutdown_timeout)
-        except BaseException as exc:
+        errors = stop_peer(proc, shutdown_timeout)
+        if errors:
             if failure is None:
-                raise
-            failure.add_note(f"Peer cleanup: {exc!r}")
-            for note in getattr(exc, "__notes__", ()):
-                failure.add_note(note)
+                for error in errors[1:]:
+                    errors[0].add_note(f"Peer cleanup: {error!r}")
+                raise errors[0]
+            for error in errors:
+                failure.add_note(f"Peer cleanup: {error!r}")
 
 
 def expect_bad_input(api, expected):

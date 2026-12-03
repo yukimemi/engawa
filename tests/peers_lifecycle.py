@@ -1,6 +1,7 @@
 """Resource lifetime regression checks for the release smoke harness."""
 import gc
 import json
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -49,7 +50,7 @@ class Lifecycle(unittest.TestCase):
 
     def exercise_peer(self, mode, error=None, body_error=None):
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
+            root = Path(directory) / 'peer'
             processes = []
 
             def launch(args, **kwargs):
@@ -77,7 +78,7 @@ class Lifecycle(unittest.TestCase):
             self.assertIsNotNone(proc.returncode)
             self.assertTrue(proc.stdin.closed)
             self.assertTrue(proc.stdout.closed)
-            (root / 'history.sqlite3').unlink()
+            shutil.rmtree(root)
 
     def test_clean_exit(self):
         self.exercise_peer('normal')
