@@ -17,6 +17,18 @@ fn main() -> Result<()> {
         "release binary failed its GitHub update check"
     );
     let python = if cfg!(windows) { "python" } else { "python3" };
+    let lifecycle = Command::new(python)
+        .arg("-B")
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/peers_lifecycle.py"
+        ))
+        .status()
+        .context("launch the peer lifecycle regression checks")?;
+    ensure!(
+        lifecycle.success(),
+        "peer lifecycle regression checks failed"
+    );
     let status = Command::new(python)
         .env("ENGAWA_NO_AUTOUPDATE", "1")
         .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/peers.py"))

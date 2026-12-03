@@ -6,24 +6,55 @@ import sqlite3
 import sys
 import tempfile
 import time
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import ProxyHandler, Request, build_opener
 
 
+def stop_peer(proc, timeout):
+    errors = []
+    try:
+        proc.stdin.close()
+    except BaseException as exc:
+        errors.append(exc)
+    try:
+        proc.wait(timeout=timeout)
+    except BaseException as exc:
+        errors.append(exc)
+        try:
+            proc.kill()
+        except BaseException as kill_error:
+            errors.append(kill_error)
+        finally:
+            try:
+                proc.wait()
+            except BaseException as wait_error:
+                errors.append(wait_error)
+    finally:
+        try:
+            proc.stdout.close()
+        except BaseException as exc:
+            errors.append(exc)
+    if proc.returncode != 0:
+        errors.append(AssertionError(f"engawa exited {proc.returncode}"))
+    return errors
+
+
 @contextmanager
-def peer(binary, directory, seed="", language=None, *, config=None):
+def peer(binary, directory, seed="", language=None, *, config=None,
+         launcher=subprocess.Popen, shutdown_timeout=6):
     directory.mkdir(exist_ok=True)
     if config is None:
         config = directory / "config.toml"
         config.write_text("auto_update = false\n" + (f'language = "{language}"\n' if language else ""), encoding="utf-8")
     env = {**os.environ, "ENGAWA_PEER": seed}
     env.pop("ENGAWA_LANGUAGE", None)
-    proc = subprocess.Popen(
+    proc = launcher(
         [binary, "--config", config, "--data-dir", directory, "serve", "--stdio"],
         env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
     )
+    failure = None
     try:
         info = json.loads(proc.stdout.readline())
         http = build_opener(ProxyHandler({}))
@@ -38,17 +69,18 @@ def peer(binary, directory, seed="", language=None, *, config=None):
                 return json.load(res) if res.status == 200 else None
 
         yield api
+    except BaseException as exc:
+        failure = exc
+        raise
     finally:
-        proc.stdin.close()
-        try:
-            proc.wait(timeout=6)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
-            raise
-        finally:
-            proc.stdout.close()
-        assert proc.returncode == 0, f"engawa exited {proc.returncode}"
+        errors = stop_peer(proc, shutdown_timeout)
+        if errors:
+            if failure is None:
+                for error in errors[1:]:
+                    errors[0].add_note(f"Peer cleanup: {error!r}")
+                raise errors[0]
+            for error in errors:
+                failure.add_note(f"Peer cleanup: {error!r}")
 
 
 def expect_bad_input(api, expected):
@@ -185,6 +217,14 @@ def run_private(binary, root):
             assert reopened()["hidden_rooms"] == []
 
 
+def stored(directory, room, post):
+    uri = (directory / "history.sqlite3").resolve().as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True)) as db:
+        return db.execute(
+            "SELECT 1 FROM records WHERE room=? AND id=? AND dead=0", (room, post)
+        ).fetchone()
+
+
 def run_veranda_sync(binary, root):
     prefix = "local peer "
     with peer(binary, root / "sync-a") as alice:
@@ -205,18 +245,12 @@ def run_veranda_sync(binary, root):
             first_post = next(m["id"] for m in bob()["messages"] if m["text"] == "first offline history")
             second_post = next(m["id"] for m in alice()["messages"] if m["text"] == "second offline history")
 
-            def stored(profile, room, post):
-                with sqlite3.connect(root / profile / "history.sqlite3") as db:
-                    return db.execute(
-                        "SELECT 1 FROM records WHERE room=? AND id=? AND dead=0", (room, post)
-                    ).fetchone()
-
-            until(lambda: stored("sync-a", first, reply), "background history on Alice")
-            until(lambda: stored("sync-b", second, second_post), "background history on Bob")
+            until(lambda: stored(root / "sync-a", first, reply), "background history on Alice")
+            until(lambda: stored(root / "sync-b", second, second_post), "background history on Bob")
             bob("leave", {})
             alice("join", {"id": first})
             alice("retract", {"id": first_post})
-            until(lambda: not stored("sync-b", first, first_post), "background withdrawal on Bob")
+            until(lambda: not stored(root / "sync-b", first, first_post), "background withdrawal on Bob")
     with peer(binary, root / "sync-a") as alice:
         alice("join", {"id": first})
         assert any(m["text"] == "reply while Alice is elsewhere" for m in alice()["messages"])
@@ -226,7 +260,7 @@ def run_veranda_sync(binary, root):
         alice("join", {"id": second})
         with peer(binary, root / "sync-b", addr) as bob:
             assert bob()["room"] is None
-            until(lambda: stored("sync-b", first, offline), "offline history on reconnect without entering room")
+            until(lambda: stored(root / "sync-b", first, offline), "offline history on reconnect without entering room")
             assert bob()["room"] is None
     with peer(binary, root / "sync-b") as bob:
         bob("join", {"id": second})
