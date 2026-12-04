@@ -2,7 +2,7 @@ use crate::tr;
 
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     rc::Rc,
 };
 
@@ -10,9 +10,12 @@ use anyhow::{Context, Result, ensure};
 use ed25519_dalek::SigningKey;
 use serde::{Serialize, Serializer};
 
+use crate::blob::BlobKey;
 use crate::history::History;
 use crate::moderation::{buckets, has_capacity};
-use crate::protocol::{Body, PAGE, POSTS, Packet, Record, Room, SKEW, WEEK, is_hex};
+use crate::protocol::{
+    Body, Image, MAX_LIVE_BLOB_BYTES, PAGE, POSTS, Packet, Record, Rich, Room, SKEW, WEEK, is_hex,
+};
 use crate::storage::{Rejection, RoomRules};
 
 struct Entry {
@@ -120,6 +123,44 @@ fn slot<'a, V: Default>(map: &'a mut BTreeMap<String, V>, key: &str) -> &'a mut 
 pub enum Incoming {
     Verified(Record),
     Replies(Vec<Vec<u8>>),
+}
+
+// Only locally uploaded or explicitly fetched bytes enter this cache. Keep one
+// limit for all active and parked live rooms, not one limit per transcript.
+#[derive(Default)]
+pub struct LiveBlobs {
+    bytes: usize,
+    entries: VecDeque<(BlobKey, Vec<u8>)>,
+}
+
+impl LiveBlobs {
+    pub fn get(&self, key: &BlobKey) -> Option<&[u8]> {
+        self.entries
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, b)| b.as_slice())
+    }
+
+    pub fn insert(&mut self, key: BlobKey, bytes: Vec<u8>) {
+        self.retain(|old| old != &key);
+        while self.bytes + bytes.len() > MAX_LIVE_BLOB_BYTES {
+            let (_, old) = self.entries.pop_front().expect("bounded image size");
+            self.bytes -= old.len();
+        }
+        self.bytes += bytes.len();
+        self.entries.push_back((key, bytes));
+    }
+
+    pub fn retain(&mut self, mut keep: impl FnMut(&BlobKey) -> bool) {
+        self.entries.retain(|(key, bytes)| {
+            if keep(key) {
+                true
+            } else {
+                self.bytes -= bytes.len();
+                false
+            }
+        });
+    }
 }
 
 pub struct Transcript {
@@ -233,12 +274,25 @@ impl Transcript {
     pub fn has_history(&self) -> bool {
         !self.entries.is_empty() || self.floor.is_some()
     }
+
+    #[cfg(test)]
     pub fn post(
         &self,
         text: &str,
         now: i64,
         handle: Option<&str>,
         trip: Option<&SigningKey>,
+    ) -> Result<Packet> {
+        self.post_rich(text, now, handle, trip, Rich::default())
+    }
+
+    pub fn post_rich(
+        &self,
+        text: &str,
+        now: i64,
+        handle: Option<&str>,
+        trip: Option<&SigningKey>,
+        rich: Rich,
     ) -> Result<Packet> {
         ensure!(
             !self.moderation.rules.is_blocked(&self.author),
@@ -250,9 +304,20 @@ impl Transcript {
                 .check(&self.room.id, &self.author, now)
                 .map_err(|reason| anyhow::anyhow!(reason.message()))?;
         }
-        let record = match handle {
-            Some(name) => Record::named(&self.key, &self.room.id, now, text, name, trip)?,
-            None => Record::new(&self.key, &self.room.id, now, text)?,
+        let record = if rich.is_empty() {
+            match handle {
+                Some(name) => Record::named(&self.key, &self.room.id, now, text, name, trip)?,
+                None => Record::new(&self.key, &self.room.id, now, text)?,
+            }
+        } else {
+            Record::rich(
+                &self.key,
+                &self.room.id,
+                now,
+                text,
+                handle.map(|name| (name, trip)),
+                rich,
+            )?
         };
         Ok(Packet::Item(record))
     }
@@ -558,6 +623,40 @@ impl Transcript {
         }
         Ok(Incoming::Replies(replies))
     }
+
+    fn visible_message(&self, id: &str) -> Option<(&Entry, &str)> {
+        let entry = self.entries.get(id)?;
+        let record = entry.record();
+        let Body::Message { text, .. } = &record.body else {
+            return None;
+        };
+        (!self.moderation.rules.hidden(&record.author, text)).then_some((entry, text))
+    }
+
+    pub fn image(&self, id: &str) -> Option<&Image> {
+        self.visible_message(id)?
+            .0
+            .record()
+            .rich_data()?
+            .image
+            .as_ref()
+    }
+
+    pub fn attachment(&self, id: &str) -> Option<&Image> {
+        self.entries.get(id)?.record().rich_data()?.image.as_ref()
+    }
+
+    pub fn shared_image(&self, id: &str, now: i64) -> Option<&Image> {
+        self.shareable(id, false, self.post_cutoff(now), now)?
+            .record()
+            .rich_data()?
+            .image
+            .as_ref()
+    }
+
+    pub fn visible_record(&self, id: &str) -> Option<&Record> {
+        Some(self.visible_message(id)?.0.record())
+    }
 }
 
 pub struct Messages<'a>(pub Option<&'a Transcript>);
@@ -573,20 +672,18 @@ impl Serialize for Messages<'_> {
             author: &'a str,
             sender_key: &'a str,
             anonymous: bool,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            rich: Option<serde_json::Value>,
+            mentioned: bool,
         }
         let Some(t) = self.0 else {
             return serializer.collect_seq(std::iter::empty::<Message>());
         };
         let anonymous = tr("Anonymous", "名無しさん");
         serializer.collect_seq(t.posts.iter().filter_map(|(_, id)| {
-            let entry = &t.entries[id];
+            let (entry, text) = t.visible_message(id)?;
             let record = entry.record();
-            let Body::Message { text, .. } = &record.body else {
-                unreachable!()
-            };
-            if t.moderation.rules.hidden(&record.author, text) {
-                return None;
-            }
+            let rich = record.rich_data();
             Some(Message {
                 id,
                 text,
@@ -595,6 +692,8 @@ impl Serialize for Messages<'_> {
                 anonymous: entry.label.is_none(),
                 author: entry.label.as_deref().unwrap_or(anonymous),
                 sender_key: &record.author,
+                rich: rich.map(Rich::view),
+                mentioned: rich.is_some_and(|rich| rich.mentions.contains(&t.author)),
             })
         }))
     }

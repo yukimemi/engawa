@@ -42,6 +42,98 @@ fn sent(cmds: Vec<Cmd>) -> Vec<Vec<u8>> {
 }
 
 #[test]
+fn local_image_upload_is_atomic_and_live_bytes_never_persist() -> Result<()> {
+    use crate::blob::BlobKey;
+    use crate::protocol::{Image, UploadImage};
+    let dir = tempdir()?;
+    let mut model = public_model(dir.path())?;
+    let room = enter(&mut model, "durable images", true)?;
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let image = STANDARD.decode("R0lGODlhAQABAIAAAP///wAAACH5BAEAAAAALAAAAAABAAEAAAICRAEAOw==")?;
+    let bytes = image.as_slice();
+    let data = json!({"text":"attachment","rich":{"image":UploadImage::from_bytes(bytes)?}});
+    model.durable.execute_batch("CREATE TRIGGER fail_attachment BEFORE INSERT ON attachments BEGIN SELECT RAISE(ABORT,'attachment failure'); END;")?;
+    assert!(model.action("send", data.clone()).is_err());
+    assert!(model.state()?["messages"].as_array().unwrap().is_empty());
+    assert_eq!(
+        model
+            .durable
+            .query_row("SELECT count(*) FROM records", [], |r| r.get::<_, i64>(0))?,
+        0
+    );
+    assert_eq!(
+        model
+            .durable
+            .query_row("SELECT count(*) FROM post_budget", [], |r| r
+                .get::<_, i64>(0))?,
+        0
+    );
+    model
+        .durable
+        .execute_batch("DROP TRIGGER fail_attachment")?;
+    let wire = sent(model.action("send", data.clone())?).pop().unwrap();
+    let Packet::Item(record) = serde_json::from_slice(&wire)? else {
+        unreachable!()
+    };
+    let id = record.id(&room);
+    let key = BlobKey {
+        room: room.clone(),
+        post: id.clone(),
+        image: Image::from_bytes(bytes)?,
+    };
+    assert_eq!(model.share_image(&key)?.as_deref(), Some(bytes));
+    drop(model);
+
+    let mut model = public_model(dir.path())?;
+    model.action("join", json!({"id":room}))?;
+    let ImageRequest::Ready(image) = model.image(&id)? else {
+        panic!("attachment missing after restart")
+    };
+    assert_eq!(image.bytes()?, bytes);
+    model.action("retract", json!({"id":id}))?;
+    assert!(model.share_image(&key)?.is_none());
+    assert_eq!(
+        model
+            .durable
+            .query_row("SELECT count(*) FROM attachments", [], |r| r
+                .get::<_, i64>(0))?,
+        0
+    );
+
+    let room = enter(&mut model, "live images", false)?;
+    let wire = sent(model.action("send", data)?).pop().unwrap();
+    let Packet::Item(record) = serde_json::from_slice(&wire)? else {
+        unreachable!()
+    };
+    let key = BlobKey {
+        room: room.clone(),
+        post: record.id(&room),
+        image: Image::from_bytes(bytes)?,
+    };
+    assert_eq!(model.share_image(&key)?.as_deref(), Some(bytes));
+    assert_eq!(
+        model
+            .durable
+            .query_row("SELECT count(*) FROM attachments", [], |r| r
+                .get::<_, i64>(0))?,
+        0
+    );
+    assert_eq!(
+        model
+            .volatile
+            .query_row("SELECT count(*) FROM attachments", [], |r| r
+                .get::<_, i64>(0))?,
+        1
+    );
+    model.action("leave", Value::Null)?;
+    assert!(model.share_image(&key)?.is_none());
+    drop(model);
+    let model = public_model(dir.path())?;
+    assert!(model.share_image(&key)?.is_none());
+    Ok(())
+}
+
+#[test]
 fn invite_requires_a_connected_relay_and_the_current_subscription() -> Result<()> {
     let dir = tempdir()?;
     let mut m = public_model(dir.path())?;
@@ -139,6 +231,8 @@ async fn transport_failure_invalidates_even_an_already_issued_invite() -> Result
         jobs,
         commands,
         net_events,
+        mpsc::channel(1).1,
+        mpsc::channel(1).0,
     )
     .await;
     let state = response.await??;

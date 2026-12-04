@@ -5,9 +5,10 @@ use ed25519_dalek::SigningKey;
 use js_sys::{Array, Uint8Array};
 use wasm_bindgen::prelude::*;
 
+use crate::blob::BlobKey;
 use crate::history::History;
 use crate::moderation::{LONG_LIMIT, LONG_MS, Rules, SHORT_LIMIT, SHORT_MS, buckets};
-use crate::protocol::{Record, SKEW, WEEK, is_hex};
+use crate::protocol::{MAX_BLOB_CACHE_BYTES, POSTS, Record, SKEW, WEEK, is_hex};
 
 type Position = (i64, String);
 
@@ -184,7 +185,32 @@ extern "C" {
         dead: bool,
         now: f64,
         limits: &[u32],
+        data: Option<Uint8Array>,
+        cap: u32,
     ) -> Result<Outcome, JsValue>;
+    #[wasm_bindgen(catch, js_name = getBlob)]
+    async fn get_blob(
+        scope: &str,
+        room: &str,
+        id: &str,
+        now: f64,
+        sharing: bool,
+        posts: u32,
+        skew: f64,
+    ) -> Result<Array, JsValue>;
+    #[wasm_bindgen(catch, js_name = cacheBlob)]
+    async fn cache_blob_js(
+        scope: &str,
+        room: &str,
+        id: &str,
+        wire: &str,
+        now: f64,
+        skew: f64,
+        data: Uint8Array,
+        cap: u32,
+    ) -> Result<bool, JsValue>;
+    #[wasm_bindgen(catch, js_name = expireBlobs)]
+    async fn expire_blobs_js(now: f64) -> Result<(), JsValue>;
 }
 
 pub(crate) fn storage_error(error: JsValue) -> anyhow::Error {
@@ -385,7 +411,22 @@ pub async fn load(room: &str, now: i64) -> Result<Stored> {
 }
 
 // The caller has already verified the peer's signature or signed this record locally.
-pub async fn put(scope: &str, room: &str, record: &Record, now: i64) -> Result<Merge> {
+pub async fn put(
+    scope: &str,
+    room: &str,
+    record: &Record,
+    now: i64,
+    bytes: Option<&[u8]>,
+) -> Result<Merge> {
+    if let Some(bytes) = bytes {
+        ensure!(
+            record
+                .rich_data()
+                .and_then(|r| r.image.as_ref())
+                .is_some_and(|image| image.matches(bytes)),
+            "Invalid attachment"
+        );
+    }
     let id = record.id(room);
     let outcome = put_record(
         scope,
@@ -402,6 +443,8 @@ pub async fn put(scope: &str, room: &str, record: &Record, now: i64) -> Result<M
             ROOM_MARKS as u32,
             PROFILE_MARKS as u32,
         ],
+        bytes.map(Uint8Array::from),
+        MAX_BLOB_CACHE_BYTES as u32,
     )
     .await
     .map_err(storage_error)?;
@@ -439,4 +482,61 @@ pub async fn put(scope: &str, room: &str, record: &Record, now: i64) -> Result<M
         },
         floor: floor(&outcome, now)?,
     })
+}
+
+pub async fn blob(scope: &str, key: &BlobKey, now: i64, sharing: bool) -> Result<Option<Vec<u8>>> {
+    let row = get_blob(
+        scope,
+        &key.room,
+        &key.post,
+        now as f64,
+        sharing,
+        POSTS as u32,
+        SKEW as f64,
+    )
+    .await
+    .map_err(storage_error)?;
+    let Some(wire) = row.get(0).as_string() else {
+        return Ok(None);
+    };
+    let record: Record = serde_json::from_str(&wire)?;
+    let oldest = now - if sharing { WEEK } else { 365 * (WEEK / 7) };
+    if !record.verified(&key.room, oldest, now)
+        || record.id(&key.room) != key.post
+        || record.rich_data().and_then(|r| r.image.as_ref()) != Some(&key.image)
+    {
+        return Ok(None);
+    }
+    let bytes = row.get(1).dyn_into::<Uint8Array>().map_err(storage_error)?;
+    if bytes.length() as usize != key.image.size {
+        return Ok(None);
+    }
+    let bytes = bytes.to_vec();
+    Ok(key.image.matches(&bytes).then_some(bytes))
+}
+
+pub async fn cache_blob(
+    scope: &str,
+    key: &BlobKey,
+    record: &Record,
+    bytes: &[u8],
+    now: i64,
+) -> Result<bool> {
+    ensure!(key.image.matches(bytes), "Invalid attachment");
+    cache_blob_js(
+        scope,
+        &key.room,
+        &key.post,
+        &serde_json::to_string(record)?,
+        now as f64,
+        SKEW as f64,
+        Uint8Array::from(bytes),
+        MAX_BLOB_CACHE_BYTES as u32,
+    )
+    .await
+    .map_err(storage_error)
+}
+
+pub async fn expire_blobs(now: i64) -> Result<()> {
+    expire_blobs_js(now as f64).await.map_err(storage_error)
 }

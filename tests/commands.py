@@ -1,4 +1,5 @@
 """Exercise the CLI with two real loopback iroh peers, no public announcements."""
+import base64
 import json
 import os
 from pathlib import Path
@@ -46,7 +47,7 @@ def run(binary, root):
 
         def invoke(*command, check=True):
             return subprocess.run([*args, *command], env=env, capture_output=True, text=True,
-                                  encoding='utf-8', timeout=35, check=check)
+                                  encoding='utf-8', timeout=130, check=check)
 
         def result(*command):
             return json.loads(invoke(*command, '--json').stdout)
@@ -188,6 +189,42 @@ def run(binary, root):
         until(lambda: any(m['text'] == 'explicitly sent while muted' for m in editor()['messages']),
               'explicit send to muted room')
 
+        source = root / 'upload.gif'
+        output = root / 'download.gif'
+        gif = base64.b64decode('R0lGODlhAQABAIAAAP///wAAACH5BAEAAAAALAAAAAABAAEAAAICRAEAOw==')
+        # A valid large GIF comment, beyond the old inline attachment limit.
+        gif = gif[:-1] + b'\x21\xfe' + (b'\xff' + b'x' * 255) * 1024 + b'\x00\x3b'
+        source.write_bytes(gif)
+        assert result('send', alias, 'image reply', '--reply-to', remote['id'],
+                      '--mention', sender, '--image', str(source))['status'] == 'queued_locally'
+        attached = until(lambda: next((m for m in editor()['messages'] if m['text'] == 'image reply'), None),
+                         'CLI image and reply delivered')
+        assert attached['mentioned'] and attached['rich'] == {
+            'reply_to': remote['id'], 'mentions': [sender],
+            'image': {'mime': 'image/gif', 'size': len(gif), 'hash': attached['rich']['image']['hash']},
+        }
+        assert len(attached['rich']['image']['hash']) == 64
+        assert all(c in '0123456789abcdef' for c in attached['rich']['image']['hash'])
+        invoke('image', alias, attached['id'], '--out', str(output))
+        assert output.read_bytes() == gif
+        output.write_bytes(b'keep this')
+        assert invoke('image', alias, attached['id'], '--out', str(output), check=False).returncode
+        assert output.read_bytes() == b'keep this'
+        editor('send', {'text': 'remote image', 'rich': {'image': {
+            'mime': 'image/gif', 'data': base64.b64encode(gif).decode('ascii'),
+        }}})
+        remote_image = until(lambda: next((m for m in result('read', alias)['messages']
+                                          if m['text'] == 'remote image'), None), 'remote image descriptor')
+        assert remote_image['rich']['image'] == attached['rich']['image']
+        remote_output = root / 'remote.gif'
+        invoke('image', alias, remote_image['id'], '--out', str(remote_output))
+        assert remote_output.read_bytes() == gif
+        assert result('send', alias, '--repost-of', attached['id'])['status'] == 'queued_locally'
+        repost = until(lambda: next((m for m in editor()['messages'] if
+                                      m.get('rich', {}).get('repost_of') == attached['id']), None),
+                       'CLI repost without duplicate body')
+        assert repost['text'] == ''
+
         editor('rename', {'id': room_id, 'name': 'renamed by owner'})
         until(lambda: listed(hidden=True)['name'] == 'renamed by owner', 'signed rename while muted')
         assert result('read', '#renamed by owner')['room']['id'] == room_id
@@ -199,7 +236,8 @@ def run(binary, root):
         ended(lines, forbidden='posted after room block')
         assert not listed() and listed(hidden=True)['visibility'] == 'blocked'
         for command in [('read', room_id), ('send', alias, 'must not be sent'),
-                        ('watch', '#renamed by owner', '--jsonl')]:
+                        ('watch', '#renamed by owner', '--jsonl'),
+                        ('image', alias, attached['id'], '--out', str(root / 'blocked.gif'))]:
             denied = invoke(*command, check=False)
             assert denied.returncode and 'blocked' in denied.stderr.lower()
             assert not denied.stdout

@@ -1,6 +1,7 @@
 //! Shared room identities, signed records, and gossip payloads.
 
 use anyhow::{Result, ensure};
+use base64::{Engine, engine::general_purpose::STANDARD};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use icu_properties::props::{DefaultIgnorableCodePoint, GeneralCategory};
 use icu_properties::{CodePointMapData, CodePointSetData};
@@ -10,6 +11,9 @@ pub(crate) const WEEK: i64 = 7 * 24 * 60 * 60 * 1000;
 pub(crate) const SKEW: i64 = 60_000;
 pub(crate) const POSTS: usize = 200;
 pub(crate) const FRAME: usize = 3600;
+pub(crate) const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+pub(crate) const MAX_BLOB_CACHE_BYTES: usize = 256 * 1024 * 1024;
+pub(crate) const MAX_LIVE_BLOB_BYTES: usize = 64 * 1024 * 1024;
 pub(crate) const PAGE: usize = 20;
 pub(crate) const ROOM_TRAILER: usize = 16;
 pub(crate) const MAX_ROOM_FRAME: usize = 4096;
@@ -38,6 +42,8 @@ pub(crate) enum Validation {
     Immutable,
     NoticeLength,
     Unsigned,
+    Rich,
+    Image,
 }
 
 impl Validation {
@@ -84,6 +90,14 @@ impl Validation {
             Self::Unsigned => (
                 "Invalid signed room metadata for this veranda.",
                 "この縁側の署名済み部屋情報ではありません",
+            ),
+            Self::Rich => (
+                "Invalid message references or mentions.",
+                "返信・リポスト・メンションの指定が不正です。",
+            ),
+            Self::Image => (
+                "Use a PNG, JPEG, GIF or WebP image up to 10 MiB and 4096 pixels per side.",
+                "10 MiB以下、各辺4096ピクセル以下のPNG・JPEG・GIF・WebP画像を指定してください。",
             ),
         };
         if japanese { ja } else { en }
@@ -387,6 +401,255 @@ struct Trip {
     signature: String,
 }
 
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct Rich {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repost_of: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub mentions: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image: Option<Image>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Image {
+    pub mime: String,
+    pub hash: String,
+    pub size: usize,
+}
+
+impl Image {
+    pub(crate) fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        let mime = image_mime(bytes).ok_or(Validation::Image)?;
+        Ok(Self {
+            mime: mime.into(),
+            hash: blake3::hash(bytes).to_hex().to_string(),
+            size: bytes.len(),
+        })
+    }
+
+    pub(crate) fn valid(&self) -> bool {
+        matches!(
+            self.mime.as_str(),
+            "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+        ) && (1..=MAX_IMAGE_BYTES).contains(&self.size)
+            && is_hex(&self.hash, 64)
+    }
+
+    pub(crate) fn matches(&self, bytes: &[u8]) -> bool {
+        self.size == bytes.len()
+            && self.valid()
+            && image_mime(bytes) == Some(self.mime.as_str())
+            && blake3::hash(bytes).to_hex().as_str() == self.hash
+    }
+}
+
+// The base64 body exists only at the local client boundary, never in gossip or history metadata.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct UploadImage {
+    pub mime: String,
+    pub data: String,
+}
+
+impl UploadImage {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        let mime = image_mime(bytes).ok_or(Validation::Image)?;
+        Ok(Self {
+            mime: mime.into(),
+            data: STANDARD.encode(bytes),
+        })
+    }
+
+    pub(crate) fn bytes(&self) -> Result<Vec<u8>> {
+        ensure!(
+            self.data.len() <= MAX_IMAGE_BYTES.div_ceil(3) * 4,
+            Validation::Image
+        );
+        let bytes = STANDARD.decode(&self.data).map_err(|_| Validation::Image)?;
+        ensure!(
+            image_mime(&bytes) == Some(self.mime.as_str()),
+            Validation::Image
+        );
+        Ok(bytes)
+    }
+
+    pub(crate) fn from_verified(image: &Image, bytes: &[u8]) -> Self {
+        Self {
+            mime: image.mime.clone(),
+            data: STANDARD.encode(bytes),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct RichInput {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repost_of: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub mentions: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image: Option<UploadImage>,
+}
+
+impl RichInput {
+    pub(crate) fn decode(self) -> Result<(Rich, Option<Vec<u8>>)> {
+        let (image, bytes) = match self.image {
+            Some(upload) => {
+                let bytes = upload.bytes()?;
+                (Some(Image::from_bytes(&bytes)?), Some(bytes))
+            }
+            None => (None, None),
+        };
+        let rich = Rich {
+            reply_to: self.reply_to,
+            repost_of: self.repost_of,
+            mentions: self.mentions,
+            image,
+        };
+        rich.validate()?;
+        Ok((rich, bytes))
+    }
+}
+
+fn image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() > MAX_IMAGE_BYTES {
+        return None;
+    }
+    let (mime, width, height) =
+        if bytes.starts_with(b"\x89PNG\r\n\x1a\n") && bytes.get(8..16) == Some(b"\0\0\0\rIHDR") {
+            (
+                "image/png",
+                u32::from_be_bytes(bytes.get(16..20)?.try_into().ok()?),
+                u32::from_be_bytes(bytes.get(20..24)?.try_into().ok()?),
+            )
+        } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+            (
+                "image/gif",
+                u16::from_le_bytes(bytes.get(6..8)?.try_into().ok()?) as u32,
+                u16::from_le_bytes(bytes.get(8..10)?.try_into().ok()?) as u32,
+            )
+        } else if bytes.starts_with(b"\xff\xd8") {
+            let (width, height) = jpeg_dimensions(bytes)?;
+            ("image/jpeg", width, height)
+        } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+            let (width, height) = webp_dimensions(bytes)?;
+            ("image/webp", width, height)
+        } else {
+            return None;
+        };
+    (width > 0 && height > 0 && width <= 4096 && height <= 4096).then_some(mime)
+}
+
+fn jpeg_dimensions(mut bytes: &[u8]) -> Option<(u32, u32)> {
+    bytes = bytes.get(2..)?;
+    while bytes.first() == Some(&0xff) {
+        let marker = bytes.iter().position(|&b| b != 0xff)?;
+        let kind = bytes[marker];
+        bytes = &bytes[marker + 1..];
+        if matches!(kind, 0xd9 | 0xda) {
+            return None;
+        }
+        let length = u16::from_be_bytes(bytes.get(..2)?.try_into().ok()?) as usize;
+        if length < 2 {
+            return None;
+        }
+        let segment = bytes.get(..length)?;
+        if matches!(kind, 0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf) {
+            let height = u16::from_be_bytes(segment.get(3..5)?.try_into().ok()?) as u32;
+            let width = u16::from_be_bytes(segment.get(5..7)?.try_into().ok()?) as u32;
+            return Some((width, height));
+        }
+        bytes = &bytes[length..];
+    }
+    None
+}
+
+fn webp_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    let data = bytes.get(20..)?;
+    match bytes.get(12..16)? {
+        b"VP8X" => {
+            let dim = |b: &[u8]| u32::from_le_bytes([b[0], b[1], b[2], 0]) + 1;
+            Some((dim(data.get(4..7)?), dim(data.get(7..10)?)))
+        }
+        b"VP8L" if data.first() == Some(&0x2f) => {
+            let bits = u32::from_le_bytes(data.get(1..5)?.try_into().ok()?);
+            Some(((bits & 0x3fff) + 1, ((bits >> 14) & 0x3fff) + 1))
+        }
+        b"VP8 " if data.get(3..6) == Some(b"\x9d\x01\x2a") => {
+            let dim = |b: &[u8]| u16::from_le_bytes([b[0], b[1]]) as u32 & 0x3fff;
+            Some((dim(data.get(6..8)?), dim(data.get(8..10)?)))
+        }
+        _ => None,
+    }
+}
+
+impl Rich {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.reply_to.is_none()
+            && self.repost_of.is_none()
+            && self.mentions.is_empty()
+            && self.image.is_none()
+    }
+
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            !(self.reply_to.is_some() && self.repost_of.is_some())
+                && self.reply_to.as_ref().is_none_or(|id| is_hex(id, 64))
+                && self.repost_of.as_ref().is_none_or(|id| is_hex(id, 64))
+                && self.mentions.len() <= 8
+                && self
+                    .mentions
+                    .iter()
+                    .enumerate()
+                    .all(|(i, key)| is_hex(key, 64) && !self.mentions[..i].contains(key)),
+            Validation::Rich
+        );
+        ensure!(
+            self.image.as_ref().is_none_or(Image::valid),
+            Validation::Image
+        );
+        Ok(())
+    }
+
+    fn bind(&self, plain: blake3::Hash) -> blake3::Hash {
+        if self.is_empty() {
+            return plain;
+        }
+        let mut mentions = blake3::Hasher::new_derive_key("engawa/v1/mentions");
+        for key in &self.mentions {
+            mentions.update(key.as_bytes());
+        }
+        let (mime, hash, size) = self.image.as_ref().map_or(("", "", 0), |i| {
+            (i.mime.as_str(), i.hash.as_str(), i.size as u64)
+        });
+        digest(
+            "engawa/v1/rich-post",
+            &[
+                plain.as_bytes(),
+                self.reply_to.as_deref().unwrap_or("").as_bytes(),
+                self.repost_of.as_deref().unwrap_or("").as_bytes(),
+                mentions.finalize().as_bytes(),
+                mime.as_bytes(),
+                hash.as_bytes(),
+                &size.to_be_bytes(),
+            ],
+        )
+    }
+
+    pub(crate) fn view(&self) -> serde_json::Value {
+        serde_json::json!(self)
+    }
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Body {
@@ -395,6 +658,8 @@ pub(crate) enum Body {
         text: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         identity: Option<Identity>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rich: Option<Box<Rich>>,
     },
     Withdrawal {
         signature: String,
@@ -444,8 +709,8 @@ fn verify_signature(key: &str, sig: &str, data: blake3::Hash) -> bool {
         })
 }
 
-fn valid_text(text: &str) -> bool {
-    !text.trim().is_empty()
+fn valid_text(text: &str, rich: &Rich) -> bool {
+    (!text.trim().is_empty() || rich.image.is_some() || rich.repost_of.is_some())
         && text.len() <= 1024
         && !text
             .chars()
@@ -501,7 +766,7 @@ impl Record {
     }
 
     pub(crate) fn new(key: &SigningKey, room: &str, stamp: i64, text: &str) -> Result<Self> {
-        Self::post(key, room, stamp, text, None)
+        Self::rich(key, room, stamp, text, None, Rich::default())
     }
 
     pub(crate) fn named(
@@ -512,26 +777,30 @@ impl Record {
         name: &str,
         trip: Option<&SigningKey>,
     ) -> Result<Self> {
-        ensure!(valid_handle(name), Validation::Handle);
-        Self::post(key, room, stamp, text, Some((name, trip)))
+        Self::rich(key, room, stamp, text, Some((name, trip)), Rich::default())
     }
 
-    fn post(
+    pub(crate) fn rich(
         key: &SigningKey,
         room: &str,
         stamp: i64,
         text: &str,
         identity: Option<(&str, Option<&SigningKey>)>,
+        rich: Rich,
     ) -> Result<Self> {
-        ensure!(valid_text(text), Validation::Text);
+        rich.validate()?;
+        ensure!(valid_text(text, &rich), Validation::Text);
         let mut nonce = [0u8; 16];
         getrandom::fill(&mut nonce)?;
         let nonce = hex::encode(nonce);
         let author = hex::encode(key.verifying_key().to_bytes());
         let (message, identity) = if let Some((name, trip)) = identity {
+            ensure!(valid_handle(name), Validation::Handle);
             let trip_key =
                 trip.map_or_else(String::new, |k| hex::encode(k.verifying_key().to_bytes()));
-            let post = Self::named_digest(room, stamp, &nonce, text, &author, name, &trip_key);
+            let post = rich.bind(Self::named_digest(
+                room, stamp, &nonce, text, &author, name, &trip_key,
+            ));
             let trip = trip.map(|k| Trip {
                 key: trip_key,
                 signature: hex::encode(k.sign(Self::trip_proof(post).as_bytes()).to_bytes()),
@@ -548,7 +817,10 @@ impl Record {
                 }),
             )
         } else {
-            (Self::post_digest(room, stamp, &nonce, text), None)
+            (
+                rich.bind(Self::post_digest(room, stamp, &nonce, text)),
+                None,
+            )
         };
         Ok(Self {
             author,
@@ -558,8 +830,16 @@ impl Record {
                 nonce,
                 text: text.into(),
                 identity,
+                rich: (!rich.is_empty()).then(|| Box::new(rich)),
             },
         })
+    }
+
+    pub(crate) fn rich_data(&self) -> Option<&Rich> {
+        match &self.body {
+            Body::Message { rich, .. } => rich.as_deref(),
+            _ => None,
+        }
     }
 
     pub(crate) fn display_author(&self) -> Option<String> {
@@ -622,13 +902,22 @@ impl Record {
                 nonce,
                 text,
                 identity,
-            } if valid_text(text) && is_hex(nonce, 32) => {
+                rich,
+            } if is_hex(nonce, 32) => {
+                let empty = Rich::default();
+                if rich.as_ref().is_some_and(|r| r.is_empty()) {
+                    return false;
+                }
+                let rich = rich.as_deref().unwrap_or(&empty);
+                if !valid_text(text, rich) || rich.validate().is_err() {
+                    return false;
+                }
                 let data = if let Some(identity) = identity {
                     if !valid_handle(&identity.name) {
                         return false;
                     }
                     let trip_key = identity.trip.as_ref().map_or("", |trip| trip.key.as_str());
-                    let post = Self::named_digest(
+                    let post = rich.bind(Self::named_digest(
                         room,
                         self.stamp,
                         nonce,
@@ -636,7 +925,7 @@ impl Record {
                         &self.author,
                         &identity.name,
                         trip_key,
-                    );
+                    ));
                     let signature = if let Some(trip) = &identity.trip {
                         if !verify_signature(&trip.key, &trip.signature, Self::trip_proof(post)) {
                             return false;
@@ -647,7 +936,7 @@ impl Record {
                     };
                     Self::named_reference(post, signature)
                 } else {
-                    Self::post_digest(room, self.stamp, nonce, text)
+                    rich.bind(Self::post_digest(room, self.stamp, nonce, text))
                 };
                 (&self.reference, data)
             }
@@ -682,6 +971,106 @@ impl Packet {
 mod tests {
     use super::*;
     use serde_json::{Value, json};
+
+    #[test]
+    fn rich_references_and_mentions_are_signed_with_the_post() -> Result<()> {
+        let key = SigningKey::from_bytes(&[1; 32]);
+        let trip = SigningKey::from_bytes(&[2; 32]);
+        let rich = Rich {
+            reply_to: Some("aa".repeat(32)),
+            mentions: vec!["bb".repeat(32)],
+            ..Rich::default()
+        };
+        for identity in [None, Some(("ゆき", Some(&trip)))] {
+            let record = Record::rich(&key, "room", 10, "reply", identity, rich.clone())?;
+            assert!(record.verified("room", 0, 10));
+            assert!(!record.verified("other", 0, 10));
+            let mut wire = serde_json::to_value(&record)?;
+            wire["body"]["message"]["rich"]["reply_to"] = json!("cc".repeat(32));
+            let forged: Record = serde_json::from_value(wire)?;
+            assert!(!forged.verified("room", 0, 10));
+            let mut withdrawn = record;
+            let id = withdrawn.id("room");
+            withdrawn.erase(&key, "room")?;
+            assert_eq!(withdrawn.id("room"), id);
+            assert!(withdrawn.rich_data().is_none());
+            assert!(withdrawn.verified("room", 0, 10));
+        }
+        let mut invalid = rich;
+        invalid.mentions.push("bb".repeat(32));
+        assert!(Record::rich(&key, "room", 10, "reply", None, invalid).is_err());
+        let repost = Rich {
+            repost_of: Some("aa".repeat(32)),
+            ..Rich::default()
+        };
+        assert!(Record::rich(&key, "room", 10, "", None, repost)?.verified("room", 0, 10));
+        assert!(Record::new(&key, "room", 10, "").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn attachment_descriptor_is_signed_and_gossip_never_contains_image_bytes() -> Result<()> {
+        let key = SigningKey::from_bytes(&[1; 32]);
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jP1sAAAAASUVORK5CYII=";
+        let upload = UploadImage {
+            mime: "image/png".into(),
+            data: png.into(),
+        };
+        let (rich, bytes) = RichInput {
+            image: Some(upload),
+            ..RichInput::default()
+        }
+        .decode()?;
+        let bytes = bytes.unwrap();
+        let image = rich.image.as_ref().unwrap().clone();
+        assert!(image.matches(&bytes));
+        let record = Record::rich(&key, "room", 10, "", None, rich)?;
+        assert!(record.verified("room", 0, 10));
+        assert_eq!(record.rich_data().unwrap().view(), json!({"image":image}));
+        let mut wire = serde_json::to_value(&record)?;
+        wire["body"]["message"]["rich"]["image"]["hash"] = json!("aa".repeat(32));
+        let forged: Record = serde_json::from_value(wire)?;
+        assert!(!forged.verified("room", 0, 10));
+        let mut altered = bytes;
+        altered.push(0);
+        assert!(!image.matches(&altered));
+        assert!(Packet::Item(record).encode()?.len() < FRAME);
+        altered[16..20].copy_from_slice(&4097u32.to_be_bytes());
+        assert!(Image::from_bytes(&altered).is_err());
+        assert!(
+            UploadImage {
+                mime: "image/svg+xml".into(),
+                data: png.into()
+            }
+            .bytes()
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ten_mebibyte_attachment_is_bounded_but_fits_normal_gossip_frame() -> Result<()> {
+        let mut data = STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jP1sAAAAASUVORK5CYII=")?;
+        data.resize(MAX_IMAGE_BYTES, 0);
+        let attachment = Image::from_bytes(&data)?;
+        assert_eq!(attachment.size, MAX_IMAGE_BYTES);
+        assert!(attachment.matches(&data));
+        let record = Record::rich(
+            &SigningKey::from_bytes(&[1; 32]),
+            "room",
+            10,
+            "",
+            None,
+            Rich {
+                image: Some(attachment),
+                ..Rich::default()
+            },
+        )?;
+        assert!(Packet::Item(record).encode()?.len() < FRAME);
+        data.push(0);
+        assert!(Image::from_bytes(&data).is_err());
+        Ok(())
+    }
 
     #[test]
     fn handle_validation_bounds_bytes_and_reserves_trip_display() {
@@ -924,6 +1313,7 @@ mod tests {
             nonce,
             text,
             identity: Some(identity),
+            ..
         } = &mut record.body
         else {
             unreachable!()

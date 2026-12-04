@@ -1,3 +1,5 @@
+#[path = "../../src/blob.rs"]
+mod blob;
 mod directory;
 #[path = "../../src/history.rs"]
 mod history;
@@ -244,6 +246,7 @@ enum Action {
         text: String,
         handle: Option<String>,
         trip: bool,
+        rich: protocol::RichInput,
     },
     Retract(String),
     Enter(TopicId),
@@ -256,7 +259,10 @@ enum Action {
     Leave,
 }
 
-struct Command(Action, oneshot::Sender<Result<()>>);
+enum Command {
+    Action(Action, oneshot::Sender<Result<()>>),
+    Image(String, oneshot::Sender<Result<String>>),
+}
 
 #[wasm_bindgen]
 pub struct Guest {
@@ -267,26 +273,55 @@ pub struct Guest {
 }
 
 impl Guest {
-    async fn command(&self, action: Action) -> Result<(), JsError> {
+    fn enqueue(&self, command: Command) -> Result<(), JsError> {
         if self.stop.is_cancelled() {
             return Err(js(tr("You have already left", "退出済みです")));
         }
+        self.commands.try_send(command).map_err(|e| match e {
+            mpsc::error::TrySendError::Closed(_) => js(tr("You have already left", "退出済みです")),
+            mpsc::error::TrySendError::Full(_) => js(tr(
+                "Sending. Please wait a moment.",
+                "送信中です。しばらくお待ちください",
+            )),
+        })
+    }
+
+    async fn command(&self, action: Action) -> Result<(), JsError> {
         let (ack, reply) = oneshot::channel();
-        self.commands
-            .try_send(Command(action, ack))
-            .map_err(|e| match e {
-                mpsc::error::TrySendError::Closed(_) => {
-                    js(tr("You have already left", "退出済みです"))
-                }
-                mpsc::error::TrySendError::Full(_) => js(tr(
-                    "Sending. Please wait a moment.",
-                    "送信中です。しばらくお待ちください",
-                )),
-            })?;
+        self.enqueue(Command::Action(action, ack))?;
         reply
             .await
             .map_err(|_| js(tr("Connection closed", "接続が終了しました")))?
             .map_err(app_error)
+    }
+
+    async fn send_post(
+        &self,
+        text: String,
+        handle: Option<String>,
+        trip: Option<bool>,
+        rich: protocol::RichInput,
+    ) -> Result<(), JsError> {
+        if text.len() > 1024 {
+            return Err(js(tr(
+                "Posts must be at most 1,024 bytes",
+                "本文は1024バイト以内で入力してください",
+            )));
+        }
+        let trip = trip.unwrap_or(false);
+        if handle.as_deref().is_some_and(|name| !valid_handle(name)) || (trip && handle.is_none()) {
+            return Err(js(tr(
+                "Enter a valid posting name",
+                "有効な投稿名を指定してください",
+            )));
+        }
+        self.command(Action::Send {
+            text,
+            handle,
+            trip,
+            rich,
+        })
+        .await
     }
 }
 
@@ -320,20 +355,34 @@ impl Guest {
         handle: Option<String>,
         trip: Option<bool>,
     ) -> Result<(), JsError> {
-        if text.len() > 1024 {
-            return Err(js(tr(
-                "Posts must be at most 1,024 bytes",
-                "本文は1024バイト以内で入力してください",
-            )));
+        self.send_post(text, handle, trip, protocol::RichInput::default())
+            .await
+    }
+
+    pub async fn send_rich(
+        &self,
+        text: String,
+        handle: Option<String>,
+        trip: Option<bool>,
+        rich_json: &str,
+    ) -> Result<(), JsError> {
+        if rich_json.len() > protocol::MAX_IMAGE_BYTES.div_ceil(3) * 4 + protocol::FRAME {
+            return Err(js(tr("The post is too large.", "投稿が大きすぎます")));
         }
-        let trip = trip.unwrap_or(false);
-        if handle.as_deref().is_some_and(|name| !valid_handle(name)) || (trip && handle.is_none()) {
-            return Err(js(tr(
-                "Enter a valid posting name",
-                "有効な投稿名を指定してください",
-            )));
+        let rich = serde_json::from_str(rich_json).map_err(js)?;
+        self.send_post(text, handle, trip, rich).await
+    }
+
+    pub async fn image(&self, id: String) -> Result<String, JsError> {
+        if !is_hex(&id, 64) {
+            return Err(js(tr("Invalid post ID", "不正な発言IDです")));
         }
-        self.command(Action::Send { text, handle, trip }).await
+        let (ack, reply) = oneshot::channel();
+        self.enqueue(Command::Image(id, ack))?;
+        reply
+            .await
+            .map_err(|_| js(tr("Connection closed", "接続が終了しました")))?
+            .map_err(app_error)
     }
 
     pub async fn set_portable_trip(

@@ -5,7 +5,16 @@ use crate::cli_peer::{ModerateAction, Operation, Reply, RoomPrefAction, WatchEve
 
 impl View {
     pub(super) fn peer_json(&self) -> Value {
-        json!({"id":self.id,"stamp":self.stamp,"author":self.author,"sender_key":self.sender_key,"text":self.text,"mine":self.mine})
+        let mut value = json!({"id":self.id,"stamp":self.stamp,"author":self.author,"sender_key":self.sender_key,"text":self.text,"mine":self.mine});
+        self.add_rich_json(&mut value);
+        value
+    }
+
+    pub(super) fn add_rich_json(&self, value: &mut Value) {
+        value["mentioned"] = self.mentioned.into();
+        if let Some(rich) = &self.rich {
+            value["rich"] = rich.clone();
+        }
     }
 }
 
@@ -50,6 +59,38 @@ impl Model {
         listed.context("room not known to this peer; check `rooms --json` or `rooms --hidden --json` and retry")
     }
 
+    fn select_peer_room(
+        &mut self,
+        room: Room,
+        pending: &mut VecDeque<Cmd>,
+        time: i64,
+    ) -> Result<()> {
+        self.ensure_room_allowed(&room.id)?;
+        if self.joined.as_ref().is_none_or(|j| j.room.id != room.id) {
+            ensure!(
+                self.watchers
+                    .as_ref()
+                    .is_none_or(|watch| watch.messages.receiver_count() == 0),
+                "another room is being watched; stop that watch or use a separate --data-dir"
+            );
+            pending.extend(self.join(room, time)?);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn peer_image_request(
+        &mut self,
+        room: &str,
+        post: &str,
+        pending: &mut VecDeque<Cmd>,
+    ) -> Result<ImageRequest> {
+        if self.watchers.is_some() {
+            self.sync_policy()?;
+        }
+        self.select_peer_room(self.resolve(room)?, pending, now())?;
+        self.image(post)
+    }
+
     pub(crate) fn peer_command(
         &mut self,
         op: Operation,
@@ -72,6 +113,7 @@ impl Model {
                 room
             }
             Operation::Send { room, .. }
+            | Operation::Image { room, .. }
             | Operation::Watch { room }
             | Operation::Moderate { room, .. }
             | Operation::RoomPref { room, .. } => room,
@@ -97,23 +139,18 @@ impl Model {
             "This room is blocked locally. Use `room-pref ROOM show` to restore access.",
             "この部屋はローカルでブロックされています。`room-pref ROOM show` で解除してください。",
         );
-        self.ensure_room_allowed(&room.id)?;
-        if self.joined.as_ref().is_none_or(|j| j.room.id != room.id) {
-            ensure!(
-                self.watchers
-                    .as_ref()
-                    .is_none_or(|watch| watch.messages.receiver_count() == 0),
-                "another room is being watched; stop that watch or use a separate --data-dir"
-            );
-            // Join and any send enter the same FIFO during this single actor turn.
-            // Even an invalid send must not leave the model ahead of its transport.
-            pending.extend(self.join(room, time)?);
-        }
-        if let Operation::Send { text, .. } = op {
-            pending.extend(self.action("send", json!({"text":text}))?);
+        self.select_peer_room(room, pending, time)?;
+        if let Operation::Send { text, rich, .. } = op {
+            pending.extend(self.send_rich(&text, rich, time)?);
             return Ok(Reply::one(
                 json!({"room":self.joined.as_ref().context(blocked)?.room,"status":"queued_locally"}),
             ));
+        }
+        if let Operation::Image { id, .. } = op {
+            let ImageRequest::Ready(image) = self.image(&id)? else {
+                bail!("image not cached");
+            };
+            return Ok(Reply::one(serde_json::to_value(image)?));
         }
         self.sync_policy()?;
         if let Operation::Moderate { action, .. } = op {
@@ -229,6 +266,7 @@ mod tests {
                 Operation::Send {
                     room: id.clone(),
                     text: i.to_string(),
+                    rich: RichInput::default(),
                 },
                 &mut q,
             )?;
@@ -266,6 +304,7 @@ mod tests {
             Operation::Send {
                 room: "質問".into(),
                 text: "another room".into(),
+                rich: RichInput::default(),
             },
             &mut pending,
         )?;
@@ -305,6 +344,7 @@ mod tests {
             Operation::Send {
                 room: "質問".into(),
                 text: "local".into(),
+                rich: RichInput::default(),
             },
             &mut q,
         )?;

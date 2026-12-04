@@ -1,3 +1,4 @@
+mod blob;
 mod cli_peer;
 mod config;
 mod history;
@@ -132,11 +133,84 @@ enum RequestJob {
     },
 }
 
+// Base64 expansion plus bounded room/message metadata.
+const MAX_IMAGE_JSON: usize = protocol::MAX_IMAGE_BYTES.div_ceil(3) * 4 + 32 * 1024;
+
+enum ImageReply {
+    Editor(oneshot::Sender<Result<Value>>),
+    Peer(oneshot::Sender<Result<cli_peer::Reply>>),
+}
+
+impl ImageReply {
+    fn send(self, result: Result<Value>) {
+        match self {
+            Self::Editor(reply) => {
+                let _ = reply.send(result);
+            }
+            Self::Peer(reply) => {
+                let _ = reply.send(
+                    result
+                        .map(cli_peer::Reply::one)
+                        .map_err(|e| config::Language::En.localize(e)),
+                );
+            }
+        }
+    }
+
+    fn is_closed(&self) -> bool {
+        match self {
+            Self::Editor(reply) => reply.is_closed(),
+            Self::Peer(reply) => reply.is_closed(),
+        }
+    }
+}
+
+type ImageTransfer = (blob::BlobKey, ImageReply, Result<Vec<u8>>);
+
+fn queue_image(
+    request: Result<model::ImageRequest>,
+    reply: ImageReply,
+    online: bool,
+    fetches: &mpsc::Sender<network::Fetch>,
+    transfers: &mut tokio::task::JoinSet<ImageTransfer>,
+) {
+    match request {
+        Ok(model::ImageRequest::Ready(image)) => {
+            reply.send(serde_json::to_value(image).map_err(Into::into))
+        }
+        Ok(model::ImageRequest::Fetch(key)) if online && transfers.len() < 2 => {
+            let (send, receive) = oneshot::channel();
+            if fetches
+                .try_send(network::Fetch {
+                    key: key.clone(),
+                    reply: send,
+                })
+                .is_err()
+            {
+                reply.send(Err(anyhow::anyhow!("image transfer unavailable or busy")));
+                return;
+            }
+            transfers.spawn(async move {
+                let result = receive
+                    .await
+                    .context("image transfer stopped")
+                    .and_then(|result| result);
+                (key, reply, result)
+            });
+        }
+        Ok(model::ImageRequest::Fetch(_)) => {
+            reply.send(Err(anyhow::anyhow!("image transfer unavailable or busy")))
+        }
+        Err(error) => reply.send(Err(error)),
+    }
+}
+
 #[derive(Clone)]
 struct Api {
     language: config::Language,
     jobs: mpsc::Sender<RequestJob>,
     authorization: std::sync::Arc<str>,
+    image_slots: std::sync::Arc<tokio::sync::Semaphore>,
 }
 
 async fn auth(State(api): State<Api>, request: Request, next: Next) -> Response {
@@ -155,6 +229,22 @@ async fn auth(State(api): State<Api>, request: Request, next: Next) -> Response 
         )
             .into_response();
     }
+    // Bound the large body before the JSON extractor buffers it, without
+    // delaying state, room changes or moderation during downloads.
+    let _image_slot = if matches!(request.uri().path(), "/api/send" | "/api/image") {
+        match api.image_slots.try_acquire_owned() {
+            Ok(permit) => Some(permit),
+            Err(_) => {
+                return (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "Image transfer unavailable or busy",
+                )
+                    .into_response();
+            }
+        }
+    } else {
+        None
+    };
     next.run(request).await
 }
 
@@ -163,7 +253,7 @@ async fn no_store(request: Request, next: Next) -> Response {
     let headers = res.headers_mut();
     headers.insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
     headers.insert(header::REFERRER_POLICY, "no-referrer".parse().unwrap());
-    headers.insert(header::CONTENT_SECURITY_POLICY, "default-src 'none'; img-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'".parse().unwrap());
+    headers.insert(header::CONTENT_SECURITY_POLICY, "default-src 'none'; img-src 'self' blob:; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'".parse().unwrap());
     res
 }
 
@@ -242,6 +332,15 @@ async fn state(State(api): State<Api>) -> Result<Json<Value>, ApiError> {
     ask(api, "state".into(), Value::Null).await.map(Json)
 }
 
+async fn send(State(api): State<Api>, Json(data): Json<Value>) -> Result<StatusCode, ApiError> {
+    ask(api, "send".into(), data).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn image(State(api): State<Api>, Json(data): Json<Value>) -> Result<Json<Value>, ApiError> {
+    ask(api, "image".into(), data).await.map(Json)
+}
+
 async fn action(
     State(api): State<Api>,
     Path(op): Path<String>,
@@ -249,15 +348,7 @@ async fn action(
 ) -> Result<StatusCode, ApiError> {
     if !matches!(
         op.as_str(),
-        "rooms"
-            | "join"
-            | "leave"
-            | "send"
-            | "retract"
-            | "rename"
-            | "close"
-            | "moderate"
-            | "room-pref"
+        "rooms" | "join" | "leave" | "retract" | "rename" | "close" | "moderate" | "room-pref"
     ) {
         return Err((
             StatusCode::NOT_FOUND,
@@ -312,6 +403,8 @@ async fn worker(
     mut jobs: mpsc::Receiver<RequestJob>,
     commands: mpsc::Sender<network::Cmd>,
     mut events: mpsc::Receiver<network::Event>,
+    mut lookups: mpsc::Receiver<blob::Lookup>,
+    fetches: mpsc::Sender<network::Fetch>,
 ) {
     // Drain replies and incoming events even when a history burst fills both network channels.
     let mut pending = VecDeque::new();
@@ -323,6 +416,7 @@ async fn worker(
     pref_ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut online = true;
     let mut failure = None;
+    let mut transfers = tokio::task::JoinSet::<ImageTransfer>::new();
     loop {
         if model.take_pref_leave() && online {
             pending.push_back(network::Cmd::Leave);
@@ -331,6 +425,16 @@ async fn worker(
             dispatch.cancel_room(&id, &mut pending);
         }
         tokio::select! {
+            Some(blob::Lookup { key, reply }) = lookups.recv() => {
+                if !reply.is_closed() {
+                    let _ = reply.send(model.share_image(&key).ok().flatten());
+                }
+            }
+            Some(Ok((key, reply, result))) = transfers.join_next(), if !transfers.is_empty() => {
+                if !reply.is_closed() {
+                    reply.send(result.and_then(|bytes| model.finish_image(&key, &bytes)));
+                }
+            }
             _ = pref_ticks.tick() => {
                 if let Err(error) = model.sync_room_block() {
                     model.close_watches();
@@ -383,6 +487,20 @@ async fn worker(
                         continue;
                     }
                     RequestJob::Peer { op, reply } => {
+                        if let cli_peer::Operation::Image { room, id } = op {
+                            let active = online && !commands.is_closed();
+                            if active && pending.len() > 2048 {
+                                ImageReply::Peer(reply).send(Err(anyhow::anyhow!("network unavailable or busy")));
+                                continue;
+                            }
+                            let request = if active {
+                                model.peer_image_request(&room, &id, &mut pending)
+                            } else {
+                                model.peer_image_request(&room, &id, &mut VecDeque::new())
+                            };
+                            queue_image(request, ImageReply::Peer(reply), active, &fetches, &mut transfers);
+                            continue;
+                        }
                         let prefs = matches!(op, cli_peer::Operation::Rooms { .. } | cli_peer::Operation::RoomPref { .. });
                         let offline = !online || commands.is_closed();
                         let result = if offline && (prefs || matches!(op, cli_peer::Operation::Moderate { .. })) {
@@ -406,12 +524,15 @@ async fn worker(
                     if let Some(error) = failure { state["status"] = json!(error); }
                     state
                     })
-                } else if matches!(op.as_str(), "moderate" | "room-pref") || (!online && matches!(op.as_str(), "rename" | "close")) {
+                } else if op == "image" {
+                    queue_image(model.image_request(&data), ImageReply::Editor(reply), online && !commands.is_closed(), &fetches, &mut transfers);
+                    continue;
+                } else if matches!(op.as_str(), "moderate" | "room-pref") || ((!online || commands.is_closed()) && matches!(op.as_str(), "rename" | "close" | "join" | "leave")) {
                     model.action(&op, data).map(|batch| {
                         if online && !commands.is_closed() { pending.extend(batch); }
                         Value::Null
                     })
-                } else if !online || pending.len() > 2048 {
+                } else if !online || commands.is_closed() || pending.len() > 2048 {
                     Err(anyhow::anyhow!(model.language.text("Network unavailable or busy.", "ネットワークが利用できないか混雑しています。")))
                 } else {
                     model.action(&op, data).map(|batch| { pending.extend(batch); Value::Null })
@@ -538,15 +659,25 @@ async fn main() -> Result<()> {
     // Leave backpressure in the model's policy-checked FIFO, not in the transport.
     let (commands, cmd_rx) = mpsc::channel(1);
     let (events, event_rx) = mpsc::channel(64);
+    let (lookup, lookup_rx) = mpsc::channel(4);
+    let (fetches, fetch_rx) = mpsc::channel(2);
     let network_task = tokio::spawn(async move {
-        if let Err(e) = network::run(cmd_rx, events, scope, language).await {
+        if let Err(e) = network::run(cmd_rx, events, scope, language, lookup, fetch_rx).await {
             eprintln!(
                 "engawa: network unavailable: {:#}",
                 config::Language::En.localize(e)
             );
         }
     });
-    let model_task = tokio::spawn(worker(model, invite_base, requests, commands, event_rx));
+    let model_task = tokio::spawn(worker(
+        model,
+        invite_base,
+        requests,
+        commands,
+        event_rx,
+        lookup_rx,
+        fetches,
+    ));
     if let Some(session) = session {
         session.serve(jobs).await?;
         model_task.await?;
@@ -560,11 +691,23 @@ async fn main() -> Result<()> {
         language,
         jobs,
         authorization: format!("Bearer {token}").into(),
+        image_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(4)),
     };
     let dashboard = dashboard(language);
     let app = Router::new()
         .route("/api/state", get(state))
-        .route("/api/{op}", post(action))
+        .route(
+            "/api/{op}",
+            post(action).layer(DefaultBodyLimit::max(32 * 1024)),
+        )
+        .route(
+            "/api/image",
+            post(image).layer(DefaultBodyLimit::max(32 * 1024)),
+        )
+        .route(
+            "/api/send",
+            post(send).layer(DefaultBodyLimit::max(MAX_IMAGE_JSON)),
+        )
         .route_layer(middleware::from_fn_with_state(api.clone(), auth))
         .route("/", get(move || std::future::ready(dashboard.clone())))
         .route(
@@ -585,7 +728,6 @@ async fn main() -> Result<()> {
                 )
             }),
         )
-        .layer(DefaultBodyLimit::max(32 * 1024))
         .layer(middleware::from_fn(no_store))
         .with_state(api);
     let (stop_tx, mut stop_rx) = oneshot::channel();

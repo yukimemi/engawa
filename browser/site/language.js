@@ -68,6 +68,25 @@ const copy = {
   openFailed: ["Could not open the veranda.", "縁側を開けませんでした。"],
   withdraw: ["Withdraw", "取り消す"],
   mine: ["You", "自分"],
+  messageActions: ["Actions", "操作"],
+  reply: ["Reply", "返信"],
+  repost: ["Repost", "再投稿"],
+  mention: ["Mention", "メンション"],
+  replyTo: ["Reply to: {0}", "返信先：{0}"],
+  repostOf: ["Repost of: {0}", "再投稿元：{0}"],
+  mentions: ["Mentions: {0}", "メンション：{0}"],
+  mentionLimit: ["Up to 8 mentions per post.", "メンションは1件につき8人までです。"],
+  mentioned: ["Mentioned you", "あなたへのメンション"],
+  unavailablePost: ["Unavailable post", "参照できない発言"],
+  attachedImage: ["Attached image", "添付画像"],
+  showImage: ["Show image", "画像を表示"],
+  hideImage: ["Hide image", "画像を隠す"],
+  imageLimit: ["Choose a PNG, JPEG, GIF or WebP image up to 10 MiB and 4096 pixels per side.", "10 MiB以下、各辺4096ピクセル以下のPNG・JPEG・GIF・WebP画像を選んでください。"],
+  readingImage: ["Reading image…", "画像を読み込み中…"],
+  loadingImage: ["Loading image…", "画像を取得中…"],
+  imageUnavailable: ["Image unavailable. A peer holding it may be offline. Try again later.", "画像を取得できません。画像を保持する参加者がオフラインかもしれません。時間をおいて再試行してください。"],
+  imageReadError: ["Could not read image.", "画像を読み込めませんでした。"],
+  imageLoadError: ["Could not display image.", "画像を表示できませんでした。"],
   senderOptions: ["Sender options", "投稿者の操作"],
   postingKey: ["Room posting key", "この部屋の投稿鍵"],
   mute: ["Mute sender", "ミュートする"],
@@ -185,7 +204,7 @@ export function initializeLabels() {
     const en = node.textContent;
     label(node, new Message(lang => lang === 'ja' ? node.dataset.ja : en));
   }
-  for (const name of ['aria-label', 'placeholder']) {
+  for (const name of ['aria-label', 'placeholder', 'title']) {
     for (const node of document.querySelectorAll(`[data-ja-${name}]`)) {
       attributes.push([node, name, node.getAttribute(name), node.getAttribute(`data-ja-${name}`)]);
     }

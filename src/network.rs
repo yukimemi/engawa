@@ -27,12 +27,13 @@ use iroh_gossip::{
 };
 use tokio::{sync::mpsc, task::JoinSet, time};
 
+use crate::blob::{self, BlobHandler, BlobKey, Lookup};
 use crate::config::Language;
 use crate::lobby_wire::{
     HINT_TTL, InviteRelay, MAX_HINT_ROOMS, MAX_ROOM_PEERS, NoticeKind, REFRESH, open_notice,
     room_topic, signed_holding, signed_metadata, signed_notice,
 };
-use crate::protocol::{MAX_ROOM_FRAME, Room, public_relay};
+use crate::protocol::{FRAME, MAX_ROOM_FRAME, Room, public_relay};
 use crate::public_lobby;
 use crate::scope::Scope;
 use crate::sync_rooms::BACKGROUND_LIMIT;
@@ -56,6 +57,11 @@ pub enum Cmd {
     SyncRooms(Vec<(Room, bool)>),
     Update(Room),
     Metadata(Room),
+}
+
+pub(crate) struct Fetch {
+    pub key: BlobKey,
+    pub reply: tokio::sync::oneshot::Sender<Result<Vec<u8>>>,
 }
 
 #[derive(Debug)]
@@ -182,7 +188,7 @@ async fn send_room(
 ) -> Result<()> {
     if let Some(r) = room
         && !payload.is_empty()
-        && payload.len() <= MAX_ROOM_FRAME
+        && payload.len() <= FRAME
     {
         *seq += 1;
         let wire = scope.seal_room(r.topic, payload, me, *seq)?;
@@ -227,6 +233,8 @@ pub async fn run(
     events: mpsc::Sender<Event>,
     scope: Scope,
     language: Language,
+    lookup: mpsc::Sender<Lookup>,
+    mut fetches: mpsc::Receiver<Fetch>,
 ) -> Result<()> {
     let local = env::var_os("ENGAWA_PEER");
     let relay = env::var_os("ENGAWA_INVITE_RELAY");
@@ -278,6 +286,7 @@ pub async fn run(
         .spawn(endpoint.clone());
     let router = Router::builder(endpoint.clone())
         .accept(iroh_gossip::ALPN, gossip.clone())
+        .accept(blob::ALPN, BlobHandler::new(scope.clone(), me, lookup))
         .spawn();
     let lobby_id = scope.lobby_topic();
     let (lobby_tx, mut lobby_rx) = gossip
@@ -339,11 +348,38 @@ pub async fn run(
     let mut room_cursor = 0;
     let mut holding_cursor: Option<String> = None;
     let mut hints = Hints::default();
+    let mut transfers = JoinSet::new();
     let mut seq = 0u64;
     let mut refresh = time::interval_at(time::Instant::now() + REFRESH, REFRESH);
     refresh.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
+            Some(_) = transfers.join_next(), if !transfers.is_empty() => {}
+            Some(Fetch { key, mut reply }) = fetches.recv(), if transfers.len() < 2 => {
+                let Some(topic) = room_topic(&key.room) else {
+                    let _ = reply.send(Err(anyhow!("invalid room id")));
+                    continue;
+                };
+                let mut peers = Vec::new();
+                for peer in rooms.get(&key.room).into_iter().flat_map(|r| r.rx.neighbors())
+                    .chain(hints.peers(topic, unix_seconds()))
+                {
+                    if peer != me && !peers.contains(&peer) {
+                        peers.push(peer);
+                    }
+                    if peers.len() >= MAX_ROOM_PEERS { break; }
+                }
+                let endpoint = endpoint.clone();
+                let scope = scope.clone();
+                transfers.spawn(async move {
+                    tokio::select! {
+                        _ = reply.closed() => {}
+                        result = blob::fetch(&endpoint, &scope, &key, peers) => {
+                            let _ = reply.send(result);
+                        }
+                    }
+                });
+            }
             Some(change) = public_events.next(), if public => match change {
                 public_lobby::Event::Peer(id) => {
                     if !lobby_rx.neighbors().any(|peer| peer == id) {
@@ -601,6 +637,7 @@ pub async fn run(
             _ = events.closed() => break,
         }
     }
+    transfers.shutdown().await;
     drop((rooms, lobby_tx, lobby_rx, tracker));
     router.shutdown().await?;
     Ok(())

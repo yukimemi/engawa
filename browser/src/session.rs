@@ -2,7 +2,7 @@ use crate::tr;
 
 use std::{
     collections::{BTreeMap, VecDeque},
-    future::{pending, poll_fn},
+    future::{Future, pending, poll_fn},
     pin::Pin,
     task::Poll,
     time::Duration,
@@ -11,6 +11,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use ed25519_dalek::SigningKey;
 use futures_lite::{Stream, StreamExt};
+use futures_util::stream::FuturesUnordered;
 use iroh::{
     Endpoint, EndpointId, RelayMode, RelayUrl, SecretKey, Watcher,
     address_lookup::{
@@ -25,10 +26,11 @@ use iroh_gossip::{Event, Gossip, GossipReceiver, GossipSender, JoinOptions, Topi
 use js_sys::Function;
 use n0_future::time;
 use serde::Serialize;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::{
     Action, Command,
+    blob::{self, BlobHandler, BlobKey, Lookup},
     directory::{Directory, Rooms},
     history::LIVE_ROOMS,
     invite::{Bootstrap, Invite},
@@ -39,12 +41,12 @@ use crate::{
     management::Registry,
     notify, now,
     preferences::{Changes, Preferences, RoomView, blocked_message},
-    protocol::{FRAME, MAX_ROOM_FRAME, Packet, Record, Room},
+    protocol::{FRAME, MAX_ROOM_FRAME, Packet, Record, Room, UploadImage},
     public_lobby,
     scope::Scope,
     storage,
     sync_rooms::{BACKGROUND_LIMIT, Rotation},
-    transcript::{Incoming, Messages, Transcript},
+    transcript::{Incoming, LiveBlobs, Messages, Transcript},
 };
 
 struct Subscription {
@@ -112,9 +114,25 @@ impl Joined {
         record: Record,
         now: i64,
         outgoing: bool,
+        upload: Option<&[u8]>,
     ) -> Result<(bool, Option<Vec<u8>>)> {
-        let merged = storage::put(&self.scope, &self.transcript.room().id, &record, now).await
-            .map_err(|e| anyhow::anyhow!("{}: {e}", tr("Could not save history. Check site data permissions and free space", "履歴を保存できません。ブラウザーのサイトデータ設定と空き容量を確認してください")))?;
+        let merged = storage::put(
+            &self.scope,
+            &self.transcript.room().id,
+            &record,
+            now,
+            upload,
+        )
+        .await
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "{}: {e}",
+                tr(
+                    "Could not save history. Check site data permissions and free space",
+                    "履歴を保存できません。ブラウザーのサイトデータ設定と空き容量を確認してください"
+                )
+            )
+        })?;
         if let Some(reason) = merged.rejected {
             ensure!(!outgoing, reason.message());
             // A blocked replay does not erase a body that predated the block.
@@ -353,6 +371,8 @@ pub struct Session {
     discovery_available: Option<bool>,
     relay: Option<RelayUrl>,
     sequence: u64,
+    lookups: mpsc::Receiver<Lookup>,
+    live_blobs: LiveBlobs,
     scope: Scope,
     management: Registry,
     prefs: Preferences,
@@ -372,6 +392,32 @@ fn seconds() -> u64 {
 
 fn live_relay(statuses: &[RelayStatus]) -> Option<&RelayUrl> {
     statuses.iter().find(|r| r.is_connected()).map(|r| r.url())
+}
+
+pub(super) fn open_room_packet(scope: &Scope, topic: TopicId, wire: &[u8]) -> Option<Packet> {
+    let payload = scope.open_room(topic, wire)?;
+    if payload.len() > FRAME {
+        return None;
+    }
+    serde_json::from_slice(&payload).ok()
+}
+
+enum ImageStart {
+    Cached(String),
+    Fetch(BlobKey, Vec<EndpointId>),
+}
+
+type ImageReply = oneshot::Sender<Result<String>>;
+type ImageFetch = Pin<Box<dyn Future<Output = (BlobKey, ImageReply, Result<Vec<u8>>)>>>;
+
+fn image_json(key: &BlobKey, bytes: &[u8]) -> Result<String> {
+    Ok(serde_json::to_string(&UploadImage::from_verified(
+        &key.image, bytes,
+    ))?)
+}
+
+fn image_missing() -> &'static str {
+    tr("Image not found", "画像が見つかりません")
 }
 
 impl Session {
@@ -466,9 +512,11 @@ impl Session {
         let gossip = Gossip::builder()
             .max_message_size(MAX_ROOM_FRAME + 128)
             .spawn(ep.clone());
+        let (lookup, lookups) = mpsc::channel(4);
         *owner = Some(
             Router::builder(ep.clone())
                 .accept(iroh_gossip::ALPN, gossip.clone())
+                .accept(blob::ALPN, BlobHandler::new(scope.clone(), ep.id(), lookup))
                 .spawn(),
         );
         ep.online().await;
@@ -480,6 +528,8 @@ impl Session {
             discovery_available: None,
             relay: None,
             sequence: 0,
+            lookups,
+            live_blobs: LiveBlobs::default(),
             scope,
             management,
             prefs,
@@ -1282,6 +1332,7 @@ impl Session {
     async fn action(&mut self, action: Action, endpoint: &Endpoint) -> Result<bool> {
         self.refresh_prefs().await?;
         let t = now();
+        let mut upload = None;
         let packet = match action {
             Action::Enter(topic) => {
                 ensure!(
@@ -1460,18 +1511,25 @@ impl Session {
                 }
                 return Ok(false);
             }
-            Action::Send { text, handle, trip } => {
+            Action::Send {
+                text,
+                handle,
+                trip,
+                rich,
+            } => {
                 self.sync_active().await?;
                 let r = self.writable()?;
                 r.transcript.expire(t);
                 r.transcript.refresh_rules(&r.scope).await?;
+                let (rich, bytes) = rich.decode()?;
+                upload = bytes;
                 let key = if trip {
                     Some(storage::trip_key(&r.scope).await?)
                 } else {
                     None
                 };
                 r.transcript
-                    .post(&text, t, handle.as_deref(), key.as_ref())?
+                    .post_rich(&text, t, handle.as_deref(), key.as_ref(), rich)?
             }
             Action::Retract(id) => {
                 self.sync_active().await?;
@@ -1483,7 +1541,7 @@ impl Session {
             let Packet::Item(record) = packet else {
                 unreachable!()
             };
-            let (changed, wire) = r.commit(record, t, true).await?;
+            let (changed, wire) = r.commit(record, t, true, upload.as_deref()).await?;
             let cleared = self.notice.take().is_some();
             if let Some(wire) = wire
                 && self.broadcast(wire).await.is_err()
@@ -1492,6 +1550,26 @@ impl Session {
                 return Ok(true);
             }
             return Ok(changed || cleared);
+        }
+        if let Some(bytes) = upload {
+            let wire = packet.encode()?;
+            let Packet::Item(record) = packet else {
+                unreachable!()
+            };
+            let room = r.transcript.room().id.clone();
+            let post = record.id(&room);
+            let image = record
+                .rich_data()
+                .and_then(|r| r.image.clone())
+                .expect("decoded attachment");
+            let changed = r.transcript.apply(record);
+            ensure!(
+                r.transcript.attachment(&post) == Some(&image),
+                "Could not retain image post"
+            );
+            self.live_blobs.insert(BlobKey { room, post, image }, bytes);
+            self.broadcast(wire).await?;
+            return Ok(changed);
         }
         self.broadcast(packet.encode()?).await?;
         let Packet::Item(record) = packet else {
@@ -1515,6 +1593,115 @@ impl Session {
             return Ok(self.apply_metadata(topic) || changed);
         }
         Ok(changed)
+    }
+
+    async fn active_image(&mut self, id: &str) -> Result<BlobKey> {
+        self.sync_active().await?;
+        let r = self.room.as_mut().context(image_missing())?;
+        r.refresh_if_stale().await?;
+        r.transcript.expire(now());
+        let image = r.transcript.image(id).context(image_missing())?.clone();
+        Ok(BlobKey {
+            room: r.transcript.room().id.clone(),
+            post: id.into(),
+            image,
+        })
+    }
+
+    async fn start_image(&mut self, id: &str) -> Result<ImageStart> {
+        let key = self.active_image(id).await?;
+        let r = self.room.as_ref().expect("active image");
+        if r.transcript.retained() {
+            if let Some(bytes) = storage::blob(&r.scope, &key, now(), false).await? {
+                return Ok(ImageStart::Cached(image_json(&key, &bytes)?));
+            }
+        } else if let Some(bytes) = self.live_blobs.get(&key) {
+            return Ok(ImageStart::Cached(image_json(&key, bytes)?));
+        }
+        // Neighbors first, then the directory's room member and history-holder hints.
+        let mut candidates: Vec<_> = r.sub.rx.neighbors().collect();
+        candidates.extend(self.peers(r.sub.topic));
+        Ok(ImageStart::Fetch(key, candidates))
+    }
+
+    async fn finish_image(&mut self, key: BlobKey, bytes: Vec<u8>) -> Result<String> {
+        ensure!(self.active_image(&key.post).await? == key, image_missing());
+        let r = self.room.as_ref().expect("active image");
+        if r.transcript.retained() {
+            let record = r
+                .transcript
+                .visible_record(&key.post)
+                .context(image_missing())?;
+            ensure!(
+                storage::cache_blob(&r.scope, &key, record, &bytes, now()).await?,
+                image_missing()
+            );
+        }
+        let json = image_json(&key, &bytes)?;
+        if !r.transcript.retained() {
+            self.live_blobs.insert(key, bytes);
+        }
+        Ok(json)
+    }
+
+    async fn lookup_blob(&mut self, key: &BlobKey) -> Result<Option<Vec<u8>>> {
+        self.refresh_prefs().await?;
+        let Some(topic) = room_topic(&key.room) else {
+            return Ok(None);
+        };
+        if self.prefs.blocked(topic) {
+            return Ok(None);
+        }
+        let room = self
+            .known_room(topic)
+            .ok()
+            .or_else(|| self.management.entries.get(&topic).map(|entry| &entry.room))
+            .context("Unknown room")?
+            .clone();
+        if !self.scope.accepts(&room) {
+            return Ok(None);
+        }
+        if room.owner.is_some() {
+            self.management.reload(&room, false).await?;
+            self.apply_metadata(topic);
+            if self.management.entries[&topic].room.closed() {
+                return Ok(None);
+            }
+        }
+        if room.closed() {
+            return Ok(None);
+        }
+        if room.history {
+            let scope = self.scope.scope_id().unwrap_or_else(|| "public".into());
+            return storage::blob(&scope, key, now(), true).await;
+        }
+        // Parked live-only transcripts are local display caches, not history providers.
+        let Some(r) = self.room.as_mut().filter(|r| r.sub.topic == topic) else {
+            return Ok(None);
+        };
+        r.refresh_if_stale().await?;
+        let t = now();
+        r.transcript.expire(t);
+        if r.transcript.shared_image(&key.post, t) != Some(&key.image) {
+            return Ok(None);
+        }
+        Ok(self.live_blobs.get(key).map(<[u8]>::to_vec))
+    }
+
+    fn prune_live_blobs(&mut self) {
+        let active = self.room.as_ref().map(|r| &r.transcript);
+        let parked = self
+            .lobby
+            .as_ref()
+            .into_iter()
+            .flat_map(|lobby| lobby.cache.iter());
+        self.live_blobs.retain(|key| {
+            active.into_iter().chain(parked.clone()).any(|t| {
+                !t.retained()
+                    && t.room().id == key.room
+                    && t.attachment(&key.post) == Some(&key.image)
+            })
+        });
     }
 
     fn writable(&mut self) -> Result<&mut Joined> {
@@ -1675,13 +1862,7 @@ impl Session {
                 Ok((true, true))
             }
             Event::Received(msg) => {
-                let Some(wire) = self.scope.open_room(r.sub.topic, &msg.content) else {
-                    return Ok((false, true));
-                };
-                if wire.len() > FRAME {
-                    return Ok((false, true));
-                }
-                let Ok(packet) = serde_json::from_slice(&wire) else {
+                let Some(packet) = open_room_packet(&self.scope, r.sub.topic, &msg.content) else {
                     return Ok((false, true));
                 };
                 let reloaded = if r.transcript.retained()
@@ -1698,7 +1879,7 @@ impl Session {
                 let changed = r.transcript.expire(t) || reloaded;
                 match r.transcript.receive(packet, t)? {
                     Incoming::Verified(record) if r.transcript.retained() => {
-                        match r.commit(record, t, false).await {
+                        match r.commit(record, t, false, None).await {
                             Ok((visible, _)) => Ok((visible || changed, true)),
                             Err(_) if self.prefs.blocked_now(&r.transcript.room().id).await? => {
                                 self.refresh_prefs().await?;
@@ -1804,6 +1985,14 @@ impl Session {
             }
         }
         self.refresh_background(force_hello).await;
+        if self.room.as_ref().is_some_and(|r| r.transcript.retained())
+            || self
+                .lobby
+                .as_ref()
+                .is_some_and(|l| !l.background.is_empty())
+        {
+            storage::expire_blobs(now()).await?;
+        }
         Ok(changed)
     }
 
@@ -1839,6 +2028,7 @@ impl Session {
             Some(resume.clone())
         ));
         let mut relays = relay_events.stream();
+        let mut fetches = FuturesUnordered::<ImageFetch>::new();
         loop {
             // There is no forwarding task for a room: replacing its subscription drops
             // the old receiver (and any buffered events) before the next poll.
@@ -1873,12 +2063,46 @@ impl Session {
                         true
                     }
                 }
+                Some(lookup) = self.lookups.recv() => {
+                    let bytes = self.lookup_blob(&lookup.key).await.ok().flatten();
+                    let _ = lookup.reply.send(bytes);
+                    false
+                }
+                Some((key, reply, bytes)) = fetches.next(), if !fetches.is_empty() => {
+                    let result = match bytes {
+                        Ok(bytes) => self.finish_image(key, bytes).await,
+                        Err(err) => Err(err),
+                    };
+                    let _ = reply.send(result);
+                    false
+                }
                 cmd = commands.recv() => {
-                    let Some(Command(action, reply)) = cmd else { return Ok(()) };
-                    let result = self.action(action, endpoint).await;
-                    let changed = !matches!(result, Ok(false));
-                    if changed && (self.lobby.is_some() || self.room.is_some()) { self.update(callback).await?; }
-                    let _ = reply.send(result.map(|_| ()));
+                    match cmd {
+                        Some(Command::Action(action, reply)) => {
+                            let result = self.action(action, endpoint).await;
+                            let changed = !matches!(result, Ok(false));
+                            if changed && (self.lobby.is_some() || self.room.is_some()) { self.update(callback).await?; }
+                            let _ = reply.send(result.map(|_| ()));
+                        }
+                        Some(Command::Image(id, reply)) => {
+                            match self.start_image(&id).await {
+                                Ok(ImageStart::Cached(json)) => { let _ = reply.send(Ok(json)); }
+                                Ok(ImageStart::Fetch(key, candidates)) if fetches.len() < 4 => {
+                                    let endpoint = endpoint.clone();
+                                    let scope = self.scope.clone();
+                                    fetches.push(Box::pin(async move {
+                                        let result = blob::fetch(&endpoint, &scope, &key, candidates).await;
+                                        (key, reply, result)
+                                    }));
+                                }
+                                Ok(ImageStart::Fetch(..)) => {
+                                    let _ = reply.send(Err(anyhow::anyhow!(tr("Too many image transfers. Try again.", "画像転送が多すぎます。もう一度お試しください"))));
+                                }
+                                Err(err) => { let _ = reply.send(Err(err)); }
+                            }
+                        }
+                        None => return Ok(()),
+                    }
                     false
                 }
                 event = LobbyState::next(self.lobby.as_mut()) => match event {
@@ -1904,6 +2128,7 @@ impl Session {
                     true
                 }
             };
+            self.prune_live_blobs();
             if self.lobby.is_none() && self.room.is_none() {
                 return Ok(());
             }
