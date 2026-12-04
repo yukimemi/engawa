@@ -136,10 +136,15 @@ impl BlobHandler {
                 tx.write_all(&[0]).await?;
             }
             tx.finish()?;
+            // `write_all` returns once bytes are buffered, not delivered.
+            // Returning drops the connection and discards whatever the
+            // peer has not acknowledged yet, so wait for delivery (or the
+            // requester closing) within the same body budget. A lost
+            // connection here means the requester is done either way.
+            let _ = tx.stopped().await;
             Ok::<_, anyhow::Error>(())
         })
         .await??;
-        let _ = time::timeout(REQUEST, tx.stopped()).await;
         Ok(())
     }
 }
