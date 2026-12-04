@@ -10,8 +10,11 @@ use tokio::{
     time::timeout,
 };
 
-use super::{Operation, session::DEADLINE};
-use crate::RequestJob;
+use super::{
+    Operation,
+    session::{DEADLINE, IMAGE_DEADLINE},
+};
+use crate::{MAX_IMAGE_JSON, RequestJob};
 
 // The credential is never transmitted. Authenticate the listener before revealing even
 // the target name (a crashed peer's port might have been recycled by a different app).
@@ -83,7 +86,7 @@ async fn read<T: DeserializeOwned>(stream: &mut TcpStream, max: usize) -> Result
 }
 
 pub(super) async fn response(stream: &mut TcpStream) -> Result<Value> {
-    read(stream, 2 * 1024 * 1024).await
+    read(stream, MAX_IMAGE_JSON).await
 }
 
 // Dropping the policy sender invalidates even events already queued for this watcher.
@@ -119,12 +122,11 @@ pub(super) async fn serve(
     mut stream: TcpStream,
     auth: Arc<Auth>,
     jobs: mpsc::Sender<RequestJob>,
+    slots: Arc<tokio::sync::Semaphore>,
 ) -> Result<()> {
-    let op: Operation = timeout(DEADLINE, async {
-        auth.server(&mut stream).await?;
-        read(&mut stream, 8192).await
-    })
-    .await??;
+    timeout(DEADLINE, auth.server(&mut stream)).await??;
+    let slot = timeout(DEADLINE, slots.acquire_owned()).await??;
+    let op: Operation = timeout(IMAGE_DEADLINE, read(&mut stream, MAX_IMAGE_JSON)).await??;
     let (reply, result) = oneshot::channel();
     jobs.send(RequestJob::Peer { op, reply })
         .await
@@ -142,6 +144,7 @@ pub(super) async fn serve(
     };
     if let Some(mut events) = reply.events {
         write_watched(&mut stream, &mut events.current, &jobs, &reply.value).await?;
+        drop(slot);
         let mut byte = [0];
         loop {
             tokio::select! {
@@ -162,7 +165,7 @@ pub(super) async fn serve(
             }
         }
     } else {
-        timeout(DEADLINE, write(&mut stream, &reply.value)).await??;
+        timeout(IMAGE_DEADLINE, write(&mut stream, &reply.value)).await??;
     }
     Ok(())
 }

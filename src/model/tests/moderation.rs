@@ -1,6 +1,7 @@
 use super::*;
 use crate::cli_peer::Operation;
 use crate::moderation::{LONG_MS, SHORT_MS};
+use crate::protocol::{Image, Rich, UploadImage};
 
 fn receive(model: &mut Model, room: &str, record: Record) -> Result<()> {
     model.event(Event::Room(room.to_owned(), Packet::Item(record).encode()?))?;
@@ -24,6 +25,130 @@ fn need(model: &mut Model, room: &str, id: &str) -> Result<Vec<Vec<u8>>> {
         room.to_owned(),
         Packet::Need(vec![(id.to_owned(), false)]).encode()?,
     ))?))
+}
+
+#[test]
+fn rich_image_visibility_follows_current_room_and_live_policy() -> Result<()> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+
+    let dir = tempdir()?;
+    let mut reader = public_model(dir.path())?;
+    let room = enter(&mut reader, "images", true)?;
+    let mut editor = public_model(dir.path())?;
+    enter(&mut editor, "images", true)?;
+
+    // A 1×1 GIF with a comment extension larger than a gossip packet.
+    let mut image_bytes =
+        STANDARD.decode("R0lGODlhAQABAIAAAP///wAAACH5BAEAAAAALAAAAAABAAEAAAICRAEAOw==")?;
+    image_bytes.pop();
+    image_bytes.extend([0x21, 0xfe]);
+    for _ in 0..24 {
+        image_bytes.push(255);
+        image_bytes.extend([b'x'; 255]);
+    }
+    image_bytes.extend([0, 0x3b]);
+    let image = Image::from_bytes(&image_bytes)?;
+    let sender = SigningKey::from_bytes(&[11; 32]);
+    let mine = reader.joined.as_ref().unwrap().author.clone();
+    let reference = Record::new(&sender, &room, now() - 100, "reference")?;
+    let original = reference.id(&room);
+    receive(&mut reader, &room, reference)?;
+    let mut post = Record::rich(
+        &sender,
+        &room,
+        now(),
+        "attached",
+        None,
+        Rich {
+            reply_to: Some(original.clone()),
+            mentions: vec![mine.clone()],
+            image: Some(image.clone()),
+            ..Rich::default()
+        },
+    )?;
+    let id = post.id(&room);
+    let key = post.author.clone();
+    let wire = Packet::Item(post.clone()).encode()?;
+    assert!(wire.len() <= FRAME);
+    let mut q = VecDeque::new();
+    let mut watch = reader
+        .peer_command(Operation::Watch { room: room.clone() }, &mut q)?
+        .events
+        .unwrap();
+    reader.event(Event::Room(room.clone(), wire.clone()))?;
+    let message = watch.messages.try_recv()?;
+    let expected = json!({"reply_to": original, "mentions": [mine],
+        "image": image});
+    assert_eq!(message["message"]["rich"], expected);
+    assert_eq!(message["message"]["mentioned"], true);
+    let state = reader.state()?;
+    assert_eq!(state["rich_messages"], true);
+    assert_eq!(state["messages"][0]["mentioned"], false);
+    assert!(state["messages"][0].get("rich").is_none());
+    assert_eq!(state["messages"][1]["rich"], expected);
+    assert_eq!(state["messages"][1]["mentioned"], true);
+    let read = reader.peer_command(
+        Operation::Read {
+            room: room.clone(),
+            limit: 1,
+        },
+        &mut q,
+    )?;
+    assert_eq!(read.value["messages"][0]["rich"], expected);
+    let ImageRequest::Fetch(blob_key) = reader.image(&id)? else {
+        panic!("descriptor must not carry data")
+    };
+    assert!(reader.share_image(&blob_key)?.is_none());
+    // A successful explicit download attaches verified bytes to the retained post.
+    assert!(reader.finish_image(&blob_key, b"invalid").is_err());
+    let payload: UploadImage =
+        serde_json::from_value(reader.finish_image(&blob_key, &image_bytes)?)?;
+    assert_eq!(payload.bytes()?, image_bytes);
+    let cli_image = reader.peer_command(
+        Operation::Image {
+            room: room.clone(),
+            id: id.clone(),
+        },
+        &mut q,
+    )?;
+    assert_eq!(
+        serde_json::from_value::<UploadImage>(cli_image.value)?.bytes()?,
+        image_bytes
+    );
+    assert_eq!(need(&mut reader, &room, &id)?, [wire]);
+    rule(&mut editor, &room, "mute", &key)?;
+    assert!(reader.image(&id).is_err());
+    assert_eq!(reader.share_image(&blob_key)?, Some(image_bytes.clone()));
+    rule(&mut editor, &room, "allow", &key)?;
+    rule(&mut editor, &room, "add_word", "attached")?;
+    assert!(reader.image(&id).is_err());
+    assert_eq!(reader.share_image(&blob_key)?, Some(image_bytes.clone()));
+    rule(&mut editor, &room, "remove_word", "attached")?;
+    rule(&mut editor, &room, "block", &key)?;
+    assert!(reader.image(&id).is_err());
+    assert!(reader.share_image(&blob_key)?.is_none());
+    rule(&mut editor, &room, "allow", &key)?;
+    enter(&mut reader, "other images", true)?;
+    assert!(reader.image(&id).is_err());
+    enter(&mut reader, "images", true)?;
+    let ImageRequest::Ready(image) = reader.image(&id)? else {
+        panic!("download was not retained")
+    };
+    assert_eq!(image.bytes()?, image_bytes);
+    post.erase(&sender, &room)?;
+    receive(&mut editor, &room, post)?;
+    // No tick/state refresh is needed to notice a retraction by another session.
+    assert!(reader.image(&id).is_err());
+    assert!(reader.share_image(&blob_key)?.is_none());
+    assert!(reader.finish_image(&blob_key, &image_bytes).is_err());
+    assert_eq!(
+        reader
+            .durable
+            .query_row("SELECT count(*) FROM attachments", [], |r| r
+                .get::<_, i64>(0))?,
+        0
+    );
+    Ok(())
 }
 
 #[test]
@@ -455,7 +580,16 @@ async fn disconnected_actor_accepts_only_current_room_moderation() -> Result<()>
         replies.push(response);
     }
     drop(jobs);
-    crate::worker(m, "https://example.org/".into(), requests, commands, events).await;
+    crate::worker(
+        m,
+        "https://example.org/".into(),
+        requests,
+        commands,
+        events,
+        mpsc::channel(1).1,
+        mpsc::channel(1).0,
+    )
+    .await;
     let mut replies = replies.into_iter();
     replies.next().unwrap().await??;
     assert!(replies.next().unwrap().await?.is_err());

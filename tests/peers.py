@@ -1,4 +1,5 @@
 """Run against a built engawa binary: python tests/peers.py target/debug/engawa."""
+import base64
 import json
 import os
 import subprocess
@@ -43,7 +44,7 @@ def stop_peer(proc, timeout):
 
 @contextmanager
 def peer(binary, directory, seed="", language=None, *, config=None,
-         launcher=subprocess.Popen, shutdown_timeout=6):
+         launcher=subprocess.Popen, shutdown_timeout=6, request_timeout=3):
     directory.mkdir(exist_ok=True)
     if config is None:
         config = directory / "config.toml"
@@ -65,7 +66,7 @@ def peer(binary, directory, seed="", language=None, *, config=None,
                 headers["Authorization"] = "Bearer " + info["token"]
             body = None if data is None else json.dumps(data).encode()
             req = Request(info["url"] + "/api/" + op, body, headers)
-            with http.open(req, timeout=3) as res:
+            with http.open(req, timeout=request_timeout) as res:
                 return json.load(res) if res.status == 200 else None
 
         yield api
@@ -140,6 +141,38 @@ def run(binary, root):
             assert question["author"] == "名無しさん"
             bob("send", {"text": "返事"})
             until(lambda: any(m["text"] == "返事" and not m["mine"] and m["author"] == "Anonymous" for m in alice()["messages"]), "live chat")
+            # A small raster with a large GIF comment exercises independent image
+            # transfer without requiring an image library.
+            gif = base64.b64decode("R0lGODlhAQABAIAAAP///wAAACH5BAEAAAAALAAAAAABAAEAAAICRAEAOw==")
+            gif = gif[:-1] + b"\x21\xfe" + (b"\xff" + b"x" * 255) * 140 + b"\x00\x3b"
+            attachment = {"mime": "image/gif", "data": base64.b64encode(gif).decode()}
+            reply = next(m for m in alice()["messages"] if m["text"] == "返事")
+            alice("send", {"text": "attachment", "rich": {
+                "reply_to": reply["id"], "mentions": [reply["sender_key"]], "image": attachment,
+            }})
+            image_message = until(lambda: next((m for m in bob()["messages"] if m["text"] == "attachment"), None), "image descriptor")
+            assert image_message["mentioned"]
+            assert image_message["rich"]["reply_to"] == reply["id"]
+            assert image_message["rich"]["mentions"] == [reply["sender_key"]]
+            descriptor = image_message["rich"]["image"]
+            assert set(descriptor) == {"mime", "hash", "size"}
+            assert descriptor["mime"] == "image/gif" and descriptor["size"] == len(gif)
+            assert len(descriptor["hash"]) == 64
+            image_id = {"id": image_message["id"]}
+            assert bob("image", image_id) == attachment
+            try:
+                bob("image", image_id, auth=False)
+            except HTTPError as error:
+                assert error.code == 401
+            else:
+                raise AssertionError("image endpoint accepted unauthenticated request")
+            bob("moderate", {"room": room, "action": "mute", "value": image_message["sender_key"]})
+            denied(bob, "image", image_id)
+            bob("moderate", {"room": room, "action": "allow", "value": image_message["sender_key"]})
+            assert bob("image", image_id) == attachment
+            alice("retract", image_id)
+            until(lambda: all(m["id"] != image_id["id"] for m in bob()["messages"]), "image withdrawal")
+            denied(bob, "image", image_id)
             alice("rename", {"id": room, "name": "新しい窓辺"})
             until(lambda: any(r["id"] == room and r["name"] == "新しい窓辺" for r in bob()["rooms"]), "signed rename")
             assert bob()["room"] == room

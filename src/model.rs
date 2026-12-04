@@ -1,6 +1,8 @@
+mod attachments;
 mod peer;
 mod policy;
 mod preferences;
+pub(crate) use attachments::ImageRequest;
 pub(crate) use policy::DispatchPolicy;
 use policy::{Admission, Policy};
 
@@ -17,7 +19,8 @@ use crate::config::{Identity, Language};
 use crate::history::{History, LIVE_ROOMS};
 use crate::network::{Cmd, Event};
 use crate::protocol::{
-    Body, FRAME, PAGE, POSTS, PRESENCE, Packet, ROOMS, Record, Room, SKEW, WEEK, digest, is_hex,
+    Body, FRAME, PAGE, POSTS, PRESENCE, Packet, ROOMS, Record, RichInput, Room, SKEW, WEEK, digest,
+    is_hex,
 };
 use crate::scope::Scope;
 use crate::sync_rooms::Rotation;
@@ -55,7 +58,7 @@ fn setup(db: &Connection) -> Result<()> {
         CREATE INDEX IF NOT EXISTS recent ON records(room,dead,stamp,id);
         CREATE INDEX IF NOT EXISTS expiry ON records(stamp);",
     )?;
-    Ok(())
+    attachments::setup(db)
 }
 
 fn expire(db: &Connection, time: i64, history: History) -> Result<()> {
@@ -124,12 +127,14 @@ struct View {
     author: Option<String>,
     sender_key: String,
     mine: bool,
+    rich: Option<Value>,
+    mentioned: bool,
 }
 
 impl View {
     fn from_record(id: String, mine: &str, record: Record) -> Option<Self> {
         let author = record.display_author();
-        let Body::Message { text, .. } = record.body else {
+        let Body::Message { text, rich, .. } = record.body else {
             return None;
         };
         Some(Self {
@@ -139,6 +144,10 @@ impl View {
             author,
             mine: mine == record.author,
             sender_key: record.author,
+            mentioned: rich
+                .as_ref()
+                .is_some_and(|r| r.mentions.iter().any(|key| key == mine)),
+            rich: rich.as_ref().map(|r| r.view()),
         })
     }
 }
@@ -257,7 +266,7 @@ impl Model {
         let mut db = Connection::open(path)?;
         setup(&db)?;
         // Keep a flood of valid seven-day withdrawal receipts from filling the user's disk.
-        db.execute_batch("PRAGMA max_page_count=65536;
+        db.execute_batch("PRAGMA max_page_count=131072;
             CREATE TABLE IF NOT EXISTS rooms(id TEXT PRIMARY KEY, name TEXT NOT NULL, touched INTEGER NOT NULL);")?;
         lifecycle::setup(&db)?;
         preferences::setup(&db)?;
@@ -450,15 +459,17 @@ impl Model {
             .flat_map(|j| j.visible.iter().filter(move |m| !j.policy.rules.hidden(&m.sender_key, &m.text)))
             .filter(|m| m.stamp > time - age)
             .map(|m| {
-                json!({"id": m.id, "text": m.text, "mine": m.mine, "sender_key": m.sender_key,
-                "retractable": m.mine && m.stamp > time - WEEK,
-                "author": m.author.as_deref().unwrap_or(self.language.text("Anonymous", "名無しさん"))})
+                let mut value = json!({"id": m.id, "text": m.text, "mine": m.mine, "sender_key": m.sender_key,
+                    "retractable": m.mine && m.stamp > time - WEEK,
+                    "author": m.author.as_deref().unwrap_or(self.language.text("Anonymous", "名無しさん"))});
+                m.add_rich_json(&mut value);
+                value
             })
             .collect();
         let (invite, lobby_invite) = self.invites();
         Ok(
             json!({"language": self.language, "rooms": rooms, "hidden_rooms": hidden_rooms, "room": current, "current_room":current_room, "moderation": self.joined.as_ref().map(|j| &j.policy.rules), "messages": messages, "status": self.status,
-            "history": self.history,
+            "history": self.history, "rich_messages": true,
             "veranda": self.veranda_name, "invite": invite, "lobby_invite": lobby_invite}),
         )
     }
@@ -627,7 +638,7 @@ impl Model {
         Ok(cmds)
     }
 
-    pub fn action(&mut self, op: &str, data: Value) -> Result<Vec<Cmd>> {
+    pub fn action(&mut self, op: &str, mut data: Value) -> Result<Vec<Cmd>> {
         let time = now();
         match op {
             "room-pref" => self.room_pref(
@@ -673,57 +684,39 @@ impl Model {
                 self.joined = None;
                 Ok(vec![Cmd::Leave])
             }
-            "send" | "retract" => {
+            "send" => {
+                // Move the attachment's base64 string out of the inbound JSON.
+                let rich: RichInput = match data.get_mut("rich") {
+                    Some(value) if !value.is_null() => serde_json::from_value(value.take())?,
+                    _ => RichInput::default(),
+                };
+                self.send_rich(field(self.language, &data, "text")?, rich, time)
+            }
+            "retract" => {
                 self.sync_room_block()?;
-                let j = self.joined.as_ref().context(
+                let j = self.current_for_send()?;
+                let id = field(self.language, &data, "id")?;
+                ensure!(
+                    is_hex(id, 64),
                     self.language
-                        .text("Join a room first.", "部屋に入ってください"),
-                )?;
-                if j.room.owner.is_some() {
-                    let closed: bool = self.durable.query_row(
-                        "SELECT closed FROM managed_rooms WHERE id=?1",
-                        [&j.room.id],
-                        |r| r.get(0),
-                    )?;
-                    ensure!(
-                        !closed,
-                        self.language
-                            .text("This room has been closed.", "この部屋は閉じられました")
-                    );
-                }
-                let record = if op == "send" {
-                    let text = field(self.language, &data, "text")?;
-                    match &self.identity {
-                        Some((name, trip)) => {
-                            Record::named(&j.key, &j.room.id, time, text, name, trip.as_ref())?
-                        }
-                        None => Record::new(&j.key, &j.room.id, time, text)?,
-                    }
-                } else {
-                    let id = field(self.language, &data, "id")?;
-                    ensure!(
-                        is_hex(id, 64),
-                        self.language
-                            .text("Invalid message ID.", "不正な発言IDです")
-                    );
-                    let (bytes, receipt): (Vec<u8>, Option<String>) = self.db(j.room.history).query_row(
+                        .text("Invalid message ID.", "不正な発言IDです")
+                );
+                let (bytes, receipt): (Vec<u8>, Option<String>) = self.db(j.room.history).query_row(
                         "SELECT packet,local_withdrawal FROM records WHERE room=?1 AND id=?2 AND dead=0 AND stamp>?3",
                         params![j.room.id,id,time-WEEK], |r| Ok((r.get(0)?, r.get(1)?)))
                         .optional()?.context(self.language.text("Only messages from the last 7 days can be retracted.", "直近7日以内の発言だけ取り消せます"))?;
-                    let Packet::Item(mut item) = serde_json::from_slice(&bytes)? else {
-                        bail!(
-                            self.language
-                                .text("Invalid history format.", "履歴形式が不正です")
-                        );
-                    };
-                    if let Some(signature) = receipt {
-                        item.body = Body::Withdrawal { signature };
-                    } else {
-                        item.erase(&j.key, &j.room.id)?;
-                    }
-                    item
+                let Packet::Item(mut item) = serde_json::from_slice(&bytes)? else {
+                    bail!(
+                        self.language
+                            .text("Invalid history format.", "履歴形式が不正です")
+                    );
                 };
-                let packet = Packet::Item(record);
+                if let Some(signature) = receipt {
+                    item.body = Body::Withdrawal { signature };
+                } else {
+                    item.erase(&j.key, &j.room.id)?;
+                }
+                let packet = Packet::Item(item);
                 let bytes = packet.encode()?;
                 let Packet::Item(record) = packet else {
                     unreachable!()
@@ -735,6 +728,60 @@ impl Model {
         }
     }
 
+    fn current_for_send(&self) -> Result<&Joined> {
+        let j = self.joined.as_ref().context(
+            self.language
+                .text("Join a room first.", "部屋に入ってください"),
+        )?;
+        if j.room.owner.is_some() {
+            let closed: bool = self.durable.query_row(
+                "SELECT closed FROM managed_rooms WHERE id=?1",
+                [&j.room.id],
+                |r| r.get(0),
+            )?;
+            ensure!(
+                !closed,
+                self.language
+                    .text("This room has been closed.", "この部屋は閉じられました")
+            );
+        }
+        Ok(j)
+    }
+
+    fn send_rich(&mut self, text: &str, input: RichInput, time: i64) -> Result<Vec<Cmd>> {
+        self.sync_room_block()?;
+        let j = self.current_for_send()?;
+        let (rich, upload) = input.decode()?;
+        let record = if rich.is_empty() {
+            match &self.identity {
+                Some((name, trip)) => {
+                    Record::named(&j.key, &j.room.id, time, text, name, trip.as_ref())?
+                }
+                None => Record::new(&j.key, &j.room.id, time, text)?,
+            }
+        } else {
+            Record::rich(
+                &j.key,
+                &j.room.id,
+                time,
+                text,
+                self.identity
+                    .as_ref()
+                    .map(|(name, trip)| (name.as_str(), trip.as_ref())),
+                rich,
+            )?
+        };
+        let packet = Packet::Item(record);
+        let bytes = packet.encode()?;
+        let Packet::Item(record) = packet else {
+            unreachable!()
+        };
+        let room = j.room.id.clone();
+        self.apply_room_with_upload(&room, record, &bytes, upload.as_deref())?
+            .require_send(self.language)?;
+        Ok(vec![Cmd::Send(bytes)])
+    }
+
     fn apply(&mut self, rec: Record, bytes: &[u8]) -> Result<Admission> {
         let Some(id) = self.joined.as_ref().map(|j| j.room.id.clone()) else {
             return Ok(Admission::Duplicate);
@@ -743,6 +790,16 @@ impl Model {
     }
 
     fn apply_room(&mut self, id: &str, rec: Record, bytes: &[u8]) -> Result<Admission> {
+        self.apply_room_with_upload(id, rec, bytes, None)
+    }
+
+    fn apply_room_with_upload(
+        &mut self,
+        id: &str,
+        rec: Record,
+        bytes: &[u8],
+        upload: Option<&[u8]>,
+    ) -> Result<Admission> {
         let foreground = self.joined.as_ref().is_some_and(|j| j.room.id == id);
         let mut no_watchers = None;
         let (j, watchers) = if foreground {
@@ -806,6 +863,14 @@ impl Model {
                 params![room, id],
                 |r| r.get(0),
             )?;
+            if let Some(upload) = upload {
+                ensure!(retained, "image post did not fit in local history");
+                let image = rec
+                    .rich_data()
+                    .and_then(|r| r.image.as_ref())
+                    .context("missing image descriptor")?;
+                attachments::store(tx, room, &id, image, upload, j.room.history)?;
+            }
         } else if !j.room.history {
             floor = tx.query_row("SELECT stamp,id FROM records WHERE room=?1 AND dead=1 ORDER BY stamp DESC,id DESC LIMIT 1 OFFSET ?2", params![room, POSTS as i64], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
             if let Some((stamp, ref id)) = floor {

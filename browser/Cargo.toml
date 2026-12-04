@@ -13,6 +13,7 @@ rendezvous-test = []
 
 [dependencies]
 anyhow = "1.0.105"
+base64 = "0.22.1"
 blake3 = "1.8.9"
 chacha20poly1305 = { version = "0.11.0", default-features = false }
 ed25519-dalek = "3"

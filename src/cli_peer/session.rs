@@ -15,11 +15,12 @@ use tokio::{
     time::timeout,
 };
 
-use super::{Chat, Operation, display, wire};
+use super::{Chat, Operation, display, save_image, wire};
 use crate::{RequestJob, config::Identity, protocol::Room, scope::Scope};
 
 const START: &str = "no matching CLI peer; start `engawa peer` in another terminal with the same config, veranda, data-dir and network settings";
 pub(super) const DEADLINE: Duration = Duration::from_secs(8);
+pub(super) const IMAGE_DEADLINE: Duration = Duration::from_secs(120);
 
 pub(crate) struct Profile {
     directory: PathBuf,
@@ -155,16 +156,30 @@ impl Profile {
     }
 
     pub(crate) async fn run(self, chat: Chat) -> Result<()> {
-        let (op, json) = chat.split();
+        let (op, json, out) = chat.split()?;
         let mut stream = timeout(DEADLINE, self.connect()).await.context(START)??;
-        timeout(DEADLINE, wire::write(&mut stream, &op)).await??;
-        let first = timeout(DEADLINE, wire::response(&mut stream))
+        let deadline = if matches!(op, Operation::Image { .. } | Operation::Send { .. }) {
+            IMAGE_DEADLINE
+        } else {
+            DEADLINE
+        };
+        timeout(deadline, wire::write(&mut stream, &op)).await??;
+        let first = timeout(deadline, wire::response(&mut stream))
             .await
             .context("CLI peer did not reply; do not automatically repeat a send")?
             .with_context(|| match op {
                 Operation::Watch { .. } => "watch disconnected; restart watch for a fresh snapshot",
                 _ => "CLI peer did not reply; do not automatically repeat a send",
             })?;
+        if let Some(path) = out {
+            save_image(&path, first)?;
+            writeln!(
+                std::io::stdout().lock(),
+                "Image saved to {}",
+                path.display()
+            )?;
+            return Ok(());
+        }
         display(&op, &first, json)?;
         if matches!(op, Operation::Watch { .. }) {
             loop {
@@ -264,6 +279,7 @@ impl Session {
     pub(crate) async fn serve(self, jobs: mpsc::Sender<RequestJob>) -> Result<()> {
         eprintln!("CLI peer ready. Ctrl-C to stop.");
         let mut clients = JoinSet::new();
+        let slots = Arc::new(tokio::sync::Semaphore::new(4));
         let stop = tokio::signal::ctrl_c();
         tokio::pin!(stop);
         loop {
@@ -273,7 +289,7 @@ impl Session {
                 result = self.listener.accept() => {
                     let (stream, _) = result?;
                     if clients.len() < 64 {
-                        clients.spawn(wire::serve(stream, self.auth.clone(), jobs.clone()));
+                        clients.spawn(wire::serve(stream, self.auth.clone(), jobs.clone(), slots.clone()));
                     }
                 }
             }

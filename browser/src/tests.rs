@@ -30,6 +30,297 @@ fn messages(ledger: &Transcript) -> Vec<Value> {
 }
 
 #[test]
+fn rich_images_reconcile_as_descriptors_and_remain_locally_filtered() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use protocol::{FRAME, Image, Rich};
+
+    // A valid 1x1 GIF with a comment extension larger than a gossip packet.
+    let mut bytes = STANDARD
+        .decode("R0lGODlhAQABAPAAAP///wAAACwAAAAAAQABAAACAkQBADs=")
+        .unwrap();
+    assert_eq!(bytes.pop(), Some(0x3b));
+    bytes.extend_from_slice(&[0x21, 0xfe]);
+    for _ in 0..20 {
+        bytes.push(255);
+        bytes.extend_from_slice(&[b'x'; 255]);
+    }
+    bytes.extend_from_slice(&[0, 0x3b]);
+    let image = Image::from_bytes(&bytes).unwrap();
+    let time = 3 * WEEK;
+    let receiver_key = ed25519_dalek::SigningKey::from_bytes(&[42; 32]);
+    let mention = hex::encode(receiver_key.verifying_key().to_bytes());
+    for scope in [
+        scope::Scope::Public,
+        scope::Scope::from_key_hex(&"a".repeat(64)).unwrap(),
+    ] {
+        let (room, _) = scope.create_room("rich history", true).unwrap();
+        let topic = room_topic(&room.id).unwrap();
+        let mut sender = new_transcript(room.clone(), time - 1000);
+        let mut recipient = Transcript::new(room.clone(), time, receiver_key.clone());
+        let original = recipient.post("original", time - 1, None, None).unwrap();
+        incoming(&mut recipient, original, time);
+        let original = &messages(&recipient)[0];
+        assert!(original.get("rich").is_none());
+        assert_eq!(original["mentioned"], false);
+        let reply_to = original["id"].as_str().unwrap().to_owned();
+        let post = sender
+            .post_rich(
+                "attached image",
+                time,
+                Some("author"),
+                None,
+                Rich {
+                    reply_to: Some(reply_to.clone()),
+                    mentions: vec![mention.clone()],
+                    image: Some(image.clone()),
+                    ..Rich::default()
+                },
+            )
+            .unwrap();
+        incoming(&mut sender, post, time);
+        assert_eq!(messages(&sender)[0]["mentioned"], false);
+
+        let offer = incoming(&mut sender, Packet::Hello, time).pop().unwrap();
+        let need = incoming(&mut recipient, offer, time).pop().unwrap();
+        let transcript::Incoming::Replies(wires) = sender.receive(need, time).unwrap() else {
+            panic!("expected history response");
+        };
+        assert_eq!(wires.len(), 1);
+        assert!(wires[0].len() <= FRAME);
+        let encoded = STANDARD.encode(&bytes);
+        assert!(!String::from_utf8_lossy(&wires[0]).contains(encoded.as_str()));
+        let endpoint = iroh::SecretKey::generate().public();
+        let sealed = scope
+            .seal_room(topic, wires.into_iter().next().unwrap(), endpoint, 1)
+            .unwrap();
+        let Packet::Item(record) = session::open_room_packet(&scope, topic, &sealed).unwrap()
+        else {
+            panic!("expected an image descriptor record");
+        };
+        let id = record.id(&room.id);
+        // IndexedDB history contains signed descriptors and never the binary body.
+        let saved: protocol::Record =
+            serde_json::from_str(&serde_json::to_string(&record).unwrap()).unwrap();
+        assert!(saved.verified(&room.id, time - WEEK, time));
+        incoming(&mut recipient, Packet::Item(record), time);
+        let snapshot = messages(&recipient);
+        assert_eq!(snapshot[1]["id"], id);
+        assert_eq!(snapshot[1]["mentioned"], true);
+        assert_eq!(
+            snapshot[1]["rich"],
+            json!({
+                "reply_to": reply_to,
+                "mentions": [mention],
+                "image": {"mime": "image/gif", "size": bytes.len(), "hash": image.hash},
+            })
+        );
+        assert_eq!(recipient.image(&id), Some(&image));
+
+        let mut restored = Transcript::restore(
+            room.clone(),
+            time,
+            storage::Stored {
+                key: receiver_key.to_bytes(),
+                revision: 1,
+                history: history::History::default(),
+                records: vec![saved],
+                floor: None,
+            },
+        );
+        assert_eq!(messages(&restored), snapshot[1..]);
+        assert_eq!(restored.image(&id), Some(&image));
+        let key = blob::BlobKey {
+            room: room.id.clone(),
+            post: id.clone(),
+            image: image.clone(),
+        };
+        let cache = transcript::LiveBlobs::default();
+        assert!(cache.get(&key).is_none());
+        restored
+            .moderation
+            .rules
+            .apply("add_word", "attached")
+            .unwrap();
+        assert!(restored.image(&id).is_none());
+        assert_eq!(restored.shared_image(&id, time), Some(&image));
+        assert!(messages(&restored).is_empty());
+        restored
+            .moderation
+            .rules
+            .apply("remove_word", "attached")
+            .unwrap();
+        let sender_key = snapshot[1]["sender_key"].as_str().unwrap();
+        restored.moderation.rules.apply("mute", sender_key).unwrap();
+        assert!(restored.image(&id).is_none());
+        assert_eq!(restored.shared_image(&id, time), Some(&image));
+        restored
+            .moderation
+            .rules
+            .apply("allow", sender_key)
+            .unwrap();
+        assert!(restored.image(&id).is_some());
+        restored
+            .moderation
+            .rules
+            .apply("block", sender_key)
+            .unwrap();
+        assert!(restored.image(&id).is_none());
+        assert!(restored.shared_image(&id, time).is_none());
+        restored
+            .moderation
+            .rules
+            .apply("allow", sender_key)
+            .unwrap();
+        incoming(
+            &mut restored,
+            sender.retract(&id, time + 1).unwrap(),
+            time + 1,
+        );
+        assert!(restored.image(&id).is_none());
+        assert!(restored.shared_image(&id, time + 1).is_none());
+        assert!(messages(&restored).is_empty());
+        recipient.expire(time + WEEK);
+        assert!(recipient.image(&id).is_none());
+
+        // No kind of room packet may exceed the ordinary gossip limit.
+        let mut padded = Packet::Hello.encode().unwrap();
+        padded.resize(FRAME + 1, b' ');
+        let sealed = scope.seal_room(topic, padded, endpoint, 100).unwrap();
+        assert!(session::open_room_packet(&scope, topic, &sealed).is_none());
+    }
+}
+
+#[test]
+fn live_image_cache_is_lazy_and_drops_bytes_for_withdrawn_or_expired_records() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use protocol::{Image, Rich};
+    let room = Room::new("live image", false).unwrap();
+    let time = 2 * WEEK;
+    let mut sender = new_transcript(room.clone(), time);
+    let mut receiver = new_transcript(room.clone(), time);
+    let bytes = STANDARD
+        .decode("R0lGODlhAQABAPAAAP///wAAACwAAAAAAQABAAACAkQBADs=")
+        .unwrap();
+    let image = Image::from_bytes(&bytes).unwrap();
+    let mut cache = transcript::LiveBlobs::default();
+    let post = sender
+        .post_rich(
+            "image",
+            time,
+            None,
+            None,
+            Rich {
+                image: Some(image.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let Packet::Item(record) = post else {
+        unreachable!()
+    };
+    incoming(&mut sender, Packet::Item(record.clone()), time);
+    incoming(&mut receiver, Packet::Item(record), time);
+    let id = messages(&receiver)[0]["id"].as_str().unwrap().to_owned();
+    let key = blob::BlobKey {
+        room: room.id,
+        post: id.clone(),
+        image,
+    };
+    assert_eq!(receiver.image(&id), Some(&key.image));
+    assert!(
+        cache.get(&key).is_none(),
+        "receiving a descriptor does not receive an attachment"
+    );
+    cache.insert(key.clone(), bytes.clone());
+    assert_eq!(cache.get(&key), Some(bytes.as_slice()));
+    incoming(
+        &mut receiver,
+        sender.retract(&id, time + 1).unwrap(),
+        time + 1,
+    );
+    cache.retain(|k| receiver.attachment(&k.post) == Some(&k.image));
+    assert!(cache.get(&key).is_none());
+    let post = sender
+        .post_rich(
+            "another",
+            time + 2,
+            None,
+            None,
+            Rich {
+                image: Some(key.image.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    incoming(&mut receiver, post, time + 2);
+    let id = messages(&receiver)[0]["id"].as_str().unwrap().to_owned();
+    let key = blob::BlobKey { post: id, ..key };
+    cache.insert(key.clone(), bytes);
+    receiver.expire(time + WEEK + 2);
+    cache.retain(|k| receiver.attachment(&k.post) == Some(&k.image));
+    assert!(cache.get(&key).is_none());
+}
+
+#[test]
+fn live_image_cache_evicts_oldest_bytes_across_rooms() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use protocol::{Image, MAX_IMAGE_BYTES, MAX_LIVE_BLOB_BYTES};
+    // A GIF with a large comment extension; each image is below 10 MiB.
+    let mut bytes = STANDARD
+        .decode("R0lGODlhAQABAPAAAP///wAAACwAAAAAAQABAAACAkQBADs=")
+        .unwrap();
+    bytes.pop();
+    bytes.extend_from_slice(&[0x21, 0xfe]);
+    while bytes.len() + 258 < MAX_IMAGE_BYTES {
+        bytes.push(255);
+        bytes.extend_from_slice(&[b'x'; 255]);
+    }
+    bytes.extend_from_slice(&[0, 0x3b]);
+    let image = Image::from_bytes(&bytes).unwrap();
+    let slots = MAX_LIVE_BLOB_BYTES / bytes.len();
+    let mut cache = transcript::LiveBlobs::default();
+    let keys: Vec<_> = (0..=slots)
+        .map(|i| blob::BlobKey {
+            room: format!("{i:064x}"),
+            post: format!("{i:064x}"),
+            image: image.clone(),
+        })
+        .collect();
+    for key in &keys {
+        cache.insert(key.clone(), bytes.clone());
+    }
+    assert!(cache.get(&keys[0]).is_none());
+    for key in &keys[1..] {
+        assert_eq!(cache.get(key), Some(bytes.as_slice()));
+    }
+}
+
+#[test]
+fn repost_snapshot_contains_only_the_reference_even_when_original_is_missing() {
+    let room = Room::new("repost", false).unwrap();
+    let time = 2 * WEEK;
+    let mut sender = new_transcript(room, time);
+    let id = "1".repeat(64);
+    let post = sender
+        .post_rich(
+            "",
+            time,
+            None,
+            None,
+            protocol::Rich {
+                repost_of: Some(id.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    incoming(&mut sender, post, time);
+    let snapshot = messages(&sender);
+    assert_eq!(snapshot[0]["rich"], json!({"repost_of": id}));
+    assert_eq!(snapshot[0]["text"], "");
+    assert!(sender.image(&id).is_none());
+}
+
+#[test]
 fn language_switch_only_changes_trusted_labels_and_errors() {
     assert!(!japanese());
     let time = 2 * WEEK;

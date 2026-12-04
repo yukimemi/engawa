@@ -290,6 +290,8 @@ async fn room_preferences_still_block_and_restore_with_disconnected_transport() 
         jobs,
         commands,
         net_events,
+        mpsc::channel(1).1,
+        mpsc::channel(1).0,
     )
     .await;
     blocked.await??;

@@ -9,7 +9,7 @@ function storageFailure(code) {
 function connect() {
   if (connection) return connection;
   const opening = new Promise((resolve, reject) => {
-    const request = indexedDB.open('engawa-guest-history', 2);
+    const request = indexedDB.open('engawa-guest-history', 3);
     let blocked = false;
     request.onblocked = () => {
       blocked = true;
@@ -29,7 +29,14 @@ function connect() {
         records.createIndex('stamp', 'stamp');
         records.createIndex('rank', ['room', 'dead', 'stamp', 'id']);
       }
-      db.createObjectStore('budget').createIndex('through', 'through');
+      if (event.oldVersion < 2) db.createObjectStore('budget').createIndex('through', 'through');
+      if (event.oldVersion < 3) {
+        const blobs = db.createObjectStore('blobs', {keyPath: ['room', 'id']});
+        blobs.createIndex('stamp', 'stamp');
+        // The size is part of the index key so eviction never reads image bytes.
+        blobs.createIndex('age', ['saved', 'size']);
+        blobs.createIndex('byPost', ['room', 'id', 'size']);
+      }
     };
     request.onsuccess = () => {
       const db = request.result;
@@ -54,10 +61,14 @@ function prefix(parts) {
 }
 
 function erase(index, range, on, done) {
+  const store = index.objectStore;
+  const blobs = store.name === 'blobs' ? store :
+    store.name === 'records' ? store.transaction.objectStore('blobs') : null;
   on(index.openKeyCursor(range), cursor => {
     if (!cursor) return done();
-    index.objectStore.delete(cursor.primaryKey);
-    cursor.continue();
+    if (store !== blobs) store.delete(cursor.primaryKey);
+    if (blobs) deleteBlob(blobs, on, cursor.primaryKey, () => cursor.continue());
+    else cursor.continue();
   });
 }
 
@@ -254,7 +265,7 @@ export async function setRules(scope, room, expected, json) {
 }
 
 function historyTransaction(room, now, work) {
-  return transaction(['keys', 'records', 'floors', 'budget'], (tx, on, finish) => {
+  return transaction(['keys', 'records', 'floors', 'budget', 'blobs'], (tx, on, finish) => {
     readPolicy(tx.objectStore('keys'), on, policy => sweep(tx, on, now, policy, (keys, records, floors) => {
       readRevision(keys, room, on, (base, key) => {
         work(keys, records, floors, on, (value, modified = false) => {
@@ -454,7 +465,7 @@ function trim(records, floors, on, room, dead, limit, done) {
 
 export function setHistory(days, posts, now) {
   const policy = {days, posts}; // Validated by the Rust entry point.
-  return transaction(['keys', 'records', 'floors', 'budget'], (tx, on, finish) => {
+  return transaction(['keys', 'records', 'floors', 'budget', 'blobs'], (tx, on, finish) => {
     tx.objectStore('keys').put(policy, policyKey);
     sweep(tx, on, now, policy, (keys, records, floors) => {
       // Room signing keys are strings; metadata, revisions and trip keys are arrays.
@@ -560,10 +571,12 @@ function admit(keys, on, room, author, id, stamp, policy, done) {
   });
 }
 
-export function putRecord(scope, room, id, wire, withdrawn, now, limits) {
+export function putRecord(scope, room, id, wire, withdrawn, now, limits, data, cap) {
   const policyLimits = Array.from(limits); // The WASM slice is borrowed only during this call.
   const {author, stamp} = JSON.parse(wire);
+  const upload = data ?? null;
   return historyTransaction(room, now, (keys, records, floors, on, finish, policy) => {
+    const blobs = records.transaction.objectStore('blobs');
     // Run in the record transaction: a concurrent block also excludes receipts
     // and signed local posts, without deleting anything committed before it.
     guardRoom(keys, on, scope, room);
@@ -584,18 +597,26 @@ export function putRecord(scope, room, id, wire, withdrawn, now, limits) {
           if (previous?.dead && !withdrawn) return result(floor, false, previous.wire);
           const store = mark => {
             const dead = Number(withdrawn); // Booleans are not IndexedDB keys.
-            if (previous?.dead === dead && previous.stamp === stamp && previous.wire === wire) {
-              return result(floor, true);
-            }
-            records.put({ room, id, stamp, dead, wire });
-            modified = true;
-            if (previous?.dead === dead) return result(floor, true);
-            trim(records, floors, on, room, dead, policy.posts, cutoff => {
-              const kept = !cutoff || indexedDB.cmp([stamp, id], [cutoff.stamp, cutoff.id]) > 0;
-              if (kept) mark?.();
-              const advanced = dead && cutoff && (!floor || indexedDB.cmp([cutoff.stamp, cutoff.id], [floor.stamp, floor.id]) > 0);
-              result(advanced ? cutoff : floor, kept);
-            });
+            const complete = (bound, kept) => {
+              if (kept && upload) return putBlob(blobs, on, room, id, stamp, upload, cap, () => result(bound, kept));
+              result(bound, kept);
+            };
+            const write = () => {
+              if (previous?.dead === dead && previous.stamp === stamp && previous.wire === wire) {
+                return complete(floor, true);
+              }
+              records.put({ room, id, stamp, dead, wire });
+              modified = true;
+              if (previous?.dead === dead) return complete(floor, true);
+              trim(records, floors, on, room, dead, policy.posts, cutoff => {
+                const kept = !cutoff || indexedDB.cmp([stamp, id], [cutoff.stamp, cutoff.id]) > 0;
+                if (kept) mark?.();
+                const advanced = dead && cutoff && (!floor || indexedDB.cmp([cutoff.stamp, cutoff.id], [floor.stamp, floor.id]) > 0);
+                complete(advanced ? cutoff : floor, kept);
+              });
+            };
+            if (withdrawn) deleteBlob(blobs, on, [room, id], write);
+            else write();
           };
           if (withdrawn) return store();
           on(keys.get(ruleKey(scope, room)), row => {
@@ -609,6 +630,102 @@ export function putRecord(scope, room, id, wire, withdrawn, now, limits) {
           });
         });
       });
+    });
+  });
+}
+
+const blobBytesKey = ['blob-bytes'];
+
+// Account for deletion using the compound index, not the byte-bearing row.
+// Every caller serializes the deletes inside its record/cache transaction.
+function deleteBlob(blobs, on, key, done) {
+  const keys = blobs.transaction.objectStore('keys');
+  on(blobs.index('byPost').openKeyCursor(prefix(key)), cursor => {
+    if (!cursor) return done();
+    const size = cursor.key[2];
+    blobs.delete(key);
+    on(keys.get(blobBytesKey), total => {
+      keys.put(total - size, blobBytesKey);
+      done();
+    });
+  });
+}
+
+// Bound the cache without scanning any body or any unaffected cached attachment.
+function putBlob(blobs, on, room, id, stamp, data, cap, done) {
+  const size = data.byteLength, keys = blobs.transaction.objectStore('keys');
+  if (size > cap) throw new RangeError('invalid attachment size');
+  deleteBlob(blobs, on, [room, id], () => on(keys.get(blobBytesKey), previous => {
+    let used = (previous ?? 0) + size;
+    const save = () => {
+      blobs.put({room, id, stamp, saved: Date.now(), size, data});
+      keys.put(used, blobBytesKey);
+      done();
+    };
+    if (used <= cap) return save();
+    on(blobs.index('age').openKeyCursor(), cursor => {
+      if (!cursor) throw new Error('invalid attachment accounting');
+      used -= cursor.key[1];
+      blobs.delete(cursor.primaryKey);
+      if (used > cap) cursor.continue();
+      else save();
+    });
+  }));
+}
+
+export function expireBlobs(now) {
+  return transaction(['keys', 'blobs'], (tx, on, finish) => {
+    readPolicy(tx.objectStore('keys'), on, policy => {
+      erase(tx.objectStore('blobs').index('stamp'), IDBKeyRange.upperBound(now - day * policy.days), on, finish);
+    });
+  });
+}
+
+// Check the latest record and local rules in the same transaction as the byte
+// read/write. A different tab can retract the post, shrink retention, or block
+// its sender even between a session's model refresh and an attachment operation.
+function withBlobRecord(tx, on, scope, room, id, now, sharing, posts, skew, done) {
+  const keys = tx.objectStore('keys'), records = tx.objectStore('records');
+  on(keys.get(prefKey(scope, room)), pref => {
+    if (pref?.visibility === 'blocked') return done(null);
+    on(keys.get(['managed', scope, room]), managed => {
+      if (managed && JSON.parse(managed).room.owner?.closed) return done(null);
+      readPolicy(keys, on, policy => on(records.get([room, id]), row => {
+        if (!row || row.dead || row.stamp <= now - day * (sharing ? 7 : policy.days) || row.stamp > now + skew)
+          return done(null);
+        const {author, body} = JSON.parse(row.wire);
+        if (!body.message?.rich?.image) return done(null);
+        on(keys.get(ruleKey(scope, room)), saved => {
+          const rules = saved?.rules;
+          if (rules?.blocked.includes(author) || (!sharing &&
+              (rules?.muted.includes(author) || rules?.words.some(word => body.message.text.includes(word)))))
+            return done(null);
+          if (!sharing) return done(row);
+          const newer = IDBKeyRange.bound([room, 0, row.stamp, id], [room, 0, now + skew, []], true);
+          on(records.index('rank').count(newer), count => done(count < posts ? row : null));
+        });
+      }));
+    });
+  });
+}
+
+export function getBlob(scope, room, id, now, sharing, posts, skew) {
+  return transaction(['keys', 'records', 'blobs'], (tx, on, finish) => {
+    withBlobRecord(tx, on, scope, room, id, now, sharing, posts, skew, row => {
+      if (!row) return finish([]);
+      on(tx.objectStore('blobs').get([room, id]), blob => {
+        finish(blob ? [row.wire, blob.data] : []);
+      });
+    });
+  }, 'readonly');
+}
+
+export function cacheBlob(scope, room, id, wire, now, skew, data, cap) {
+  // `data` is an owned JS Uint8Array supplied by Rust, not a borrowed WASM view.
+  return transaction(['keys', 'records', 'blobs'], (tx, on, finish) => {
+    withBlobRecord(tx, on, scope, room, id, now, false, 0, skew, row => {
+      if (!row || row.wire !== wire) return finish(false);
+      putBlob(tx.objectStore('blobs'), on, room, id, row.stamp, data, cap, () => finish(true));
     });
   });
 }

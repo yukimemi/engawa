@@ -113,6 +113,7 @@ function leaveRoom() {
     s.room = null;
     s.restoreRoom = null;
     $('draft').value = '';
+    resetRichRoom();
     renderMessages([]);
     resetPortableTrip();
     resetModeration();
@@ -168,6 +169,18 @@ function navigateForward(pos, kind) {
 for (const el of [settings, dialog, prefs, manage, createDialog]) el.addEventListener('close', syncNav);
 const messages = $('messages');
 const draft = $('draft');
+let rich = {}, imageReader = null, imageSelection = 0, roomEpoch = 0;
+let visibleMessages = new Map(), visibleSenders = new Map();
+const imageTypes = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
+const maxImageBytes = 10 * 1024 * 1024, maxImageBase64 = Math.ceil(maxImageBytes / 3) * 4;
+function imageMime(file) {
+  const type = file.type.toLowerCase();
+  if (type === 'image/jpg') return 'image/jpeg';
+  if (type && type !== 'application/octet-stream') return type;
+  const extension = file.name.toLowerCase().split('.').pop();
+  return `image/${extension === 'jpg' ? 'jpeg' : extension}`;
+}
+const hasRich = value => !!(value.reply_to || value.repost_of || value.mentions?.length || value.image);
 const footer = document.querySelector('footer');
 const pageHeader = document.querySelector('body > header');
 let settingsTrigger, viewportFrame, following = true, sizedDraft;
@@ -285,6 +298,8 @@ resizeViewport();
 $('language').value = language;
 function changeLanguage(value) {
   renderLanguage(value);
+  renderMessages([...visibleMessages.values()]);
+  renderRichDraft();
   if (session) {
     renderRooms($('rooms'), session.rooms);
     renderRooms($('hidden-rooms'), session.hiddenRooms);
@@ -708,7 +723,8 @@ function controls() {
   $('size').classList.toggle('over-limit', length > 1024);
   draft.setAttribute('aria-invalid', String(length > 1024));
   if (inRoom && (enteringChat || sizedDraft !== text)) resizeDraft();
-  $('send').disabled = !inRoom || !ready || s.busy || !text.trim() || length > 1024;
+  $('send').disabled = !inRoom || !ready || s.busy || !!imageReader || (!text.trim() && !rich.image && !rich.repost_of) || length > 1024;
+  $('pick-image').disabled = $('image-file').disabled = !inRoom || !ready || s.busy;
   for (const b of $('messages').querySelectorAll('.retract:not([hidden])')) b.disabled = !inRoom || !ready || s.busy;
   const filtersBusy = !inRoom || !s.guest || s.recovering || s.busy;
   $('generate-trip').disabled = $('forget-trip').disabled = $('trip-code').disabled = filtersBusy;
@@ -762,6 +778,7 @@ function stop() {
   session = null;
   if (old) retireAttempt(old, true);
   $('draft').value = '';
+  resetRichRoom();
   $('rooms').replaceChildren();
   $('hidden-rooms').replaceChildren(); $('hidden-room-list').open = false;
   label($('hidden-count'), '0');
@@ -1134,9 +1151,156 @@ function renderRules(s, rules) {
   $('no-rules').hidden = !!list.childElementCount;
 }
 
+function linkText(node, text) {
+  if (node.textContent === text) return;
+  node.replaceChildren();
+  let end = 0;
+  for (const match of text.matchAll(/https?:\/\/[^\s<>"'`]+/gi)) {
+    const value = match[0].replace(/[.,!?;:)\]}]+$/, '');
+    let url;
+    try { url = new URL(value); } catch { continue; }
+    if (!['http:', 'https:'].includes(url.protocol)) continue;
+    const anchor = document.createElement('a');
+    anchor.href = url.href; anchor.target = '_blank'; anchor.rel = 'noopener noreferrer'; anchor.textContent = value;
+    node.append(text.slice(end, match.index), anchor);
+    end = match.index + value.length;
+  }
+  node.append(text.slice(end));
+}
+function postAuthor(message) {
+  return message.anonymous ? msg('anonymous') : message.author;
+}
+function reference(id) {
+  const message = visibleMessages.get(id);
+  return `${message ? postAuthor(message) : msg('unavailablePost')} · ${id.slice(0, 12)}${message?.text ? ' — ' + message.text.slice(0, 100) : ''}`;
+}
+function richContext(value) {
+  const lines = [];
+  if (value.reply_to) lines.push(msg('replyTo', reference(value.reply_to)));
+  if (value.repost_of) lines.push(msg('repostOf', reference(value.repost_of)));
+  if (value.mentions?.length) lines.push(msg('mentions', value.mentions.map(key => `${visibleSenders.get(key) ?? ''} @${key.slice(0, 12)}`).join(', ')));
+  return lines;
+}
+function renderRichDraft() {
+  const lines = richContext(rich);
+  if (imageReader) lines.push(msg('readingImage'));
+  else if (rich.image) lines.push(`${msg('attachedImage')}: ${rich.image.mime}`);
+  label($('rich-draft'), lines.join('\n')); $('rich-draft').hidden = !lines.length;
+  $('clear-rich').hidden = !hasRich(rich) && !imageReader;
+  $('rich-compose').hidden = !hasRich(rich) && !imageReader;
+}
+function clearRich() {
+  rich = {}; imageSelection++; imageReader?.abort(); imageReader = null; $('image-file').value = ''; renderRichDraft();
+}
+function resetRichRoom() {
+  roomEpoch++; visibleMessages.clear(); visibleSenders.clear(); clearRich();
+  for (const node of messages.children) releaseImage(node);
+}
+$('clear-rich').onclick = () => { clearRich(); controls(); };
+$('pick-image').onclick = () => $('image-file').click();
+$('image-file').onchange = () => {
+  const file = $('image-file').files[0], selection = ++imageSelection;
+  $('image-file').value = '';
+  imageReader?.abort(); imageReader = null;
+  if (!file) { renderRichDraft(); controls(); return; }
+  const mime = imageMime(file);
+  if (!imageTypes.has(mime) || !file.size || file.size > maxImageBytes) {
+    error(msg('imageLimit')); renderRichDraft(); controls(); return;
+  }
+  const reader = imageReader = new FileReader();
+  renderRichDraft(); controls();
+  reader.onloadend = () => {
+    if (selection !== imageSelection) return;
+    imageReader = null;
+    if (typeof reader.result === 'string') {
+      rich = {...rich, image: {mime, data: reader.result.slice(reader.result.indexOf(',') + 1)}};
+      error();
+    } else error(msg('imageReadError'));
+    renderRichDraft(); controls();
+  };
+  reader.readAsDataURL(file);
+};
+function releaseImage(node) {
+  if (node.imageUrl) URL.revokeObjectURL(node.imageUrl);
+  node.imageUrl = null;
+}
+async function viewImage(node, id, button, image, status) {
+  status.hidden = true;
+  if (node.imageUrl) {
+    releaseImage(node); image.removeAttribute('src'); image.hidden = true;
+    label(button, msg('showImage')); return;
+  }
+  const owner = session, guest = owner?.guest, epoch = roomEpoch;
+  if (node.imageLoading) return;
+  if (!guest || owner.recovering) {
+    label(status, msg('imageUnavailable')); status.hidden = false; return;
+  }
+  node.imageLoading = true; button.disabled = true; label(button, msg('loadingImage'));
+  try {
+    const payload = JSON.parse(await guest.image(id));
+    if (owner !== session || guest !== owner.guest || epoch !== roomEpoch || !node.isConnected || !visibleMessages.get(id)?.rich?.image) return;
+    if (!imageTypes.has(payload.mime) || typeof payload.data !== 'string' || payload.data.length > maxImageBase64) throw new Error();
+    let bytes;
+    if (Uint8Array.fromBase64) bytes = Uint8Array.fromBase64(payload.data);
+    else {
+      const binary = atob(payload.data);
+      bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    }
+    if (!bytes.length || bytes.length > maxImageBytes) throw new Error();
+    node.imageUrl = URL.createObjectURL(new Blob([bytes], {type: payload.mime}));
+    image.src = node.imageUrl; image.hidden = false; label(button, msg('hideImage'));
+  } catch {
+    if (owner === session && guest === owner.guest && epoch === roomEpoch && node.isConnected && visibleMessages.get(id)?.rich?.image) {
+      label(status, msg('imageUnavailable')); status.hidden = false;
+    }
+  } finally {
+    if (!node.imageUrl) label(button, msg('showImage'));
+    node.imageLoading = false; button.disabled = false;
+  }
+}
+function appendRichControls(node, m) {
+  const refs = document.createElement('p'); refs.className = 'rich-context';
+  const mentioned = document.createElement('span'); mentioned.className = 'mentioned'; label(mentioned, msg('mentioned'));
+  const actions = document.createElement('details'); actions.className = 'rich-actions';
+  const summary = document.createElement('summary'); label(summary, msg('messageActions'));
+  const menu = document.createElement('div'); menu.className = 'rich-menu';
+  actions.append(summary, menu);
+  const owner = session;
+  for (const [field, title] of [['reply_to', 'reply'], ['mentions', 'mention'], ['repost_of', 'repost']]) {
+    const action = document.createElement('button'); action.type = 'button'; action.dataset.action = field; label(action, msg(title));
+    action.hidden = field === 'mentions' && !m.sender_key;
+    action.onclick = () => {
+      if (owner !== session || !owner?.currentRoom || !node.isConnected) return;
+      if (field === 'mentions') {
+        if (!rich.mentions?.includes(m.sender_key) && (rich.mentions?.length ?? 0) >= 8) { error(msg('mentionLimit')); return; }
+        rich = {...rich, mentions: [...new Set([...(rich.mentions ?? []), m.sender_key])]};
+      } else {
+        rich = {...rich, [field]: m.id};
+        delete rich[field === 'reply_to' ? 'repost_of' : 'reply_to'];
+      }
+      actions.open = false;
+      renderRichDraft(); controls(); draft.focus();
+    };
+    menu.append(action);
+  }
+  const imageButton = document.createElement('button'); imageButton.type = 'button'; imageButton.className = 'image-toggle'; label(imageButton, msg('showImage'));
+  const image = document.createElement('img'); image.className = 'message-image'; image.alt = String(msg('attachedImage')); image.hidden = true;
+  const imageStatus = document.createElement('p'); imageStatus.className = 'rich-context image-status'; imageStatus.setAttribute('role', 'status'); imageStatus.hidden = true;
+  imageButton.onclick = () => viewImage(node, m.id, imageButton, image, imageStatus);
+  image.onerror = () => {
+    if (!node.isConnected || !node.imageUrl) return;
+    releaseImage(node); image.removeAttribute('src'); image.hidden = true;
+    label(imageButton, msg('showImage')); label(imageStatus, msg('imageLoadError')); imageStatus.hidden = false;
+  };
+  node.insertBefore(actions, node.querySelector('.message-text'));
+  node.append(refs, mentioned, imageButton, image, imageStatus);
+}
 function renderMessages(records) {
   const list = $('messages');
   const atEnd = list.scrollHeight - list.clientHeight - list.scrollTop < 8;
+  visibleMessages = new Map(records.map(m => [m.id, m]));
+  visibleSenders = new Map(records.filter(m => m.sender_key).map(m => [m.sender_key, postAuthor(m)]));
   const nodes = new Map(Array.from(list.children, node => [node.dataset.id, node]));
   let next = list.firstElementChild;
   for (const m of records) {
@@ -1148,22 +1312,36 @@ function renderMessages(records) {
       b.type = 'button'; b.className = 'retract'; label(b, msg('withdraw'));
       const owner = session;
       b.onclick = () => { if (owner === session && node.isConnected) mutate(s => s.guest.retract(m.id)); };
-      const text = document.createElement('p'); text.dir = 'auto';
+      const text = document.createElement('p'); text.className = 'message-text'; text.dir = 'auto';
       const author = document.createElement('small'); author.dir = 'auto';
       const mine = document.createElement('span'); mine.className = 'mine'; label(mine, msg('mine'));
       node.append(author, mine, b);
       if (!m.mine && m.sender_key) node.append(senderActions(owner, m.sender_key));
       node.append(text);
+      appendRichControls(node, m);
     }
     nodes.delete(m.id);
     label(node.children[0], m.anonymous ? msg('anonymous') : m.author);
     node.children[1].hidden = !m.mine;
     node.children[2].hidden = !m.retractable;
-    label(node.querySelector('p'), m.text);
+    linkText(node.querySelector('.message-text'), m.text);
+    const value = m.rich ?? {}, lines = richContext(value), refs = node.querySelector('.rich-context');
+    label(refs, lines.join('\n')); refs.hidden = !lines.length;
+    node.querySelector('.mentioned').hidden = !m.mentioned;
+    node.querySelector('.image-toggle').hidden = !value.image;
+    const image = node.querySelector('.message-image');
+    image.alt = String(msg('attachedImage'));
+    if (!value.image) {
+      if (node.imageUrl) {
+        releaseImage(node); image.removeAttribute('src'); image.hidden = true; label(node.querySelector('.image-toggle'), msg('showImage'));
+      }
+      node.querySelector('.image-status').hidden = true;
+    }
     if (node !== next) list.insertBefore(node, next);
     next = node.nextElementSibling;
   }
-  for (const node of nodes.values()) node.remove();
+  for (const node of nodes.values()) { releaseImage(node); node.remove(); }
+  renderRichDraft();
   $('empty').hidden = !!list.children.length;
   if (atEnd) list.scrollTop = list.scrollHeight;
 }
@@ -1358,6 +1536,7 @@ function applySnapshot(s, snapshot) {
     closeSettings(false);
     if (!active && snapshot.hiddenRooms?.some(r => r.id === s.currentRoom?.id && r.visibility === 'blocked') && Array.isArray(snapshot.rooms)) s.mode = 'lobby';
     $('draft').value = '';
+    resetRichRoom();
     $('rename-form').reset();
     $('messages').replaceChildren();
     resetPortableTrip();
@@ -1651,8 +1830,14 @@ $('send').onpointerdown = e => { if (document.activeElement === draft) e.prevent
 $('compose').onsubmit = e => {
   e.preventDefault();
   if ($('send').disabled) return;
-  const text = $('draft').value;
-  mutate(s => s.guest.send(text, postingHandle || undefined, postingTrip), () => { if ($('draft').value === text) $('draft').value = ''; });
+  const text = $('draft').value, value = rich, epoch = roomEpoch, selection = imageSelection;
+  mutate(s => hasRich(value)
+    ? s.guest.send_rich(text, postingHandle || undefined, postingTrip, JSON.stringify(value))
+    : s.guest.send(text, postingHandle || undefined, postingTrip), () => {
+    if (epoch !== roomEpoch) return;
+    if ($('draft').value === text) $('draft').value = '';
+    if (rich === value && selection === imageSelection) clearRich();
+  });
 };
 function traverse(state) {
   const local = state?.engawa === pageKey;

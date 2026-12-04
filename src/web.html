@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="referrer" content="no-referrer">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' blob:; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'">
   <title>engawa — {{Veranda|縁側}}</title>
   <link rel="icon" href="/assets/icon.svg" type="image/svg+xml" sizes="any">
   <style>
@@ -20,6 +20,7 @@
     .welcome { padding-block: 3rem; } .room-head, .send-row { display: flex; align-items: center; justify-content: space-between; gap: 1rem; } .room-head > div { min-width: 0; overflow-wrap: anywhere; } .room-head > button { flex: none; } .messages { max-height: 48vh; overflow: auto; padding: 0 .35rem .35rem 0; } .messages li { border-top: 1px solid var(--line); padding: .65rem 0; } .messages p { white-space: pre-wrap; overflow-wrap: anywhere; margin: .15rem 0 0; } .retract { margin-left: .6rem; font-size: .8rem; padding: 0 .45rem; } #error { color: var(--danger); overflow-wrap: anywhere; } footer { font-size: .85rem; }
     #room-prefs { width: min(32rem, 94vw); max-height: 85dvh; overflow: auto; color: var(--ink); } #room-prefs::backdrop { background: rgb(0 0 0 / .55); } #room-prefs p { overflow-wrap: anywhere; }
     .rooms .room-settings { display: inline-block; width: auto; margin-top: .15rem; padding: .2rem .65rem; font-size: .85rem; } button:disabled { opacity: .6; cursor: default; }
+    .rich-context { color: var(--muted); overflow-wrap: anywhere; white-space: pre-wrap; font-size: .85rem; } .rich-actions { display: flex; flex-wrap: wrap; gap: .25rem; margin-top: .3rem; } .rich-actions button { font-size: .85rem; padding: .15rem .5rem; } .message-image { display: block; max-width: 100%; max-height: 18rem; margin-block: .4rem; object-fit: contain; } .mentioned { color: var(--accent); font-weight: bold; } .messages a { color: var(--accent); }
     @media (max-width: 42rem) { main { grid-template-columns: 1fr; } header { flex-wrap: wrap; } .messages { max-height: 45vh; } }
   </style>
 </head>
@@ -87,7 +88,13 @@
         </details>
         <h2>{{Messages received on this device|この端末に届いた発言}}</h2>
         <ol id="messages" class="messages" aria-label="{{Messages|発言一覧}}" tabindex="0"></ol><p id="no-messages" class="muted">{{No messages received yet.|まだ発言は届いていません。}}</p>
-        <form id="compose" autocomplete="off"><label for="draft">{{Write a message|発言を書く}}</label><textarea id="draft" rows="3" required spellcheck="false"></textarea>
+        <form id="compose" autocomplete="off"><label for="draft">{{Write a message|発言を書く}}</label><textarea id="draft" rows="3" maxlength="1024" spellcheck="false"></textarea>
+          <div id="rich-compose" hidden>
+            <p id="rich-draft" class="rich-context" role="status" hidden></p>
+            <button id="clear-rich" type="button" hidden>{{Clear references and image|参照と画像をクリア}}</button>
+            <label for="image-file">{{Attach image (PNG, JPEG, GIF or WebP, up to 10 MiB, 4096 pixels per side)|画像を添付（PNG・JPEG・GIF・WebP、10 MiBまで、各辺4096ピクセル以下）}}</label>
+            <input id="image-file" type="file" accept="image/png,image/jpeg,image/gif,image/webp,.png,.jpg,.jpeg,.gif,.webp">
+          </div>
           <div class="send-row"><small>{{Ctrl / ⌘ + Enter to send|Ctrl / ⌘ + Enter でも送信}}</small><button class="primary" type="submit">{{Send|送信}}</button></div>
         </form>
       </section>
@@ -119,6 +126,117 @@
     const label = (node, value) => { if (node.textContent !== value) node.textContent = value; };
     let room = null, reading = false, writing = false, version = 0, synced = false;
     let directory = [], hiddenRooms = [], scope, prefId, aliasEdited = false;
+    let richEnabled = false, rich = {}, imageReader = null, imageSelection = 0, roomEpoch = 0;
+    let visibleMessages = new Map(), visibleSenders = new Map();
+    const imageTypes = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
+    const maxImageBytes = 10 * 1024 * 1024, maxImageBase64 = Math.ceil(maxImageBytes / 3) * 4;
+    function imageMime(file) {
+      const type = file.type.toLowerCase();
+      if (type === 'image/jpg') return 'image/jpeg';
+      if (type && type !== 'application/octet-stream') return type;
+      const extension = file.name.toLowerCase().split('.').pop();
+      return `image/${extension === 'jpg' ? 'jpeg' : extension}`;
+    }
+    const hasRich = value => !!(value.reply_to || value.repost_of || value.mentions?.length || value.image);
+    function linkText(node, text) {
+      if (node.textContent === text) return;
+      node.replaceChildren();
+      let end = 0;
+      for (const match of text.matchAll(/https?:\/\/[^\s<>"'`]+/gi)) {
+        const value = match[0].replace(/[.,!?;:)\]}]+$/, '');
+        let url;
+        try { url = new URL(value); } catch { continue; }
+        if (!['http:', 'https:'].includes(url.protocol)) continue;
+        const anchor = document.createElement('a');
+        anchor.href = url.href; anchor.target = '_blank'; anchor.rel = 'noopener noreferrer'; anchor.textContent = value;
+        node.append(text.slice(end, match.index), anchor);
+        end = match.index + value.length;
+      }
+      node.append(text.slice(end));
+    }
+    function reference(id) {
+      const message = visibleMessages.get(id);
+      return message ? `${message.author} · ${id.slice(0, 12)}${message.text ? ' — ' + message.text.slice(0, 100) : ''}` : `{{Unavailable post|参照できない発言}} · ${id.slice(0, 12)}`;
+    }
+    function context(value) {
+      const lines = [];
+      if (value.reply_to) lines.push(`{{Reply to|返信先}}: ${reference(value.reply_to)}`);
+      if (value.repost_of) lines.push(`{{Repost of|再投稿元}}: ${reference(value.repost_of)}`);
+      if (value.mentions?.length) lines.push(`{{Mentions|メンション}}: ${value.mentions.map(key => `${visibleSenders.get(key) ?? ''} @${key.slice(0, 12)}`).join(', ')}`);
+      return lines;
+    }
+    function renderDraft() {
+      const lines = context(rich);
+      if (imageReader) lines.push('{{Reading image…|画像を読み込み中…}}');
+      else if (rich.image) lines.push(`{{Attached image|添付画像}}: ${rich.image.mime}`);
+      label($('rich-draft'), lines.join('\n')); $('rich-draft').hidden = !lines.length;
+      $('clear-rich').hidden = !hasRich(rich) && !imageReader;
+      const text = $('draft').value;
+      $('compose').querySelector('[type=submit]').disabled = !!imageReader || (!text.trim() && !(richEnabled && (rich.image || rich.repost_of)));
+    }
+    function clearRich() {
+      rich = {}; imageSelection++; imageReader?.abort(); imageReader = null; $('image-file').value = ''; renderDraft();
+    }
+    $('clear-rich').onclick = clearRich;
+    $('draft').oninput = renderDraft;
+    $('image-file').onchange = () => {
+      const file = $('image-file').files[0], selection = ++imageSelection;
+      $('image-file').value = '';
+      imageReader?.abort(); imageReader = null;
+      if (!file) { renderDraft(); return; }
+      const mime = imageMime(file);
+      if (!imageTypes.has(mime) || !file.size || file.size > maxImageBytes) {
+        error('{{Choose a PNG, JPEG, GIF or WebP image up to 10 MiB and 4096 pixels per side.|10 MiB以下、各辺4096ピクセル以下のPNG・JPEG・GIF・WebP画像を選んでください。}}'); renderDraft(); return;
+      }
+      const reader = imageReader = new FileReader();
+      renderDraft();
+      reader.onloadend = () => {
+        if (selection !== imageSelection) return;
+        imageReader = null;
+        if (typeof reader.result === 'string') {
+          rich = {...rich, image: {mime, data: reader.result.slice(reader.result.indexOf(',') + 1)}};
+          error('');
+        } else error('{{Could not read image.|画像を読み込めませんでした。}}');
+        renderDraft();
+      };
+      reader.readAsDataURL(file);
+    };
+    function releaseImage(node) {
+      if (node.imageUrl) URL.revokeObjectURL(node.imageUrl);
+      node.imageUrl = null;
+    }
+    async function viewImage(node, id, button, image, status) {
+      status.hidden = true;
+      if (node.imageUrl) {
+        releaseImage(node); image.removeAttribute('src'); image.hidden = true;
+        label(button, '{{Show image|画像を表示}}'); return;
+      }
+      const epoch = roomEpoch;
+      button.disabled = true; label(button, '{{Loading image…|画像を取得中…}}');
+      try {
+        const payload = await api('image', {id});
+        if (epoch !== roomEpoch || !node.isConnected || !visibleMessages.get(id)?.rich?.image) return;
+        if (!imageTypes.has(payload.mime) || typeof payload.data !== 'string' || payload.data.length > maxImageBase64) throw new Error();
+        let bytes;
+        if (Uint8Array.fromBase64) bytes = Uint8Array.fromBase64(payload.data);
+        else {
+          const binary = atob(payload.data);
+          bytes = new Uint8Array(binary.length);
+          for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+        }
+        if (!bytes.length || bytes.length > maxImageBytes) throw new Error();
+        node.imageUrl = URL.createObjectURL(new Blob([bytes], {type: payload.mime}));
+        image.src = node.imageUrl; image.hidden = false; label(button, '{{Hide image|画像を隠す}}');
+      } catch {
+        if (epoch === roomEpoch && node.isConnected && visibleMessages.get(id)?.rich?.image) {
+          label(status, '{{Image unavailable. A peer holding it may be offline. Try again later.|画像を取得できません。画像を保持する参加者がオフラインかもしれません。時間をおいて再試行してください。}}');
+          status.hidden = false;
+        }
+      } finally {
+        if (!node.imageUrl) label(button, '{{Show image|画像を表示}}');
+        button.disabled = false;
+      }
+    }
     const prefs = $('room-prefs');
     const findRoom = id => directory.find(r => r.id === id) ?? hiddenRooms.find(r => r.id === id);
     const visibilityLabel = v => v === 'blocked' ? '{{Blocked on this device|この端末でブロック中}}'
@@ -189,7 +307,7 @@
       if (body) { options.headers['Content-Type'] = 'application/json'; options.body = JSON.stringify(body); }
       const response = await fetch('/api/' + op, options);
       if (!response.ok) throw new Error(await response.text() || 'HTTP ' + response.status);
-      if (!body) return response.json();
+      if (!body || op === 'image') return response.json();
     }
     // Keep existing controls in the DOM when polling, including the focused button.
     function reconcile(list, records, create, update) {
@@ -277,7 +395,35 @@
         label($('filter-sender'), owner.textContent + ' · ' + li.dataset.sender.slice(0, 12));
         target.hidden = false; $('moderation').open = true; $('mute').focus();
       };
-      li.append(owner, badge, button, text, filter); return li;
+      const refs = document.createElement('p'); refs.className = 'rich-context';
+      const mentioned = document.createElement('span'); mentioned.className = 'mentioned'; mentioned.textContent = '{{Mentioned you|あなたへのメンション}}';
+      const actions = document.createElement('div'); actions.className = 'rich-actions';
+      for (const [field, title] of [['reply_to', '{{Reply|返信}}'], ['mentions', '{{Mention|メンション}}'], ['repost_of', '{{Repost|再投稿}}']]) {
+        const action = document.createElement('button'); action.type = 'button'; action.textContent = title;
+        action.onclick = () => {
+          if (!richEnabled || !room || !li.isConnected) return;
+          if (field === 'mentions') {
+            if (!li.dataset.sender) return;
+            if (!rich.mentions?.includes(li.dataset.sender) && (rich.mentions?.length ?? 0) >= 8) { error('{{Up to 8 mentions per post.|メンションは1件につき8人までです。}}'); return; }
+            rich = {...rich, mentions: [...new Set([...(rich.mentions ?? []), li.dataset.sender])]};
+          } else {
+            rich = {...rich, [field]: id};
+            delete rich[field === 'reply_to' ? 'repost_of' : 'reply_to'];
+          }
+          renderDraft(); $('draft').focus();
+        };
+        actions.append(action);
+      }
+      const imageButton = document.createElement('button'); imageButton.type = 'button'; imageButton.className = 'image-toggle'; imageButton.textContent = '{{Show image|画像を表示}}';
+      const image = document.createElement('img'); image.className = 'message-image'; image.alt = '{{Attached image|添付画像}}'; image.hidden = true;
+      const imageStatus = document.createElement('p'); imageStatus.className = 'rich-context image-status'; imageStatus.setAttribute('role', 'status'); imageStatus.hidden = true;
+      imageButton.onclick = () => viewImage(li, id, imageButton, image, imageStatus);
+      image.onerror = () => {
+        if (!li.isConnected || !li.imageUrl) return;
+        releaseImage(li); image.removeAttribute('src'); image.hidden = true;
+        label(imageButton, '{{Show image|画像を表示}}'); label(imageStatus, '{{Could not display image.|画像を表示できませんでした。}}'); imageStatus.hidden = false;
+      };
+      li.append(owner, badge, button, text, filter, refs, mentioned, actions, imageButton, image, imageStatus); return li;
     }
     function renderRules(rules) {
       $('moderation').hidden = !rules;
@@ -304,8 +450,13 @@
       if (changed) {
         $('draft').value = ''; $('filter-word').value = ''; $('moderation').open = false; $('filter-target').hidden = true;
         delete $('filter-target').dataset.sender; label($('filter-sender'), '');
+        roomEpoch++; clearRich();
+        for (const node of $('messages').children) releaseImage(node);
+        $('messages').replaceChildren();
       }
       room = state.room;
+      richEnabled = state.rich_messages === true;
+      $('rich-compose').hidden = !richEnabled;
       label($('status'), state.status);
       label($('veranda-name'), state.veranda ?? '{{Public veranda|みんなの縁側}}');
       label($('welcome-title'), state.veranda ?? '{{Take a break on the veranda.|作業の合間に、縁側へ。}}');
@@ -349,11 +500,24 @@
         ? `{{. This device keeps up to ${state.history.posts} received messages per room for ${state.history.days} days. Messages older than 7 days cannot be retracted.|。この端末は受信した発言を部屋ごとに直近${state.history.days}日・最大${state.history.posts}件保存します。7日を過ぎた発言は取り消せません。}}`
         : '{{. Received messages stay in memory until shutdown (the last 16 rooms, up to 200 messages per room from the last 7 days). Messages sent while you were away are not synced.|。入室中に受け取った発言だけを、終了までメモリに保持します（最近の16部屋、各部屋は直近7日・最大200件）。退室中の発言は補完されません。}}') : '');
       const list = $('messages'), atEnd = list.scrollHeight - list.scrollTop - list.clientHeight < 6;
+      visibleMessages = new Map(state.messages.map(message => [message.id, message]));
+      visibleSenders = new Map(state.messages.filter(m => m.sender_key).map(m => [m.sender_key, m.author]));
+      for (const node of list.children) if (!visibleMessages.has(node.dataset.id)) releaseImage(node);
       reconcile(list, state.messages, messageRow, (li, m) => {
-        label(li.children[0], m.author); li.children[1].hidden = !m.mine; li.children[2].hidden = !m.retractable; label(li.children[3], m.text);
+        label(li.children[0], m.author); li.children[1].hidden = !m.mine; li.children[2].hidden = !m.retractable; linkText(li.children[3], m.text);
         li.dataset.sender = m.sender_key ?? '';
         li.children[4].hidden = m.mine || !m.sender_key || !state.moderation;
+        const value = m.rich ?? {}, lines = context(value);
+        label(li.children[5], lines.join('\n')); li.children[5].hidden = !lines.length;
+        li.children[6].hidden = !m.mentioned;
+        li.children[7].hidden = !richEnabled; li.children[7].children[1].hidden = !m.sender_key;
+        li.children[8].hidden = !value.image;
+        if (!value.image) {
+          if (li.imageUrl) { releaseImage(li); li.children[9].removeAttribute('src'); li.children[9].hidden = true; label(li.children[8], '{{Show image|画像を表示}}'); }
+          li.children[10].hidden = true;
+        }
       });
+      renderDraft();
       $('no-messages').hidden = !!state.messages.length;
       renderRules(state.moderation);
       if (changed || atEnd) list.scrollTop = list.scrollHeight;
@@ -391,7 +555,17 @@
       const id = room;
       if (id && confirm(`{{Close |}}${findRoom(id)?.name}{{? This cannot be undone. Other peers will learn about the closure when they connect. Messages already received are not erased.| を閉じますか？ 元に戻せません。接続した相手に順次伝わりますが、受信済みの発言は消えません。}}`)) act('close', {id});
     };
-    $('compose').onsubmit = e => { e.preventDefault(); const text = $('draft').value; if (room && text.trim()) act('send', {text}, () => { if ($('draft').value === text) $('draft').value = ''; }); };
+    $('compose').onsubmit = e => {
+      e.preventDefault();
+      const text = $('draft').value, value = rich, epoch = roomEpoch, selection = imageSelection;
+      if (!room || imageReader || (!text.trim() && !(richEnabled && (value.image || value.repost_of)))) return;
+      if (new TextEncoder().encode(text).length > 1024) { error('{{Posts may contain up to 1024 bytes of text.|本文は1024バイトまでです。}}'); return; }
+      act('send', richEnabled && hasRich(value) ? {text, rich: value} : {text}, () => {
+        if (epoch !== roomEpoch) return;
+        if ($('draft').value === text) $('draft').value = '';
+        if (rich === value && selection === imageSelection) clearRich();
+      });
+    };
     document.addEventListener('visibilitychange', () => {
       if (!document.hidden && token) { synced = false; version++; setInvite(''); setLobbyInvite(''); refresh(); }
     });

@@ -2,7 +2,9 @@
 mod session;
 mod wire;
 
-use std::io::{self, Write};
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -11,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::{broadcast, watch};
 
-use crate::protocol::POSTS;
+use crate::protocol::{MAX_IMAGE_BYTES, POSTS, RichInput, UploadImage};
 pub(super) use session::Profile;
 
 #[derive(Subcommand)]
@@ -35,9 +37,29 @@ pub(super) enum Chat {
     /// Queue one message locally. Success does not imply that another peer received it.
     Send {
         room: String,
+        #[arg(default_value = "")]
         text: String,
+        /// Reply to the message with this ID.
+        #[arg(long)]
+        reply_to: Option<String>,
+        /// Repost the message with this ID.
+        #[arg(long)]
+        repost_of: Option<String>,
+        /// Mention a room posting key; repeat for multiple people.
+        #[arg(long)]
+        mention: Vec<String>,
+        /// Attach a PNG, JPEG, GIF or WebP image (up to 10 MiB).
+        #[arg(long)]
+        image: Option<PathBuf>,
         #[arg(long)]
         json: bool,
+    },
+    /// Save a visible message's image to a new local file.
+    Image {
+        room: String,
+        id: String,
+        #[arg(long)]
+        out: PathBuf,
     },
     /// Stream a room snapshot followed by new message and removal events until interrupted.
     Watch {
@@ -144,6 +166,12 @@ pub(crate) enum Operation {
     Send {
         room: String,
         text: String,
+        #[serde(default)]
+        rich: RichInput,
+    },
+    Image {
+        room: String,
+        id: String,
     },
     Watch {
         room: String,
@@ -173,16 +201,84 @@ impl Reply {
     }
 }
 
+fn read_image(path: &Path) -> Result<UploadImage> {
+    ensure!(
+        fs::metadata(path)?.is_file(),
+        "image must be a regular file"
+    );
+    let file = File::open(path)?;
+    let meta = file.metadata()?;
+    ensure!(
+        meta.is_file() && meta.len() <= MAX_IMAGE_BYTES as u64,
+        "image must be a regular file of at most 10 MiB"
+    );
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take(MAX_IMAGE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    UploadImage::from_bytes(&bytes)
+}
+
+pub(super) fn save_image(path: &Path, value: Value) -> Result<()> {
+    if let Some(error) = value.get("error").and_then(Value::as_str) {
+        bail!("{error}");
+    }
+    let image: UploadImage = serde_json::from_value(value)?;
+    let bytes = image.bytes()?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    file.write_all(&bytes)?;
+    file.persist_noclobber(path)
+        .context("cannot save image without overwriting")?;
+    Ok(())
+}
+
+fn display_refs(out: &mut impl Write, rich: &Value) -> Result<()> {
+    for (field, label) in [("reply_to", "reply to"), ("repost_of", "repost of")] {
+        if let Some(id) = rich[field].as_str() {
+            writeln!(out, "  [{label} {id}]")?;
+        }
+    }
+    if let Some(mentions) = rich["mentions"].as_array() {
+        for key in mentions.iter().filter_map(Value::as_str) {
+            writeln!(out, "  [mention {key}]")?;
+        }
+    }
+    Ok(())
+}
+
 impl Chat {
-    fn split(self) -> (Operation, bool) {
-        match self {
+    fn split(self) -> Result<(Operation, bool, Option<PathBuf>)> {
+        let (op, json) = match self {
             Self::Rooms { hidden, json } => (Operation::Rooms { hidden }, json),
             Self::RoomPref { room, action, json } => (Operation::RoomPref { room, action }, json),
             Self::Read { room, limit, json } => (Operation::Read { room, limit }, json),
-            Self::Send { room, text, json } => (Operation::Send { room, text }, json),
+            Self::Send {
+                room,
+                text,
+                reply_to,
+                repost_of,
+                mention,
+                image,
+                json,
+            } => {
+                let rich = RichInput {
+                    reply_to,
+                    repost_of,
+                    mentions: mention,
+                    image: image.as_deref().map(read_image).transpose()?,
+                };
+                (Operation::Send { room, text, rich }, json)
+            }
+            Self::Image { room, id, out } => {
+                return Ok((Operation::Image { room, id }, false, Some(out)));
+            }
             Self::Watch { room, jsonl } => (Operation::Watch { room }, jsonl),
             Self::Moderate { room, action, json } => (Operation::Moderate { room, action }, json),
-        }
+        };
+        Ok((op, json, None))
     }
 }
 
@@ -248,12 +344,27 @@ fn display_to(op: &Operation, value: &Value, json: bool, out: &mut impl Write) -
                         m["author"].as_str().unwrap_or("Anonymous"),
                         m["text"].as_str().unwrap_or_default()
                     )?;
+                    if m["mentioned"] == true {
+                        writeln!(out, "  [mentions you]")?;
+                    }
+                    let rich = &m["rich"];
+                    display_refs(out, rich)?;
+                    if let Some(image) = rich.get("image") {
+                        writeln!(
+                            out,
+                            "  [image {} ({} bytes), id {} — use `engawa image ROOM ID --out PATH`]",
+                            image["mime"].as_str().unwrap_or_default(),
+                            image["size"],
+                            m["id"].as_str().unwrap_or_default()
+                        )?;
+                    }
                 }
                 writeln!(out, "(local snapshot; peer history may be incomplete)")?;
             }
             Operation::Send { .. } => {
                 writeln!(out, "Queued locally; peer delivery is not confirmed.")?
             }
+            Operation::Image { .. } => unreachable!("image export is handled by the CLI session"),
             Operation::Watch { .. } => ensure!(false, "watch requires --jsonl"),
             Operation::Moderate { .. } | Operation::RoomPref { .. } => {
                 serde_json::to_writer_pretty(&mut *out, value)?;
@@ -269,6 +380,28 @@ fn display_to(op: &Operation, value: &Value, json: bool, out: &mut impl Write) -
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn image_export_never_overwrites_and_upload_reads_are_bounded() -> Result<()> {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("source.gif");
+        let output = dir.path().join("output.gif");
+        let bytes =
+            STANDARD.decode("R0lGODlhAQABAIAAAP///wAAACH5BAEAAAAALAAAAAABAAEAAAICRAEAOw==")?;
+        fs::write(&source, &bytes)?;
+        let image = read_image(&source)?;
+        save_image(&output, serde_json::to_value(&image)?)?;
+        assert_eq!(fs::read(&output)?, bytes);
+        fs::write(&output, b"keep this")?;
+        assert!(save_image(&output, serde_json::to_value(&image)?).is_err());
+        assert_eq!(fs::read(&output)?, b"keep this");
+        let too_large = File::options().write(true).open(&source)?;
+        too_large.set_len(MAX_IMAGE_BYTES as u64 + 1)?;
+        assert!(read_image(&source).is_err());
+        Ok(())
+    }
 
     #[test]
     fn empty_rooms_display_explains_how_to_create_or_check_hidden_rooms() -> Result<()> {
