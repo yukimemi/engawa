@@ -30,7 +30,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::{
     Action, Command,
-    blob::{self, BlobHandler, BlobKey, Lookup},
+    blob::{self, BlobHandler, BlobKey, Kind, Lookup},
     directory::{Directory, Rooms},
     history::LIVE_ROOMS,
     invite::{Bootstrap, Invite},
@@ -46,6 +46,7 @@ use crate::{
     scope::Scope,
     storage,
     sync_rooms::{BACKGROUND_LIMIT, Rotation},
+    thumbnail::Preview,
     transcript::{Incoming, LiveBlobs, Messages, Transcript},
 };
 
@@ -115,6 +116,7 @@ impl Joined {
         now: i64,
         outgoing: bool,
         upload: Option<&[u8]>,
+        preview: Option<&[u8]>,
     ) -> Result<(bool, Option<Vec<u8>>)> {
         let merged = storage::put(
             &self.scope,
@@ -122,6 +124,7 @@ impl Joined {
             &record,
             now,
             upload,
+            preview,
         )
         .await
         .map_err(|e| {
@@ -373,6 +376,7 @@ pub struct Session {
     sequence: u64,
     lookups: mpsc::Receiver<Lookup>,
     live_blobs: LiveBlobs,
+    live_thumbnails: LiveBlobs,
     scope: Scope,
     management: Registry,
     prefs: Preferences,
@@ -404,16 +408,20 @@ pub(super) fn open_room_packet(scope: &Scope, topic: TopicId, wire: &[u8]) -> Op
 
 enum ImageStart {
     Cached(String),
-    Fetch(BlobKey, Vec<EndpointId>),
+    Fetch(BlobKey, String, Vec<EndpointId>),
 }
 
 type ImageReply = oneshot::Sender<Result<String>>;
 type ImageFetch = Pin<Box<dyn Future<Output = (BlobKey, ImageReply, Result<Vec<u8>>)>>>;
 
-fn image_json(key: &BlobKey, bytes: &[u8]) -> Result<String> {
-    Ok(serde_json::to_string(&UploadImage::from_verified(
-        &key.image, bytes,
-    ))?)
+fn image_json(kind: Kind, key: &BlobKey, author: &str, bytes: &[u8]) -> Result<String> {
+    let image = match kind {
+        Kind::Original => UploadImage::from_verified(&key.image, bytes),
+        Kind::Thumbnail => Preview::verified(bytes, key, author)
+            .context(image_missing())?
+            .upload(),
+    };
+    Ok(serde_json::to_string(&image)?)
 }
 
 fn image_missing() -> &'static str {
@@ -516,7 +524,14 @@ impl Session {
         *owner = Some(
             Router::builder(ep.clone())
                 .accept(iroh_gossip::ALPN, gossip.clone())
-                .accept(blob::ALPN, BlobHandler::new(scope.clone(), ep.id(), lookup))
+                .accept(
+                    blob::ALPN,
+                    BlobHandler::new(scope.clone(), ep.id(), lookup.clone()),
+                )
+                .accept(
+                    blob::THUMBNAIL_ALPN,
+                    BlobHandler::thumbnail(scope.clone(), ep.id(), lookup),
+                )
                 .spawn(),
         );
         ep.online().await;
@@ -530,6 +545,7 @@ impl Session {
             sequence: 0,
             lookups,
             live_blobs: LiveBlobs::default(),
+            live_thumbnails: LiveBlobs::thumbnails(),
             scope,
             management,
             prefs,
@@ -1537,11 +1553,17 @@ impl Session {
             }
         };
         let r = self.room.as_mut().expect("writable room");
+        let preview = match (&packet, &upload) {
+            (Packet::Item(record), Some(bytes)) => r.transcript.preview(record, bytes),
+            _ => None,
+        };
         if r.transcript.retained() {
             let Packet::Item(record) = packet else {
                 unreachable!()
             };
-            let (changed, wire) = r.commit(record, t, true, upload.as_deref()).await?;
+            let (changed, wire) = r
+                .commit(record, t, true, upload.as_deref(), preview.as_deref())
+                .await?;
             let cleared = self.notice.take().is_some();
             if let Some(wire) = wire
                 && self.broadcast(wire).await.is_err()
@@ -1567,7 +1589,11 @@ impl Session {
                 r.transcript.attachment(&post) == Some(&image),
                 "Could not retain image post"
             );
-            self.live_blobs.insert(BlobKey { room, post, image }, bytes);
+            let key = BlobKey { room, post, image };
+            if let Some(preview) = preview {
+                self.live_thumbnails.insert(key.clone(), preview);
+            }
+            self.live_blobs.insert(key, bytes);
             self.broadcast(wire).await?;
             return Ok(changed);
         }
@@ -1608,43 +1634,61 @@ impl Session {
         })
     }
 
-    async fn start_image(&mut self, id: &str) -> Result<ImageStart> {
+    async fn start_image(&mut self, id: &str, kind: Kind) -> Result<ImageStart> {
         let key = self.active_image(id).await?;
         let r = self.room.as_ref().expect("active image");
+        let author = &r
+            .transcript
+            .visible_record(id)
+            .context(image_missing())?
+            .author;
         if r.transcript.retained() {
-            if let Some(bytes) = storage::blob(&r.scope, &key, now(), false).await? {
-                return Ok(ImageStart::Cached(image_json(&key, &bytes)?));
+            if let Some(bytes) = storage::blob(&r.scope, &key, now(), false, kind).await? {
+                return Ok(ImageStart::Cached(image_json(kind, &key, author, &bytes)?));
             }
-        } else if let Some(bytes) = self.live_blobs.get(&key) {
-            return Ok(ImageStart::Cached(image_json(&key, bytes)?));
+        } else if let Some(bytes) = self.live_cache(kind).get(&key) {
+            return Ok(ImageStart::Cached(image_json(kind, &key, author, bytes)?));
         }
         // Neighbors first, then the directory's room member and history-holder hints.
         let mut candidates: Vec<_> = r.sub.rx.neighbors().collect();
         candidates.extend(self.peers(r.sub.topic));
-        Ok(ImageStart::Fetch(key, candidates))
+        Ok(ImageStart::Fetch(key, author.clone(), candidates))
     }
 
-    async fn finish_image(&mut self, key: BlobKey, bytes: Vec<u8>) -> Result<String> {
+    fn live_cache(&self, kind: Kind) -> &LiveBlobs {
+        match kind {
+            Kind::Original => &self.live_blobs,
+            Kind::Thumbnail => &self.live_thumbnails,
+        }
+    }
+
+    fn live_cache_mut(&mut self, kind: Kind) -> &mut LiveBlobs {
+        match kind {
+            Kind::Original => &mut self.live_blobs,
+            Kind::Thumbnail => &mut self.live_thumbnails,
+        }
+    }
+
+    async fn finish_image(&mut self, key: BlobKey, bytes: Vec<u8>, kind: Kind) -> Result<String> {
         ensure!(self.active_image(&key.post).await? == key, image_missing());
         let r = self.room.as_ref().expect("active image");
+        let record = r
+            .transcript
+            .visible_record(&key.post)
+            .context(image_missing())?;
+        let json = image_json(kind, &key, &record.author, &bytes)?;
         if r.transcript.retained() {
-            let record = r
-                .transcript
-                .visible_record(&key.post)
-                .context(image_missing())?;
             ensure!(
-                storage::cache_blob(&r.scope, &key, record, &bytes, now()).await?,
+                storage::cache_blob(&r.scope, &key, record, &bytes, now(), kind).await?,
                 image_missing()
             );
-        }
-        let json = image_json(&key, &bytes)?;
-        if !r.transcript.retained() {
-            self.live_blobs.insert(key, bytes);
+        } else {
+            self.live_cache_mut(kind).insert(key, bytes);
         }
         Ok(json)
     }
 
-    async fn lookup_blob(&mut self, key: &BlobKey) -> Result<Option<Vec<u8>>> {
+    async fn lookup_blob(&mut self, key: &BlobKey, kind: Kind) -> Result<Option<Vec<u8>>> {
         self.refresh_prefs().await?;
         let Some(topic) = room_topic(&key.room) else {
             return Ok(None);
@@ -1673,7 +1717,7 @@ impl Session {
         }
         if room.history {
             let scope = self.scope.scope_id().unwrap_or_else(|| "public".into());
-            return storage::blob(&scope, key, now(), true).await;
+            return storage::blob(&scope, key, now(), true, kind).await;
         }
         // Parked live-only transcripts are local display caches, not history providers.
         let Some(r) = self.room.as_mut().filter(|r| r.sub.topic == topic) else {
@@ -1685,7 +1729,7 @@ impl Session {
         if r.transcript.shared_image(&key.post, t) != Some(&key.image) {
             return Ok(None);
         }
-        Ok(self.live_blobs.get(key).map(<[u8]>::to_vec))
+        Ok(self.live_cache(kind).get(key).map(<[u8]>::to_vec))
     }
 
     fn prune_live_blobs(&mut self) {
@@ -1695,13 +1739,15 @@ impl Session {
             .as_ref()
             .into_iter()
             .flat_map(|lobby| lobby.cache.iter());
-        self.live_blobs.retain(|key| {
+        let keep = |key: &BlobKey| {
             active.into_iter().chain(parked.clone()).any(|t| {
                 !t.retained()
                     && t.room().id == key.room
                     && t.attachment(&key.post) == Some(&key.image)
             })
-        });
+        };
+        self.live_blobs.retain(&keep);
+        self.live_thumbnails.retain(keep);
     }
 
     fn writable(&mut self) -> Result<&mut Joined> {
@@ -1879,7 +1925,7 @@ impl Session {
                 let changed = r.transcript.expire(t) || reloaded;
                 match r.transcript.receive(packet, t)? {
                     Incoming::Verified(record) if r.transcript.retained() => {
-                        match r.commit(record, t, false, None).await {
+                        match r.commit(record, t, false, None, None).await {
                             Ok((visible, _)) => Ok((visible || changed, true)),
                             Err(_) if self.prefs.blocked_now(&r.transcript.room().id).await? => {
                                 self.refresh_prefs().await?;
@@ -2029,6 +2075,7 @@ impl Session {
         ));
         let mut relays = relay_events.stream();
         let mut fetches = FuturesUnordered::<ImageFetch>::new();
+        let mut previews = FuturesUnordered::<ImageFetch>::new();
         loop {
             // There is no forwarding task for a room: replacing its subscription drops
             // the old receiver (and any buffered events) before the next poll.
@@ -2064,13 +2111,21 @@ impl Session {
                     }
                 }
                 Some(lookup) = self.lookups.recv() => {
-                    let bytes = self.lookup_blob(&lookup.key).await.ok().flatten();
+                    let bytes = self.lookup_blob(&lookup.key, lookup.kind).await.ok().flatten();
                     let _ = lookup.reply.send(bytes);
                     false
                 }
                 Some((key, reply, bytes)) = fetches.next(), if !fetches.is_empty() => {
                     let result = match bytes {
-                        Ok(bytes) => self.finish_image(key, bytes).await,
+                        Ok(bytes) => self.finish_image(key, bytes, Kind::Original).await,
+                        Err(err) => Err(err),
+                    };
+                    let _ = reply.send(result);
+                    false
+                }
+                Some((key, reply, bytes)) = previews.next(), if !previews.is_empty() => {
+                    let result = match bytes {
+                        Ok(bytes) => self.finish_image(key, bytes, Kind::Thumbnail).await,
                         Err(err) => Err(err),
                     };
                     let _ = reply.send(result);
@@ -2084,10 +2139,19 @@ impl Session {
                             if changed && (self.lobby.is_some() || self.room.is_some()) { self.update(callback).await?; }
                             let _ = reply.send(result.map(|_| ()));
                         }
-                        Some(Command::Image(id, reply)) => {
-                            match self.start_image(&id).await {
+                        Some(Command::Image(id, kind, reply)) => {
+                            match self.start_image(&id, kind).await {
                                 Ok(ImageStart::Cached(json)) => { let _ = reply.send(Ok(json)); }
-                                Ok(ImageStart::Fetch(key, candidates)) if fetches.len() < 4 => {
+                                Ok(ImageStart::Fetch(key, author, candidates))
+                                    if kind == Kind::Thumbnail && previews.len() < 2 => {
+                                    let endpoint = endpoint.clone();
+                                    let scope = self.scope.clone();
+                                    previews.push(Box::pin(async move {
+                                        let result = blob::fetch_thumbnail(&endpoint, &scope, &key, &author, candidates).await;
+                                        (key, reply, result)
+                                    }));
+                                }
+                                Ok(ImageStart::Fetch(key, _, candidates)) if kind == Kind::Original && fetches.len() < 4 => {
                                     let endpoint = endpoint.clone();
                                     let scope = self.scope.clone();
                                     fetches.push(Box::pin(async move {

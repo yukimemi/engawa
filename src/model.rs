@@ -777,7 +777,20 @@ impl Model {
             unreachable!()
         };
         let room = j.room.id.clone();
-        self.apply_room_with_upload(&room, record, &bytes, upload.as_deref())?
+        // Generate before holding the profile's write lock. The signed preview is
+        // inserted only if the original record and bytes are admitted together.
+        let preview = upload.as_deref().and_then(|original| {
+            let image = record.rich_data()?.image.as_ref()?;
+            let key = crate::blob::BlobKey {
+                room: room.clone(),
+                post: record.id(&room),
+                image: image.clone(),
+            };
+            crate::thumbnail::Preview::create(&j.key, &key, original)?
+                .encode()
+                .ok()
+        });
+        self.apply_room_with_upload(&room, record, &bytes, upload.as_deref(), preview.as_deref())?
             .require_send(self.language)?;
         Ok(vec![Cmd::Send(bytes)])
     }
@@ -790,7 +803,7 @@ impl Model {
     }
 
     fn apply_room(&mut self, id: &str, rec: Record, bytes: &[u8]) -> Result<Admission> {
-        self.apply_room_with_upload(id, rec, bytes, None)
+        self.apply_room_with_upload(id, rec, bytes, None, None)
     }
 
     fn apply_room_with_upload(
@@ -799,6 +812,7 @@ impl Model {
         rec: Record,
         bytes: &[u8],
         upload: Option<&[u8]>,
+        preview: Option<&[u8]>,
     ) -> Result<Admission> {
         let foreground = self.joined.as_ref().is_some_and(|j| j.room.id == id);
         let mut no_watchers = None;
@@ -870,6 +884,9 @@ impl Model {
                     .and_then(|r| r.image.as_ref())
                     .context("missing image descriptor")?;
                 attachments::store(tx, room, &id, image, upload, j.room.history)?;
+                if let Some(wire) = preview {
+                    attachments::store_thumbnail(tx, room, &id, wire, j.room.history)?;
+                }
             }
         } else if !j.room.history {
             floor = tx.query_row("SELECT stamp,id FROM records WHERE room=?1 AND dead=1 ORDER BY stamp DESC,id DESC LIMIT 1 OFFSET ?2", params![room, POSTS as i64], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;

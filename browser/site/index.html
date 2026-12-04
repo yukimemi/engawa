@@ -90,6 +90,8 @@
     #messages .sender-actions summary { padding: .2rem .4rem; min-height: 44px; }
     #messages .retract { padding-inline: .5rem; }
     .rich-context { color: var(--muted); overflow-wrap: anywhere; white-space: pre-wrap; font-size: .85rem; } #messages .rich-actions { display: inline-block; margin: 0; border: 0; padding: 0; vertical-align: middle; font-size: .85rem; } #messages .rich-actions[open] { display: block; } #messages .rich-actions summary { min-height: 44px; padding: .6rem .35rem; color: var(--muted); } .rich-menu { display: flex; flex-wrap: wrap; gap: .25rem; } .rich-menu button { font-size: .85rem; padding: .15rem .5rem; } .message-image { display: block; max-width: 100%; max-height: 18rem; margin-block: .4rem; object-fit: contain; } .mentioned { color: var(--accent); font-weight: bold; font-size: .85rem; } #messages a { color: var(--accent); }
+    .image-toggle { display: inline-flex; flex-direction: column; align-items: center; gap: .25rem; padding: .3rem; max-width: 100%; } .thumbnail-image { display: block; width: 10rem; max-width: 100%; height: 7.5rem; object-fit: contain; }
+    #mention-suggestions { grid-column: 1 / -1; max-height: min(10rem, 25dvh); overflow: auto; overscroll-behavior: contain; border: 1px solid var(--line); border-radius: .5rem; padding: .15rem; background: var(--panel); } #mention-suggestions button { display: block; width: 100%; text-align: start; overflow-wrap: anywhere; border-color: transparent; padding: .25rem .5rem; } #mention-suggestions [aria-selected="true"] { background: color-mix(in srgb, var(--accent) 16%, var(--panel)); border-color: var(--accent); }
     #empty { padding-inline: .65rem; }
     #compose { flex-shrink: 0; display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: .15rem .5rem; padding: .25rem max(.65rem, env(safe-area-inset-right)) max(.35rem, env(safe-area-inset-bottom)) max(.65rem, env(safe-area-inset-left)); border-top: 1px solid var(--line); }
     #compose label, #messages-title { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
@@ -234,7 +236,8 @@
         <div class="compose-tools"><button id="posting-identity" type="button" aria-haspopup="dialog" aria-controls="settings-dialog" aria-expanded="false"><span data-ja="投稿名：">Posting as:</span> <bdi id="posting-as" data-ja="名無しさん">Anonymous</bdi></button><button id="pick-image" type="button" aria-label="Attach image (PNG, JPEG, GIF or WebP, up to 10 MiB, 4096 pixels per side)" data-ja-aria-label="画像を添付（PNG・JPEG・GIF・WebP、10 MiBまで、各辺4096ピクセル以下）" title="PNG, JPEG, GIF or WebP (up to 10 MiB, 4096 pixels per side)" data-ja-title="PNG・JPEG・GIF・WebP、10 MiBまで、各辺4096ピクセル以下">📎</button></div>
         <small id="size" data-ja="0 / 1024 バイト">0 / 1024 bytes</small>
         <label for="draft" data-ja="発言を書く">Write a post</label>
-        <textarea id="draft" rows="1" maxlength="1024" spellcheck="false" aria-describedby="size" placeholder="Write a post" data-ja-placeholder="発言を書く"></textarea>
+        <div id="mention-suggestions" role="listbox" aria-label="Mention a participant" data-ja-aria-label="参加者をメンション" hidden></div>
+        <textarea id="draft" rows="1" maxlength="1024" spellcheck="false" aria-describedby="size" aria-autocomplete="list" aria-controls="mention-suggestions" aria-expanded="false" placeholder="Write a post" data-ja-placeholder="発言を書く"></textarea>
         <button id="send" type="submit" class="primary" disabled data-ja="送信">Send</button>
         <div id="rich-compose" hidden>
           <p id="rich-draft" class="rich-context" role="status" hidden></p>

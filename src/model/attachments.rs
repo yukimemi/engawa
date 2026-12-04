@@ -1,12 +1,16 @@
 use super::*;
-use crate::blob::BlobKey;
+use crate::blob::{BlobKey, Kind};
 use crate::moderation::Rules;
 use crate::protocol::{Image, MAX_BLOB_CACHE_BYTES, MAX_LIVE_BLOB_BYTES, UploadImage};
+use crate::thumbnail::{
+    MAX_LIVE_THUMBNAIL_BYTES, MAX_THUMBNAIL_CACHE_BYTES, MAX_THUMBNAIL_WIRE, Preview,
+};
 use rusqlite::TransactionBehavior;
 
 pub(crate) enum ImageRequest {
     Ready(UploadImage),
     Fetch(BlobKey),
+    FetchThumbnail(BlobKey, String),
 }
 
 pub(super) fn setup(db: &Connection) -> Result<()> {
@@ -20,6 +24,16 @@ pub(super) fn setup(db: &Connection) -> Result<()> {
         CREATE TRIGGER IF NOT EXISTS attachment_withdraw AFTER UPDATE OF dead ON records
         WHEN NEW.dead=1 BEGIN
             DELETE FROM attachments WHERE room=OLD.room AND post=OLD.id;
+        END;
+        CREATE TABLE IF NOT EXISTS thumbnails(
+            seq INTEGER PRIMARY KEY, room TEXT NOT NULL, post TEXT NOT NULL,
+            data BLOB NOT NULL, UNIQUE(room,post));
+        CREATE TRIGGER IF NOT EXISTS thumbnail_delete AFTER DELETE ON records BEGIN
+            DELETE FROM thumbnails WHERE room=OLD.room AND post=OLD.id;
+        END;
+        CREATE TRIGGER IF NOT EXISTS thumbnail_withdraw AFTER UPDATE OF dead ON records
+        WHEN NEW.dead=1 BEGIN
+            DELETE FROM thumbnails WHERE room=OLD.room AND post=OLD.id;
         END;",
     )?;
     Ok(())
@@ -41,24 +55,53 @@ pub(super) fn store(
     } else {
         MAX_LIVE_BLOB_BYTES
     };
-    store_with_cap(db, room, post, data, cap)
+    store_with_cap(db, Kind::Original, room, post, data, cap)
 }
 
-fn store_with_cap(db: &Connection, room: &str, post: &str, data: &[u8], cap: usize) -> Result<()> {
-    db.execute(
-        "DELETE FROM attachments WHERE room=?1 AND post=?2",
-        params![room, post],
-    )?;
-    db.execute(
-        "DELETE FROM attachments WHERE seq IN (
-            SELECT seq FROM (SELECT seq, SUM(length(data)) OVER (ORDER BY seq DESC) AS total FROM attachments)
-            WHERE total>?1)",
-        [(cap - data.len()) as i64],
-    )?;
-    db.execute(
-        "INSERT INTO attachments(room,post,data) VALUES(?1,?2,?3)",
-        params![room, post, data],
-    )?;
+pub(super) fn store_thumbnail(
+    db: &Connection,
+    room: &str,
+    post: &str,
+    wire: &[u8],
+    durable: bool,
+) -> Result<()> {
+    let cap = if durable {
+        MAX_THUMBNAIL_CACHE_BYTES
+    } else {
+        MAX_LIVE_THUMBNAIL_BYTES
+    };
+    ensure!(wire.len() <= MAX_THUMBNAIL_WIRE, "invalid thumbnail data");
+    store_with_cap(db, Kind::Thumbnail, room, post, wire, cap)
+}
+
+fn table(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Original => "attachments",
+        Kind::Thumbnail => "thumbnails",
+    }
+}
+
+fn store_with_cap(
+    db: &Connection,
+    kind: Kind,
+    room: &str,
+    post: &str,
+    data: &[u8],
+    cap: usize,
+) -> Result<()> {
+    let table = table(kind);
+    db.prepare_cached(&format!("DELETE FROM {table} WHERE room=?1 AND post=?2"))?
+        .execute(params![room, post])?;
+    db.prepare_cached(&format!(
+        "DELETE FROM {table} WHERE seq IN (
+            SELECT seq FROM (SELECT seq, SUM(length(data)) OVER (ORDER BY seq DESC) AS total FROM {table})
+            WHERE total>?1)"
+    ))?
+    .execute([(cap - data.len()) as i64])?;
+    db.prepare_cached(&format!(
+        "INSERT INTO {table}(room,post,data) VALUES(?1,?2,?3)"
+    ))?
+    .execute(params![room, post, data])?;
     Ok(())
 }
 
@@ -71,6 +114,24 @@ fn cached(db: &Connection, key: &BlobKey) -> Result<Option<Vec<u8>>> {
         )
         .optional()?;
     Ok(data.filter(|data| key.image.matches(data)))
+}
+
+fn cached_thumbnail(
+    db: &Connection,
+    key: &BlobKey,
+    author: &str,
+) -> Result<Option<(Vec<u8>, Preview)>> {
+    let wire: Option<Vec<u8>> = db
+        .query_row(
+            "SELECT data FROM thumbnails WHERE room=?1 AND post=?2 AND length(data)<=?3",
+            params![key.room, key.post, MAX_THUMBNAIL_WIRE as i64],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(wire.and_then(|wire| {
+        let preview = Preview::verified(&wire, key, author)?;
+        Some((wire, preview))
+    }))
 }
 
 fn record(db: &Connection, room: &str, post: &str, cutoff: i64) -> Result<Option<Record>> {
@@ -96,7 +157,7 @@ fn visible_record(
     post: &str,
     cutoff: i64,
     unavailable: &'static str,
-) -> Result<Image> {
+) -> Result<(Image, String)> {
     ensure!(
         joined
             .visible
@@ -112,15 +173,18 @@ fn visible_record(
         !joined.policy.rules.hidden(&item.author, &text),
         unavailable
     );
-    rich.and_then(|r| r.image)
+    let image = rich
+        .and_then(|r| r.image)
         .filter(Image::valid)
-        .context(unavailable)
+        .context(unavailable)?;
+    Ok((image, item.author))
 }
 
 impl Model {
     fn image_access(
         &mut self,
         post: &str,
+        kind: Kind,
         download: Option<(&BlobKey, &[u8])>,
     ) -> Result<ImageRequest> {
         let unavailable = self
@@ -147,20 +211,36 @@ impl Model {
             .then(|| self.volatile.transaction())
             .transpose()?;
         let db = live_tx.as_deref().unwrap_or(&policy_tx);
-        let image = visible_record(db, joined, post, cutoff, unavailable)?;
+        let (image, author) = visible_record(db, joined, post, cutoff, unavailable)?;
         let key = BlobKey {
             room: joined.room.id.clone(),
             post: post.into(),
             image,
         };
-        let result = if let Some((expected, bytes)) = download {
-            ensure!(&key == expected, unavailable);
-            store(db, &key.room, post, &key.image, bytes, durable)?;
-            ImageRequest::Ready(UploadImage::from_verified(&key.image, bytes))
-        } else if let Some(bytes) = cached(db, &key)? {
-            ImageRequest::Ready(UploadImage::from_verified(&key.image, &bytes))
-        } else {
-            ImageRequest::Fetch(key)
+        let result = match kind {
+            Kind::Original => {
+                if let Some((expected, bytes)) = download {
+                    ensure!(&key == expected, unavailable);
+                    store(db, &key.room, post, &key.image, bytes, durable)?;
+                    ImageRequest::Ready(UploadImage::from_verified(&key.image, bytes))
+                } else if let Some(bytes) = cached(db, &key)? {
+                    ImageRequest::Ready(UploadImage::from_verified(&key.image, &bytes))
+                } else {
+                    ImageRequest::Fetch(key)
+                }
+            }
+            Kind::Thumbnail => {
+                if let Some((expected, bytes)) = download {
+                    ensure!(&key == expected, unavailable);
+                    let preview = Preview::verified(bytes, &key, &author).context(unavailable)?;
+                    store_thumbnail(db, &key.room, &key.post, bytes, durable)?;
+                    ImageRequest::Ready(preview.upload())
+                } else if let Some((_, preview)) = cached_thumbnail(db, &key, &author)? {
+                    ImageRequest::Ready(preview.upload())
+                } else {
+                    ImageRequest::FetchThumbnail(key, author)
+                }
+            }
         };
         if let Some(tx) = live_tx {
             tx.commit()?;
@@ -170,21 +250,36 @@ impl Model {
     }
 
     pub(crate) fn image_request(&mut self, data: &Value) -> Result<ImageRequest> {
-        self.image_access(field(self.language, data, "id")?, None)
+        self.image_access(field(self.language, data, "id")?, Kind::Original, None)
     }
 
     pub(crate) fn image(&mut self, post: &str) -> Result<ImageRequest> {
-        self.image_access(post, None)
+        self.image_access(post, Kind::Original, None)
+    }
+
+    pub(crate) fn thumbnail_request(&mut self, data: &Value) -> Result<ImageRequest> {
+        self.image_access(field(self.language, data, "id")?, Kind::Thumbnail, None)
     }
 
     pub(crate) fn finish_image(&mut self, key: &BlobKey, bytes: &[u8]) -> Result<Value> {
-        let ImageRequest::Ready(image) = self.image_access(&key.post, Some((key, bytes)))? else {
+        let ImageRequest::Ready(image) =
+            self.image_access(&key.post, Kind::Original, Some((key, bytes)))?
+        else {
             unreachable!()
         };
         Ok(serde_json::to_value(image)?)
     }
 
-    pub(crate) fn share_image(&self, key: &BlobKey) -> Result<Option<Vec<u8>>> {
+    pub(crate) fn finish_thumbnail(&mut self, key: &BlobKey, bytes: &[u8]) -> Result<Value> {
+        let ImageRequest::Ready(image) =
+            self.image_access(&key.post, Kind::Thumbnail, Some((key, bytes)))?
+        else {
+            unreachable!()
+        };
+        Ok(serde_json::to_value(image)?)
+    }
+
+    pub(crate) fn share_image(&self, key: &BlobKey, kind: Kind) -> Result<Option<Vec<u8>>> {
         if !key.image.valid() || !is_hex(&key.room, 64) || !is_hex(&key.post, 64) {
             return Ok(None);
         }
@@ -230,7 +325,10 @@ impl Model {
         {
             return Ok(None);
         }
-        cached(db, key)
+        match kind {
+            Kind::Original => cached(db, key),
+            Kind::Thumbnail => Ok(cached_thumbnail(db, key, &item.author)?.map(|(wire, _)| wire)),
+        }
     }
 }
 
@@ -247,29 +345,40 @@ mod tests {
                 "INSERT INTO records(room,id,stamp,dead,packet) VALUES('room',?1,?2,0,x'00')",
                 params![post, i as i64],
             )?;
-            store_with_cap(&db, "room", post, &[i as u8; 10], 20)?;
+            store_with_cap(&db, Kind::Original, "room", post, &[i as u8; 10], 30)?;
+            store_with_cap(&db, Kind::Thumbnail, "room", post, &[i as u8; 10], 20)?;
         }
         assert_eq!(
             db.query_row("SELECT count(*) FROM records", [], |r| r.get::<_, i64>(0))?,
             3
         );
         assert_eq!(
-            db.query_row("SELECT sum(length(data)) FROM attachments", [], |r| r
-                .get::<_, i64>(0))?,
-            20
-        );
-        assert!(!db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM attachments WHERE post='first')",
-            [],
-            |r| r.get::<_, bool>(0)
-        )?);
-        db.execute("UPDATE records SET dead=1 WHERE id='second'", [])?;
-        db.execute("DELETE FROM records WHERE id='third'", [])?;
-        assert_eq!(
             db.query_row("SELECT count(*) FROM attachments", [], |r| r
                 .get::<_, i64>(0))?,
-            0
+            3
         );
+        store_with_cap(&db, Kind::Original, "room", "third", &[2; 10], 20)?;
+        for table in ["attachments", "thumbnails"] {
+            assert_eq!(
+                db.query_row(&format!("SELECT sum(length(data)) FROM {table}"), [], |r| r
+                    .get::<_, i64>(0))?,
+                20
+            );
+            assert!(!db.query_row(
+                &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE post='first')"),
+                [],
+                |r| r.get::<_, bool>(0)
+            )?);
+        }
+        db.execute("UPDATE records SET dead=1 WHERE id='second'", [])?;
+        db.execute("DELETE FROM records WHERE id='third'", [])?;
+        for table in ["attachments", "thumbnails"] {
+            assert_eq!(
+                db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r
+                    .get::<_, i64>(0))?,
+                0
+            );
+        }
         Ok(())
     }
 }

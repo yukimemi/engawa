@@ -1,4 +1,5 @@
 use super::*;
+use crate::blob::Kind;
 use crate::cli_peer::Operation;
 use crate::moderation::{LONG_MS, SHORT_MS};
 use crate::protocol::{Image, Rich, UploadImage};
@@ -98,7 +99,7 @@ fn rich_image_visibility_follows_current_room_and_live_policy() -> Result<()> {
     let ImageRequest::Fetch(blob_key) = reader.image(&id)? else {
         panic!("descriptor must not carry data")
     };
-    assert!(reader.share_image(&blob_key)?.is_none());
+    assert!(reader.share_image(&blob_key, Kind::Original)?.is_none());
     // A successful explicit download attaches verified bytes to the retained post.
     assert!(reader.finish_image(&blob_key, b"invalid").is_err());
     let payload: UploadImage =
@@ -118,15 +119,21 @@ fn rich_image_visibility_follows_current_room_and_live_policy() -> Result<()> {
     assert_eq!(need(&mut reader, &room, &id)?, [wire]);
     rule(&mut editor, &room, "mute", &key)?;
     assert!(reader.image(&id).is_err());
-    assert_eq!(reader.share_image(&blob_key)?, Some(image_bytes.clone()));
+    assert_eq!(
+        reader.share_image(&blob_key, Kind::Original)?,
+        Some(image_bytes.clone())
+    );
     rule(&mut editor, &room, "allow", &key)?;
     rule(&mut editor, &room, "add_word", "attached")?;
     assert!(reader.image(&id).is_err());
-    assert_eq!(reader.share_image(&blob_key)?, Some(image_bytes.clone()));
+    assert_eq!(
+        reader.share_image(&blob_key, Kind::Original)?,
+        Some(image_bytes.clone())
+    );
     rule(&mut editor, &room, "remove_word", "attached")?;
     rule(&mut editor, &room, "block", &key)?;
     assert!(reader.image(&id).is_err());
-    assert!(reader.share_image(&blob_key)?.is_none());
+    assert!(reader.share_image(&blob_key, Kind::Original)?.is_none());
     rule(&mut editor, &room, "allow", &key)?;
     enter(&mut reader, "other images", true)?;
     assert!(reader.image(&id).is_err());
@@ -139,7 +146,7 @@ fn rich_image_visibility_follows_current_room_and_live_policy() -> Result<()> {
     receive(&mut editor, &room, post)?;
     // No tick/state refresh is needed to notice a retraction by another session.
     assert!(reader.image(&id).is_err());
-    assert!(reader.share_image(&blob_key)?.is_none());
+    assert!(reader.share_image(&blob_key, Kind::Original)?.is_none());
     assert!(reader.finish_image(&blob_key, &image_bytes).is_err());
     assert_eq!(
         reader
@@ -148,6 +155,71 @@ fn rich_image_visibility_follows_current_room_and_live_policy() -> Result<()> {
                 .get::<_, i64>(0))?,
         0
     );
+    Ok(())
+}
+
+#[test]
+fn received_preview_is_independent_and_rechecked_against_current_visibility() -> Result<()> {
+    use crate::thumbnail::Preview;
+
+    let dir = tempdir()?;
+    let mut reader = public_model(dir.path())?;
+    let room = enter(&mut reader, "previews", true)?;
+    let mut editor = public_model(dir.path())?;
+    enter(&mut editor, "previews", true)?;
+    let mut original = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(16, 12).write_to(&mut original, image::ImageFormat::Png)?;
+    let image = Image::from_bytes(original.get_ref())?;
+    // A remote author signs the same metadata a v0.14 peer receives.
+    let sender = SigningKey::from_bytes(&[41; 32]);
+    let mut post = Record::rich(
+        &sender,
+        &room,
+        now(),
+        "preview",
+        None,
+        Rich {
+            image: Some(image),
+            ..Rich::default()
+        },
+    )?;
+    let id = post.id(&room);
+    let author = post.author.clone();
+    receive(&mut reader, &room, post.clone())?;
+    let request = json!({"id":id});
+    let ImageRequest::FetchThumbnail(key, expected_author) = reader.thumbnail_request(&request)?
+    else {
+        panic!("remote preview should be fetched on demand");
+    };
+    assert_eq!(expected_author, author);
+    let preview = Preview::create(&sender, &key, original.get_ref()).context("valid preview")?;
+    let wire = preview.encode()?;
+    assert!(reader.finish_thumbnail(&key, b"invalid").is_err());
+    assert!(reader.share_image(&key, Kind::Thumbnail)?.is_none());
+    rule(&mut editor, &room, "mute", &author)?;
+    assert!(reader.thumbnail_request(&request).is_err());
+    assert!(reader.finish_thumbnail(&key, &wire).is_err());
+    rule(&mut editor, &room, "allow", &author)?;
+    enter(&mut reader, "other previews", true)?;
+    assert!(reader.finish_thumbnail(&key, &wire).is_err());
+    enter(&mut reader, "previews", true)?;
+    let payload: UploadImage = serde_json::from_value(reader.finish_thumbnail(&key, &wire)?)?;
+    assert_eq!(payload.data, preview.data);
+    assert!(matches!(reader.image(&id)?, ImageRequest::Fetch(_)));
+    assert!(reader.share_image(&key, Kind::Original)?.is_none());
+    assert_eq!(
+        reader.share_image(&key, Kind::Thumbnail)?,
+        Some(wire.clone())
+    );
+    rule(&mut editor, &room, "block", &author)?;
+    assert!(reader.share_image(&key, Kind::Thumbnail)?.is_none());
+    assert!(reader.thumbnail_request(&request).is_err());
+    rule(&mut editor, &room, "allow", &author)?;
+    post.erase(&sender, &room)?;
+    receive(&mut editor, &room, post)?;
+    assert!(reader.thumbnail_request(&request).is_err());
+    assert!(reader.finish_thumbnail(&key, &wire).is_err());
+    assert!(reader.share_image(&key, Kind::Thumbnail)?.is_none());
     Ok(())
 }
 

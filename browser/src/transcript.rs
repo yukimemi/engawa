@@ -17,6 +17,7 @@ use crate::protocol::{
     Body, Image, MAX_LIVE_BLOB_BYTES, PAGE, POSTS, Packet, Record, Rich, Room, SKEW, WEEK, is_hex,
 };
 use crate::storage::{Rejection, RoomRules};
+use crate::thumbnail::{MAX_LIVE_THUMBNAIL_BYTES, Preview};
 
 struct Entry {
     packet: Packet,
@@ -125,15 +126,32 @@ pub enum Incoming {
     Replies(Vec<Vec<u8>>),
 }
 
-// Only locally uploaded or explicitly fetched bytes enter this cache. Keep one
-// limit for all active and parked live rooms, not one limit per transcript.
-#[derive(Default)]
+// Uploaded or fetched attachments have independent original and preview budgets,
+// each shared across active and parked live rooms rather than per transcript.
 pub struct LiveBlobs {
+    cap: usize,
     bytes: usize,
     entries: VecDeque<(BlobKey, Vec<u8>)>,
 }
 
+impl Default for LiveBlobs {
+    fn default() -> Self {
+        Self {
+            cap: MAX_LIVE_BLOB_BYTES,
+            bytes: 0,
+            entries: VecDeque::new(),
+        }
+    }
+}
+
 impl LiveBlobs {
+    pub fn thumbnails() -> Self {
+        Self {
+            cap: MAX_LIVE_THUMBNAIL_BYTES,
+            ..Self::default()
+        }
+    }
+
     pub fn get(&self, key: &BlobKey) -> Option<&[u8]> {
         self.entries
             .iter()
@@ -143,7 +161,7 @@ impl LiveBlobs {
 
     pub fn insert(&mut self, key: BlobKey, bytes: Vec<u8>) {
         self.retain(|old| old != &key);
-        while self.bytes + bytes.len() > MAX_LIVE_BLOB_BYTES {
+        while self.bytes + bytes.len() > self.cap {
             let (_, old) = self.entries.pop_front().expect("bounded image size");
             self.bytes -= old.len();
         }
@@ -320,6 +338,15 @@ impl Transcript {
             )?
         };
         Ok(Packet::Item(record))
+    }
+
+    pub fn preview(&self, record: &Record, bytes: &[u8]) -> Option<Vec<u8>> {
+        let key = BlobKey {
+            room: self.room.id.clone(),
+            post: record.id(&self.room.id),
+            image: record.rich_data()?.image.clone()?,
+        };
+        Preview::create(&self.key, &key, bytes)?.encode().ok()
     }
 
     pub fn retract(&self, id: &str, now: i64) -> Result<Packet> {

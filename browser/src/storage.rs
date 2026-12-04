@@ -5,10 +5,11 @@ use ed25519_dalek::SigningKey;
 use js_sys::{Array, Uint8Array};
 use wasm_bindgen::prelude::*;
 
-use crate::blob::BlobKey;
+use crate::blob::{BlobKey, Kind};
 use crate::history::History;
 use crate::moderation::{LONG_LIMIT, LONG_MS, Rules, SHORT_LIMIT, SHORT_MS, buckets};
 use crate::protocol::{MAX_BLOB_CACHE_BYTES, POSTS, Record, SKEW, WEEK, is_hex};
+use crate::thumbnail::{MAX_THUMBNAIL_CACHE_BYTES, MAX_THUMBNAIL_WIRE, Preview};
 
 type Position = (i64, String);
 
@@ -187,6 +188,8 @@ extern "C" {
         limits: &[u32],
         data: Option<Uint8Array>,
         cap: u32,
+        preview: Option<Uint8Array>,
+        preview_cap: u32,
     ) -> Result<Outcome, JsValue>;
     #[wasm_bindgen(catch, js_name = getBlob)]
     async fn get_blob(
@@ -197,6 +200,7 @@ extern "C" {
         sharing: bool,
         posts: u32,
         skew: f64,
+        name: &str,
     ) -> Result<Array, JsValue>;
     #[wasm_bindgen(catch, js_name = cacheBlob)]
     async fn cache_blob_js(
@@ -208,6 +212,7 @@ extern "C" {
         skew: f64,
         data: Uint8Array,
         cap: u32,
+        name: &str,
     ) -> Result<bool, JsValue>;
     #[wasm_bindgen(catch, js_name = expireBlobs)]
     async fn expire_blobs_js(now: f64) -> Result<(), JsValue>;
@@ -417,6 +422,7 @@ pub async fn put(
     record: &Record,
     now: i64,
     bytes: Option<&[u8]>,
+    preview: Option<&[u8]>,
 ) -> Result<Merge> {
     if let Some(bytes) = bytes {
         ensure!(
@@ -445,6 +451,8 @@ pub async fn put(
         ],
         bytes.map(Uint8Array::from),
         MAX_BLOB_CACHE_BYTES as u32,
+        preview.map(Uint8Array::from),
+        MAX_THUMBNAIL_CACHE_BYTES as u32,
     )
     .await
     .map_err(storage_error)?;
@@ -484,7 +492,27 @@ pub async fn put(
     })
 }
 
-pub async fn blob(scope: &str, key: &BlobKey, now: i64, sharing: bool) -> Result<Option<Vec<u8>>> {
+fn blob_store(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Original => "blobs",
+        Kind::Thumbnail => "thumbnails",
+    }
+}
+
+fn valid_blob(kind: Kind, key: &BlobKey, author: &str, bytes: &[u8]) -> bool {
+    match kind {
+        Kind::Original => key.image.matches(bytes),
+        Kind::Thumbnail => Preview::verified(bytes, key, author).is_some(),
+    }
+}
+
+pub async fn blob(
+    scope: &str,
+    key: &BlobKey,
+    now: i64,
+    sharing: bool,
+    kind: Kind,
+) -> Result<Option<Vec<u8>>> {
     let row = get_blob(
         scope,
         &key.room,
@@ -493,6 +521,7 @@ pub async fn blob(scope: &str, key: &BlobKey, now: i64, sharing: bool) -> Result
         sharing,
         POSTS as u32,
         SKEW as f64,
+        blob_store(kind),
     )
     .await
     .map_err(storage_error)?;
@@ -508,11 +537,15 @@ pub async fn blob(scope: &str, key: &BlobKey, now: i64, sharing: bool) -> Result
         return Ok(None);
     }
     let bytes = row.get(1).dyn_into::<Uint8Array>().map_err(storage_error)?;
-    if bytes.length() as usize != key.image.size {
+    let length = bytes.length() as usize;
+    if match kind {
+        Kind::Original => length != key.image.size,
+        Kind::Thumbnail => length > MAX_THUMBNAIL_WIRE,
+    } {
         return Ok(None);
     }
     let bytes = bytes.to_vec();
-    Ok(key.image.matches(&bytes).then_some(bytes))
+    Ok(valid_blob(kind, key, &record.author, &bytes).then_some(bytes))
 }
 
 pub async fn cache_blob(
@@ -521,8 +554,12 @@ pub async fn cache_blob(
     record: &Record,
     bytes: &[u8],
     now: i64,
+    kind: Kind,
 ) -> Result<bool> {
-    ensure!(key.image.matches(bytes), "Invalid attachment");
+    ensure!(
+        valid_blob(kind, key, &record.author, bytes),
+        "Invalid attachment"
+    );
     cache_blob_js(
         scope,
         &key.room,
@@ -531,7 +568,11 @@ pub async fn cache_blob(
         now as f64,
         SKEW as f64,
         Uint8Array::from(bytes),
-        MAX_BLOB_CACHE_BYTES as u32,
+        match kind {
+            Kind::Original => MAX_BLOB_CACHE_BYTES,
+            Kind::Thumbnail => MAX_THUMBNAIL_CACHE_BYTES,
+        } as u32,
+        blob_store(kind),
     )
     .await
     .map_err(storage_error)

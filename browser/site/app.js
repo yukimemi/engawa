@@ -172,7 +172,82 @@ const draft = $('draft');
 let rich = {}, imageReader = null, imageSelection = 0, roomEpoch = 0;
 let visibleMessages = new Map(), visibleSenders = new Map();
 const imageTypes = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
-const maxImageBytes = 10 * 1024 * 1024, maxImageBase64 = Math.ceil(maxImageBytes / 3) * 4;
+const maxImageBytes = 10 * 1024 * 1024, maxThumbnailBytes = 16 * 1024;
+const suggestions = $('mention-suggestions');
+let mentionState = null, dismissedMention = null, composing = false;
+function mentionToken() {
+  if (!session?.guest || session.recovering || !session.currentRoom || composing || document.activeElement !== draft || draft.selectionStart !== draft.selectionEnd) return null;
+  const end = draft.selectionStart, match = draft.value.slice(0, end).match(/(?:^|[\s([{（「『、。])@([^\s@]*)$/u);
+  if (!match) return null;
+  return {start: end - match[1].length - 1, end, query: match[1].toLowerCase(), stamp: `${end}:${draft.value}`};
+}
+function closeMentions(dismiss = false) {
+  if (dismiss) dismissedMention = mentionToken()?.stamp ?? null;
+  if (mentionState && following) {
+    suggestions.hidden = true;
+    messages.scrollTop = messages.scrollHeight;
+  }
+  mentionState = null;
+  suggestions.hidden = true; suggestions.replaceChildren();
+  draft.setAttribute('aria-expanded', 'false'); draft.removeAttribute('aria-activedescendant');
+}
+function highlightMention(index) {
+  if (!mentionState) return;
+  const items = suggestions.children;
+  mentionState.index = index;
+  for (let i = 0; i < items.length; i++) items[i].setAttribute('aria-selected', String(i === index));
+  const item = items[index];
+  draft.setAttribute('aria-activedescendant', item.id);
+  const top = item.getBoundingClientRect(), box = suggestions.getBoundingClientRect();
+  if (top.top < box.top) suggestions.scrollTop -= box.top - top.top;
+  else if (top.bottom > box.bottom) suggestions.scrollTop += top.bottom - box.bottom;
+}
+function chooseMention(key) {
+  const token = mentionToken(), state = mentionState, item = state?.items.find(item => item.key === key);
+  if (!token || token.stamp !== state?.stamp || state.epoch !== roomEpoch || !item || !visibleSenders.has(key)) return;
+  if (!rich.mentions?.includes(key) && (rich.mentions?.length ?? 0) >= 8) { error(msg('mentionLimit')); closeMentions(true); return; }
+  const suffix = draft.value.slice(token.end), insert = '@' + item.display + (/^\s/u.test(suffix) ? '' : ' ');
+  if (utf8.encode(draft.value.slice(0, token.start) + insert + suffix).length > 1024) { error(msg('mentionTextLimit')); return; }
+  rich = {...rich, mentions: [...new Set([...(rich.mentions ?? []), key])]};
+  draft.setRangeText(insert, token.start, token.end, 'end');
+  if (suffix.startsWith(' ')) draft.setSelectionRange(draft.selectionStart + 1, draft.selectionStart + 1);
+  closeMentions(true); renderRichDraft(); controls(); draft.focus({preventScroll: true});
+}
+function renderMentions() {
+  const token = mentionToken();
+  if (!token || token.stamp === dismissedMention) { if (mentionState) closeMentions(); return; }
+  const counts = new Map();
+  for (const name of visibleSenders.values()) counts.set(name.toLowerCase(), (counts.get(name.toLowerCase()) ?? 0) + 1);
+  const items = [];
+  for (const [key, name] of visibleSenders) {
+    if (!name.toLowerCase().includes(token.query) && !key.startsWith(token.query)) continue;
+    const prefix = key.slice(0, 12);
+    const display = name === String(msg('anonymous')) || counts.get(name.toLowerCase()) > 1 ? `${name} (${prefix})` : name;
+    items.push({key, display, title: `${name} · ${prefix}`});
+  }
+  if (!items.length) { if (mentionState) closeMentions(); return; }
+  const signature = JSON.stringify(items);
+  if (mentionState?.stamp === token.stamp && mentionState.signature === signature) return;
+  const selected = mentionState?.items[mentionState.index]?.key;
+  mentionState = {...token, items, signature, epoch: roomEpoch, index: 0};
+  suggestions.replaceChildren(...items.map((item, i) => {
+    const option = document.createElement('button');
+    option.type = 'button'; option.id = `mention-option-${i}`; option.dataset.key = item.key; option.dir = 'auto';
+    option.setAttribute('role', 'option'); option.tabIndex = -1; option.textContent = item.title;
+    option.onpointerdown = e => e.preventDefault(); option.onclick = () => chooseMention(item.key);
+    return option;
+  }));
+  suggestions.hidden = false; draft.setAttribute('aria-expanded', 'true');
+  highlightMention(Math.max(0, items.findIndex(item => item.key === selected)));
+  if (following) messages.scrollTop = messages.scrollHeight;
+}
+draft.addEventListener('focus', renderMentions);
+draft.addEventListener('blur', () => closeMentions());
+draft.addEventListener('compositionstart', () => { composing = true; closeMentions(); });
+draft.addEventListener('compositionend', () => { composing = false; dismissedMention = null; renderMentions(); });
+document.addEventListener('selectionchange', () => { if (document.activeElement === draft) renderMentions(); });
+draft.addEventListener('click', renderMentions);
+draft.addEventListener('keyup', renderMentions);
 function imageMime(file) {
   const type = file.type.toLowerCase();
   if (type === 'image/jpg') return 'image/jpeg';
@@ -601,7 +676,7 @@ async function refreshInviteRoom() {
   }
 }
 document.addEventListener('visibilitychange', () => {
-  if (!document.hidden) resumeSession();
+  if (!document.hidden) { resumeSession(); pumpThumbnails(); }
 });
 $('restore-invite').onclick = async () => {
   const source = invite;
@@ -723,6 +798,7 @@ function controls() {
   $('size').classList.toggle('over-limit', length > 1024);
   draft.setAttribute('aria-invalid', String(length > 1024));
   if (inRoom && (enteringChat || sizedDraft !== text)) resizeDraft();
+  renderMentions();
   $('send').disabled = !inRoom || !ready || s.busy || !!imageReader || (!text.trim() && !rich.image && !rich.repost_of) || length > 1024;
   $('pick-image').disabled = $('image-file').disabled = !inRoom || !ready || s.busy;
   for (const b of $('messages').querySelectorAll('.retract:not([hidden])')) b.disabled = !inRoom || !ready || s.busy;
@@ -740,6 +816,7 @@ function controls() {
     $('messages').scrollTop = $('messages').scrollHeight;
     s.scrollEnd = false;
   }
+  pumpThumbnails();
   syncNav();
 }
 
@@ -1190,11 +1267,11 @@ function renderRichDraft() {
   $('rich-compose').hidden = !hasRich(rich) && !imageReader;
 }
 function clearRich() {
-  rich = {}; imageSelection++; imageReader?.abort(); imageReader = null; $('image-file').value = ''; renderRichDraft();
+  rich = {}; imageSelection++; imageReader?.abort(); imageReader = null; $('image-file').value = ''; closeMentions(true); renderRichDraft();
 }
 function resetRichRoom() {
   roomEpoch++; visibleMessages.clear(); visibleSenders.clear(); clearRich();
-  for (const node of messages.children) releaseImage(node);
+  for (const node of messages.children) releaseMedia(node);
 }
 $('clear-rich').onclick = () => { clearRich(); controls(); };
 $('pick-image').onclick = () => $('image-file').click();
@@ -1224,38 +1301,105 @@ function releaseImage(node) {
   if (node.imageUrl) URL.revokeObjectURL(node.imageUrl);
   node.imageUrl = null;
 }
+function releaseThumbnail(node) {
+  if (node.thumbnailUrl) URL.revokeObjectURL(node.thumbnailUrl);
+  node.thumbnailUrl = null;
+  const image = node.querySelector('.thumbnail-image');
+  image.removeAttribute('src'); image.hidden = true;
+}
+const thumbnailQueue = new Set();
+let thumbnailActive = 0, mediaEpoch = 0;
+function mediaRow(node) {
+  return node.isConnected && visibleMessages.get(node.dataset.id)?.rich?.image;
+}
+function imageAction(node, title) {
+  label(node.querySelector('.image-action-label'), title);
+  node.querySelector('.thumbnail-image').hidden = !node.thumbnailUrl || !!node.imageUrl;
+}
+function thumbnailUnavailable(node) {
+  const status = node.querySelector('.thumbnail-status');
+  label(status, msg('thumbnailUnavailable')); status.hidden = false;
+  if (following) messages.scrollTop = messages.scrollHeight;
+}
+function releaseMedia(node) {
+  if (!node.hasAttachment) return;
+  thumbnailObserver.unobserve(node); thumbnailQueue.delete(node);
+  releaseImage(node); releaseThumbnail(node);
+}
+function imageObjectUrl(payload, maxBytes, types) {
+  if (!types.has(payload.mime) || typeof payload.data !== 'string' || payload.data.length > Math.ceil(maxBytes / 3) * 4) throw new Error();
+  let bytes;
+  if (Uint8Array.fromBase64) bytes = Uint8Array.fromBase64(payload.data);
+  else {
+    const binary = atob(payload.data);
+    bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  }
+  if (!bytes.length || bytes.length > maxBytes) throw new Error();
+  return URL.createObjectURL(new Blob([bytes], {type: payload.mime}));
+}
+const thumbnailTypes = new Set(['image/jpeg']);
+const thumbnailObserver = new IntersectionObserver(entries => {
+  for (const entry of entries) {
+    if (entry.isIntersecting && mediaRow(entry.target) && !entry.target.thumbnailAttempted) thumbnailQueue.add(entry.target);
+    else thumbnailQueue.delete(entry.target);
+  }
+  pumpThumbnails();
+}, {root: messages});
+messages.addEventListener('scroll', pumpThumbnails);
+function pumpThumbnails() {
+  const s = session;
+  if (!s?.guest || s.recovering || !s.currentRoom || s.busy || document.hidden || !navigator.onLine) return;
+  for (const node of thumbnailQueue) {
+    if (thumbnailActive >= 2) break;
+    if (!mediaRow(node) || node.thumbnailAttempted) { thumbnailQueue.delete(node); continue; }
+    const rect = node.getBoundingClientRect(), box = messages.getBoundingClientRect();
+    if (!box.height || rect.bottom <= box.top || rect.top >= box.bottom) continue;
+    thumbnailQueue.delete(node); thumbnailObserver.unobserve(node);
+    node.thumbnailAttempted = true; thumbnailActive++;
+    fetchThumbnail(node, s, s.guest);
+  }
+}
+async function fetchThumbnail(node, owner, guest) {
+  const epoch = roomEpoch, network = mediaEpoch, status = node.querySelector('.thumbnail-status'), image = node.querySelector('.thumbnail-image');
+  label(status, msg('loadingThumbnail')); status.hidden = false;
+  if (following) messages.scrollTop = messages.scrollHeight;
+  try {
+    const payload = JSON.parse(await guest.thumbnail(node.dataset.id));
+    if (owner !== session || guest !== owner.guest || epoch !== roomEpoch || network !== mediaEpoch || !navigator.onLine || !mediaRow(node)) return;
+    node.thumbnailUrl = imageObjectUrl(payload, maxThumbnailBytes, thumbnailTypes);
+    image.src = node.thumbnailUrl; image.hidden = !!node.imageUrl;
+    status.hidden = true;
+    if (following) messages.scrollTop = messages.scrollHeight;
+  } catch { /* Old peers and posts may not offer a preview. */ }
+  finally {
+    if (mediaRow(node) && !node.thumbnailUrl) thumbnailUnavailable(node);
+    thumbnailActive--; pumpThumbnails();
+  }
+}
 async function viewImage(node, id, button, image, status) {
   status.hidden = true;
   if (node.imageUrl) {
     releaseImage(node); image.removeAttribute('src'); image.hidden = true;
-    label(button, msg('showImage')); return;
+    imageAction(node, msg('showImage')); return;
   }
-  const owner = session, guest = owner?.guest, epoch = roomEpoch;
+  const owner = session, guest = owner?.guest, epoch = roomEpoch, network = mediaEpoch;
   if (node.imageLoading) return;
   if (!guest || owner.recovering) {
     label(status, msg('imageUnavailable')); status.hidden = false; return;
   }
-  node.imageLoading = true; button.disabled = true; label(button, msg('loadingImage'));
+  node.imageLoading = true; button.disabled = true; imageAction(node, msg('loadingImage'));
   try {
     const payload = JSON.parse(await guest.image(id));
-    if (owner !== session || guest !== owner.guest || epoch !== roomEpoch || !node.isConnected || !visibleMessages.get(id)?.rich?.image) return;
-    if (!imageTypes.has(payload.mime) || typeof payload.data !== 'string' || payload.data.length > maxImageBase64) throw new Error();
-    let bytes;
-    if (Uint8Array.fromBase64) bytes = Uint8Array.fromBase64(payload.data);
-    else {
-      const binary = atob(payload.data);
-      bytes = new Uint8Array(binary.length);
-      for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-    }
-    if (!bytes.length || bytes.length > maxImageBytes) throw new Error();
-    node.imageUrl = URL.createObjectURL(new Blob([bytes], {type: payload.mime}));
-    image.src = node.imageUrl; image.hidden = false; label(button, msg('hideImage'));
+    if (owner !== session || guest !== owner.guest || epoch !== roomEpoch || network !== mediaEpoch || !mediaRow(node)) return;
+    node.imageUrl = imageObjectUrl(payload, maxImageBytes, imageTypes);
+    image.src = node.imageUrl; image.hidden = false; imageAction(node, msg('hideImage'));
   } catch {
-    if (owner === session && guest === owner.guest && epoch === roomEpoch && node.isConnected && visibleMessages.get(id)?.rich?.image) {
+    if (owner === session && guest === owner.guest && epoch === roomEpoch && network === mediaEpoch && mediaRow(node)) {
       label(status, msg('imageUnavailable')); status.hidden = false;
     }
   } finally {
-    if (!node.imageUrl) label(button, msg('showImage'));
+    if (!node.imageUrl) imageAction(node, msg('showImage'));
     node.imageLoading = false; button.disabled = false;
   }
 }
@@ -1284,23 +1428,28 @@ function appendRichControls(node, m) {
     };
     menu.append(action);
   }
-  const imageButton = document.createElement('button'); imageButton.type = 'button'; imageButton.className = 'image-toggle'; label(imageButton, msg('showImage'));
+  const imageButton = document.createElement('button'); imageButton.type = 'button'; imageButton.className = 'image-toggle';
+  const thumbnail = document.createElement('img'); thumbnail.className = 'thumbnail-image'; thumbnail.alt = ''; thumbnail.hidden = true;
+  const imageLabel = document.createElement('span'); imageLabel.className = 'image-action-label'; label(imageLabel, msg('showImage'));
+  imageButton.append(thumbnail, imageLabel);
+  const thumbnailStatus = document.createElement('p'); thumbnailStatus.className = 'rich-context thumbnail-status'; thumbnailStatus.setAttribute('role', 'status'); thumbnailStatus.hidden = true;
+  thumbnail.onerror = () => { if (mediaRow(node) && node.thumbnailUrl) { releaseThumbnail(node); thumbnailUnavailable(node); } };
   const image = document.createElement('img'); image.className = 'message-image'; image.alt = String(msg('attachedImage')); image.hidden = true;
   const imageStatus = document.createElement('p'); imageStatus.className = 'rich-context image-status'; imageStatus.setAttribute('role', 'status'); imageStatus.hidden = true;
   imageButton.onclick = () => viewImage(node, m.id, imageButton, image, imageStatus);
   image.onerror = () => {
     if (!node.isConnected || !node.imageUrl) return;
     releaseImage(node); image.removeAttribute('src'); image.hidden = true;
-    label(imageButton, msg('showImage')); label(imageStatus, msg('imageLoadError')); imageStatus.hidden = false;
+    imageAction(node, msg('showImage')); label(imageStatus, msg('imageLoadError')); imageStatus.hidden = false;
   };
   node.insertBefore(actions, node.querySelector('.message-text'));
-  node.append(refs, mentioned, imageButton, image, imageStatus);
+  node.append(refs, mentioned, imageButton, image, imageStatus, thumbnailStatus);
 }
 function renderMessages(records) {
   const list = $('messages');
   const atEnd = list.scrollHeight - list.clientHeight - list.scrollTop < 8;
   visibleMessages = new Map(records.map(m => [m.id, m]));
-  visibleSenders = new Map(records.filter(m => m.sender_key).map(m => [m.sender_key, postAuthor(m)]));
+  visibleSenders = new Map(records.filter(m => m.sender_key).map(m => [m.sender_key, String(postAuthor(m))]));
   const nodes = new Map(Array.from(list.children, node => [node.dataset.id, node]));
   let next = list.firstElementChild;
   for (const m of records) {
@@ -1331,17 +1480,18 @@ function renderMessages(records) {
     node.querySelector('.image-toggle').hidden = !value.image;
     const image = node.querySelector('.message-image');
     image.alt = String(msg('attachedImage'));
-    if (!value.image) {
-      if (node.imageUrl) {
-        releaseImage(node); image.removeAttribute('src'); image.hidden = true; label(node.querySelector('.image-toggle'), msg('showImage'));
-      }
-      node.querySelector('.image-status').hidden = true;
+    if (value.image) {
+      if (!node.hasAttachment && !node.thumbnailAttempted) thumbnailObserver.observe(node);
+    } else if (node.hasAttachment) {
+      releaseMedia(node); image.removeAttribute('src'); image.hidden = true; imageAction(node, msg('showImage'));
+      node.querySelector('.image-status').hidden = true; node.querySelector('.thumbnail-status').hidden = true;
     }
+    node.hasAttachment = !!value.image;
     if (node !== next) list.insertBefore(node, next);
     next = node.nextElementSibling;
   }
-  for (const node of nodes.values()) { releaseImage(node); node.remove(); }
-  renderRichDraft();
+  for (const node of nodes.values()) { releaseMedia(node); node.remove(); }
+  renderRichDraft(); renderMentions();
   $('empty').hidden = !!list.children.length;
   if (atEnd) list.scrollTop = list.scrollHeight;
 }
@@ -1822,9 +1972,16 @@ for (const list of [$('rooms'), $('hidden-rooms')]) {
     next?.focus();
   };
 }
-$('draft').oninput = controls;
-$('draft').onkeydown = e => {
-  if (!e.isComposing && e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); $('compose').requestSubmit(); }
+draft.oninput = () => { dismissedMention = null; controls(); };
+draft.onkeydown = e => {
+  if (e.isComposing || composing) return;
+  if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); $('compose').requestSubmit(); return; }
+  if (!mentionState) return;
+  if (e.key === 'Escape') { e.preventDefault(); closeMentions(true); }
+  else if (e.key === 'Enter' && !e.shiftKey && !e.altKey) { e.preventDefault(); chooseMention(mentionState.items[mentionState.index].key); }
+  else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+    e.preventDefault(); highlightMention((mentionState.index + mentionState.items.length + (e.key === 'ArrowDown' ? 1 : -1)) % mentionState.items.length);
+  }
 };
 $('send').onpointerdown = e => { if (document.activeElement === draft) e.preventDefault(); };
 $('compose').onsubmit = e => {
@@ -1866,8 +2023,9 @@ window.addEventListener('hashchange', () => {
   traverse(history.state);
 });
 window.addEventListener('pageshow', resumeSession);
-window.addEventListener('online', resumeSession);
+window.addEventListener('online', () => { resumeSession(); pumpThumbnails(); });
 window.addEventListener('offline', () => {
+  mediaEpoch++;
   // Let the active endpoint observe the loss, but never start a new endpoint while offline.
   session?.guest?.resume();
 });
