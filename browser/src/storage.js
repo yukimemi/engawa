@@ -576,11 +576,11 @@ function admit(keys, on, room, author, id, stamp, policy, done) {
   });
 }
 
-export function putRecord(scope, room, id, wire, withdrawn, now, limits, data, cap, preview, previewCap) {
+export async function putRecord(scope, room, id, wire, withdrawn, now, limits, data, cap, preview, previewCap) {
   const policyLimits = Array.from(limits); // The WASM slice is borrowed only during this call.
   const {author, stamp} = JSON.parse(wire);
   const upload = data ?? null;
-  return historyTransaction(room, now, (keys, records, floors, on, finish, policy) => {
+  const outcome = await historyTransaction(room, now, (keys, records, floors, on, finish, policy) => {
     const blobs = records.transaction.objectStore('blobs');
     const thumbnails = records.transaction.objectStore('thumbnails');
     // Run in the record transaction: a concurrent block also excludes receipts
@@ -604,12 +604,8 @@ export function putRecord(scope, room, id, wire, withdrawn, now, limits, data, c
           const store = mark => {
             const dead = Number(withdrawn); // Booleans are not IndexedDB keys.
             const complete = (bound, kept) => {
-              const completePreview = () => {
-                if (kept && preview) return putBlob(thumbnails, on, room, id, stamp, preview, previewCap, () => result(bound, kept));
-                result(bound, kept);
-              };
-              if (kept && upload) return putBlob(blobs, on, room, id, stamp, upload, cap, completePreview);
-              completePreview();
+              if (kept && upload) return putBlob(blobs, on, room, id, stamp, upload, cap, () => result(bound, kept));
+              result(bound, kept);
             };
             const write = () => {
               if (previous?.dead === dead && previous.stamp === stamp && previous.wire === wire) {
@@ -642,6 +638,21 @@ export function putRecord(scope, room, id, wire, withdrawn, now, limits, data, c
       });
     });
   });
+  if (outcome.kept && preview) {
+    // IndexedDB cannot roll back a subset of a transaction. Cache the optional
+    // preview separately, rechecking the record in case another tab removed it.
+    try {
+      await transaction(['keys', 'records', 'thumbnails'], (tx, on, finish) => {
+        on(tx.objectStore('records').get([room, id]), row => {
+          if (!row || row.dead || row.wire !== wire) return finish();
+          putBlob(tx.objectStore('thumbnails'), on, room, id, stamp, preview, previewCap, finish);
+        });
+      });
+    } catch {
+      // The original and record are already committed.
+    }
+  }
+  return outcome;
 }
 
 // Preserve the original attachment accounting key when upgrading v3 databases.

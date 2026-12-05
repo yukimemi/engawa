@@ -151,6 +151,25 @@ def smoke(binary, relay):
         mobile.locator('.image-toggle').click()
         expect(mobile.locator('.message-image')).to_be_visible(timeout=90000)
         assert mobile.locator('.message-image').evaluate('(img) => img.decode().then(() => img.naturalWidth)') == 768
+        # A failed optional cache write must not abort the guest's signed post
+        # or its original attachment transaction.
+        guest.evaluate('''() => {
+          const put = IDBObjectStore.prototype.put;
+          IDBObjectStore.prototype.put = function (...args) {
+            if (this.name === 'thumbnails') throw new DOMException('Preview quota', 'QuotaExceededError');
+            return put.apply(this, args);
+          };
+        }''')
+        guest.locator('#image-file').set_input_files({'name': 'fixture.png', 'mimeType': 'image/png', 'buffer': raw})
+        guest.locator('#draft').fill('Image without preview')
+        guest.locator('#send').click()
+        fallback = host.locator('#messages li').filter(has=host.get_by_text('Image without preview', exact=True))
+        expect(fallback.locator('.image-toggle')).to_be_visible(timeout=30000)
+        post = fallback.get_attribute('data-id')
+        assert cached_size(guest, room, post, 'thumbnails') is None
+        assert cached_size(guest, room, post) == len(raw)
+        fallback.locator('.image-toggle').click()
+        expect(fallback.locator('.message-image')).to_be_visible(timeout=90000)
     print('PASS: desktop and mobile browser rich messages, direct mention completion, automatic thumbnails and explicit original transfers')
 
 

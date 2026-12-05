@@ -79,15 +79,26 @@ fn local_image_upload_is_atomic_and_live_bytes_never_persist() -> Result<()> {
         .durable
         .execute_batch("DROP TRIGGER fail_attachment")?;
     model.durable.execute_batch("CREATE TRIGGER fail_thumbnail BEFORE INSERT ON thumbnails BEGIN SELECT RAISE(ABORT,'thumbnail failure'); END;")?;
-    assert!(model.action("send", data.clone()).is_err());
-    assert!(model.state()?["messages"].as_array().unwrap().is_empty());
+    let mut failed_preview_data = data.clone();
+    failed_preview_data["text"] = json!("attachment without preview");
+    let failed_preview_wire = sent(model.action("send", failed_preview_data)?)
+        .pop()
+        .unwrap();
+    let Packet::Item(record) = serde_json::from_slice(&failed_preview_wire)? else {
+        unreachable!()
+    };
+    let key = BlobKey {
+        room: room.clone(),
+        post: record.id(&room),
+        image: Image::from_bytes(bytes)?,
+    };
+    assert_eq!(model.state()?["messages"].as_array().unwrap().len(), 1);
     assert_eq!(
-        model
-            .durable
-            .query_row("SELECT count(*) FROM attachments", [], |r| r
-                .get::<_, i64>(0))?,
-        0
+        model.share_image(&key, Kind::Original)?.as_deref(),
+        Some(bytes)
     );
+    assert!(model.share_image(&key, Kind::Thumbnail)?.is_none());
+    model.action("retract", json!({"id":key.post}))?;
     model.durable.execute_batch("DROP TRIGGER fail_thumbnail")?;
     let wire = sent(model.action("send", data.clone())?).pop().unwrap();
     let Packet::Item(record) = serde_json::from_slice(&wire)? else {

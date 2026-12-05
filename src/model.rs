@@ -847,7 +847,7 @@ impl Model {
         } else {
             POSTS
         };
-        let live_tx = (!j.room.history)
+        let mut live_tx = (!j.room.history)
             .then(|| self.volatile.transaction())
             .transpose()?;
         let tx: &Connection = live_tx.as_deref().unwrap_or(&policy_tx);
@@ -884,9 +884,6 @@ impl Model {
                     .and_then(|r| r.image.as_ref())
                     .context("missing image descriptor")?;
                 attachments::store(tx, room, &id, image, upload, j.room.history)?;
-                if let Some(wire) = preview {
-                    attachments::store_thumbnail(tx, room, &id, wire, j.room.history)?;
-                }
             }
         } else if !j.room.history {
             floor = tx.query_row("SELECT stamp,id FROM records WHERE room=?1 AND dead=1 ORDER BY stamp DESC,id DESC LIMIT 1 OFFSET ?2", params![room, POSTS as i64], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
@@ -910,10 +907,36 @@ impl Model {
                     params![room, j.room.name, rec.stamp])?;
             }
         }
-        if let Some(tx) = live_tx {
+        if let Some(tx) = live_tx.take() {
             tx.commit()?;
         }
+        drop(live_tx);
         policy_tx.commit()?;
+        if retained
+            && upload.is_some()
+            && let Some(wire) = preview
+        {
+            // A cache failure must not roll back the signed post or original.
+            let db = if j.room.history {
+                &mut self.durable
+            } else {
+                &mut self.volatile
+            };
+            let _ = (|| -> Result<()> {
+                let cache_tx =
+                    db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                let present: bool = cache_tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM records WHERE room=?1 AND id=?2 AND dead=0)",
+                    params![room, id],
+                    |r| r.get(0),
+                )?;
+                if present {
+                    attachments::store_thumbnail(&cache_tx, room, &id, wire, j.room.history)?;
+                }
+                cache_tx.commit()?;
+                Ok(())
+            })();
+        }
         if !retained {
             return Ok(Admission::Accepted);
         }
