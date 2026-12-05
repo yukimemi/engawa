@@ -262,6 +262,114 @@ fn live_image_cache_is_lazy_and_drops_bytes_for_withdrawn_or_expired_records() {
 }
 
 #[test]
+fn live_preview_is_signed_by_posting_key_and_not_sent_in_the_transcript() {
+    use image::{DynamicImage, ImageFormat, Rgb, RgbImage};
+    use protocol::{Image, Rich};
+    use thumbnail::Preview;
+
+    let room = Room::new("live preview", false).unwrap();
+    let time = 2 * WEEK;
+    let mut sender = new_transcript(room.clone(), time);
+    let mut receiver = new_transcript(room.clone(), time);
+    let trip_key = ed25519_dalek::SigningKey::from_bytes(&[19; 32]);
+    let mut png = std::io::Cursor::new(Vec::new());
+    DynamicImage::ImageRgb8(RgbImage::from_pixel(320, 200, Rgb([30, 70, 230])))
+        .write_to(&mut png, ImageFormat::Png)
+        .unwrap();
+    let bytes = png.into_inner();
+    let image = Image::from_bytes(&bytes).unwrap();
+    let Packet::Item(record) = sender
+        .post_rich(
+            "preview",
+            time,
+            Some("sender"),
+            Some(&trip_key),
+            Rich {
+                image: Some(image.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected a signed post");
+    };
+    let key = blob::BlobKey {
+        room: room.id.clone(),
+        post: record.id(&room.id),
+        image,
+    };
+    let preview = sender
+        .preview(&record, &bytes)
+        .expect("valid raster preview");
+    let signed =
+        Preview::verified(&preview, &key, &record.author).expect("signed by room posting key");
+    assert!(
+        Preview::verified(
+            &preview,
+            &key,
+            &hex::encode(trip_key.verifying_key().to_bytes())
+        )
+        .is_none()
+    );
+    assert!(sender.preview(&record, b"broken image").is_none());
+    let packet = Packet::Item(record.clone());
+    let wire = packet.encode().unwrap();
+    assert!(!String::from_utf8_lossy(&wire).contains(signed.data.as_str()));
+    incoming(&mut sender, Packet::Item(record), time);
+    incoming(&mut receiver, packet, time);
+
+    let mut cache = transcript::LiveBlobs::thumbnails();
+    assert!(
+        cache.get(&key).is_none(),
+        "gossip only carries the descriptor"
+    );
+    assert!(
+        !serde_json::to_string(&messages(&receiver))
+            .unwrap()
+            .contains(signed.data.as_str())
+    );
+    cache.insert(key.clone(), preview);
+    assert!(cache.get(&key).is_some());
+    incoming(
+        &mut receiver,
+        sender.retract(&key.post, time + 1).unwrap(),
+        time + 1,
+    );
+    cache.retain(|k| receiver.attachment(&k.post) == Some(&k.image));
+    assert!(cache.get(&key).is_none());
+}
+
+#[test]
+fn live_preview_cache_has_its_own_oldest_first_byte_budget() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use thumbnail::{MAX_LIVE_THUMBNAIL_BYTES, MAX_THUMBNAIL_WIRE};
+
+    let original = STANDARD
+        .decode("R0lGODlhAQABAPAAAP///wAAACwAAAAAAQABAAACAkQBADs=")
+        .unwrap();
+    let image = protocol::Image::from_bytes(&original).unwrap();
+    let mut originals = transcript::LiveBlobs::default();
+    let mut previews = transcript::LiveBlobs::thumbnails();
+    let slots = MAX_LIVE_THUMBNAIL_BYTES / MAX_THUMBNAIL_WIRE;
+    let keys: Vec<_> = (0..=slots)
+        .map(|i| blob::BlobKey {
+            room: format!("{i:064x}"),
+            post: format!("{i:064x}"),
+            image: image.clone(),
+        })
+        .collect();
+    originals.insert(keys[0].clone(), original.clone());
+    for key in &keys {
+        previews.insert(key.clone(), vec![0; MAX_THUMBNAIL_WIRE]);
+    }
+    assert!(previews.get(&keys[0]).is_none());
+    for key in &keys[1..] {
+        assert!(previews.get(key).is_some());
+    }
+    assert_eq!(originals.get(&keys[0]), Some(original.as_slice()));
+}
+
+#[test]
 fn live_image_cache_evicts_oldest_bytes_across_rooms() {
     use base64::{Engine, engine::general_purpose::STANDARD};
     use protocol::{Image, MAX_IMAGE_BYTES, MAX_LIVE_BLOB_BYTES};

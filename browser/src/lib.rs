@@ -22,6 +22,8 @@ mod session;
 mod storage;
 #[path = "../../src/sync_rooms.rs"]
 mod sync_rooms;
+#[path = "../../src/thumbnail.rs"]
+mod thumbnail;
 mod transcript;
 
 use std::time::Duration;
@@ -261,7 +263,7 @@ enum Action {
 
 enum Command {
     Action(Action, oneshot::Sender<Result<()>>),
-    Image(String, oneshot::Sender<Result<String>>),
+    Image(String, blob::Kind, oneshot::Sender<Result<String>>),
 }
 
 #[wasm_bindgen]
@@ -323,6 +325,18 @@ impl Guest {
         })
         .await
     }
+
+    async fn attachment(&self, id: String, kind: blob::Kind) -> Result<String, JsError> {
+        if !is_hex(&id, 64) {
+            return Err(js(tr("Invalid post ID", "不正な発言IDです")));
+        }
+        let (ack, reply) = oneshot::channel();
+        self.enqueue(Command::Image(id, kind, ack))?;
+        reply
+            .await
+            .map_err(|_| js(tr("Connection closed", "接続が終了しました")))?
+            .map_err(app_error)
+    }
 }
 
 #[wasm_bindgen]
@@ -374,15 +388,11 @@ impl Guest {
     }
 
     pub async fn image(&self, id: String) -> Result<String, JsError> {
-        if !is_hex(&id, 64) {
-            return Err(js(tr("Invalid post ID", "不正な発言IDです")));
-        }
-        let (ack, reply) = oneshot::channel();
-        self.enqueue(Command::Image(id, ack))?;
-        reply
-            .await
-            .map_err(|_| js(tr("Connection closed", "接続が終了しました")))?
-            .map_err(app_error)
+        self.attachment(id, blob::Kind::Original).await
+    }
+
+    pub async fn thumbnail(&self, id: String) -> Result<String, JsError> {
+        self.attachment(id, blob::Kind::Thumbnail).await
     }
 
     pub async fn set_portable_trip(

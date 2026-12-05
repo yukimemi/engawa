@@ -61,6 +61,7 @@ pub enum Cmd {
 
 pub(crate) struct Fetch {
     pub key: BlobKey,
+    pub author: Option<String>,
     pub reply: tokio::sync::oneshot::Sender<Result<Vec<u8>>>,
 }
 
@@ -286,7 +287,14 @@ pub async fn run(
         .spawn(endpoint.clone());
     let router = Router::builder(endpoint.clone())
         .accept(iroh_gossip::ALPN, gossip.clone())
-        .accept(blob::ALPN, BlobHandler::new(scope.clone(), me, lookup))
+        .accept(
+            blob::ALPN,
+            BlobHandler::new(scope.clone(), me, lookup.clone()),
+        )
+        .accept(
+            blob::THUMBNAIL_ALPN,
+            BlobHandler::thumbnail(scope.clone(), me, lookup),
+        )
         .spawn();
     let lobby_id = scope.lobby_topic();
     let (lobby_tx, mut lobby_rx) = gossip
@@ -355,7 +363,7 @@ pub async fn run(
     loop {
         tokio::select! {
             Some(_) = transfers.join_next(), if !transfers.is_empty() => {}
-            Some(Fetch { key, mut reply }) = fetches.recv(), if transfers.len() < 2 => {
+            Some(Fetch { key, author, mut reply }) = fetches.recv(), if transfers.len() < 4 => {
                 let Some(topic) = room_topic(&key.room) else {
                     let _ = reply.send(Err(anyhow!("invalid room id")));
                     continue;
@@ -374,7 +382,12 @@ pub async fn run(
                 transfers.spawn(async move {
                     tokio::select! {
                         _ = reply.closed() => {}
-                        result = blob::fetch(&endpoint, &scope, &key, peers) => {
+                        result = async {
+                            match author {
+                                Some(author) => blob::fetch_thumbnail(&endpoint, &scope, &key, &author, peers).await,
+                                None => blob::fetch(&endpoint, &scope, &key, peers).await,
+                            }
+                        } => {
                             let _ = reply.send(result);
                         }
                     }

@@ -43,14 +43,14 @@ fn sent(cmds: Vec<Cmd>) -> Vec<Vec<u8>> {
 
 #[test]
 fn local_image_upload_is_atomic_and_live_bytes_never_persist() -> Result<()> {
-    use crate::blob::BlobKey;
+    use crate::blob::{BlobKey, Kind};
     use crate::protocol::{Image, UploadImage};
     let dir = tempdir()?;
     let mut model = public_model(dir.path())?;
     let room = enter(&mut model, "durable images", true)?;
-    use base64::{Engine, engine::general_purpose::STANDARD};
-    let image = STANDARD.decode("R0lGODlhAQABAIAAAP///wAAACH5BAEAAAAALAAAAAABAAEAAAICRAEAOw==")?;
-    let bytes = image.as_slice();
+    let mut image = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(16, 12).write_to(&mut image, image::ImageFormat::Png)?;
+    let bytes = image.get_ref().as_slice();
     let data = json!({"text":"attachment","rich":{"image":UploadImage::from_bytes(bytes)?}});
     model.durable.execute_batch("CREATE TRIGGER fail_attachment BEFORE INSERT ON attachments BEGIN SELECT RAISE(ABORT,'attachment failure'); END;")?;
     assert!(model.action("send", data.clone()).is_err());
@@ -68,9 +68,38 @@ fn local_image_upload_is_atomic_and_live_bytes_never_persist() -> Result<()> {
                 .get::<_, i64>(0))?,
         0
     );
+    assert_eq!(
+        model
+            .durable
+            .query_row("SELECT count(*) FROM thumbnails", [], |r| r
+                .get::<_, i64>(0))?,
+        0
+    );
     model
         .durable
         .execute_batch("DROP TRIGGER fail_attachment")?;
+    model.durable.execute_batch("CREATE TRIGGER fail_thumbnail BEFORE INSERT ON thumbnails BEGIN SELECT RAISE(ABORT,'thumbnail failure'); END;")?;
+    let mut failed_preview_data = data.clone();
+    failed_preview_data["text"] = json!("attachment without preview");
+    let failed_preview_wire = sent(model.action("send", failed_preview_data)?)
+        .pop()
+        .unwrap();
+    let Packet::Item(record) = serde_json::from_slice(&failed_preview_wire)? else {
+        unreachable!()
+    };
+    let key = BlobKey {
+        room: room.clone(),
+        post: record.id(&room),
+        image: Image::from_bytes(bytes)?,
+    };
+    assert_eq!(model.state()?["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        model.share_image(&key, Kind::Original)?.as_deref(),
+        Some(bytes)
+    );
+    assert!(model.share_image(&key, Kind::Thumbnail)?.is_none());
+    model.action("retract", json!({"id":key.post}))?;
+    model.durable.execute_batch("DROP TRIGGER fail_thumbnail")?;
     let wire = sent(model.action("send", data.clone())?).pop().unwrap();
     let Packet::Item(record) = serde_json::from_slice(&wire)? else {
         unreachable!()
@@ -81,7 +110,17 @@ fn local_image_upload_is_atomic_and_live_bytes_never_persist() -> Result<()> {
         post: id.clone(),
         image: Image::from_bytes(bytes)?,
     };
-    assert_eq!(model.share_image(&key)?.as_deref(), Some(bytes));
+    assert_eq!(
+        model.share_image(&key, Kind::Original)?.as_deref(),
+        Some(bytes)
+    );
+    let preview_wire = model
+        .share_image(&key, Kind::Thumbnail)?
+        .context("missing local preview")?;
+    let preview = crate::thumbnail::Preview::verified(&preview_wire, &key, &record.author)
+        .context("invalid local preview")?;
+    assert!(!model.state()?.to_string().contains(&preview.data));
+    assert!(!std::str::from_utf8(&wire)?.contains(&preview.data));
     drop(model);
 
     let mut model = public_model(dir.path())?;
@@ -90,12 +129,25 @@ fn local_image_upload_is_atomic_and_live_bytes_never_persist() -> Result<()> {
         panic!("attachment missing after restart")
     };
     assert_eq!(image.bytes()?, bytes);
+    let ImageRequest::Ready(thumbnail) = model.thumbnail_request(&json!({"id":id}))? else {
+        panic!("preview missing after restart")
+    };
+    assert_eq!(thumbnail.mime, "image/jpeg");
+    assert_eq!(thumbnail.data, preview.data);
     model.action("retract", json!({"id":id}))?;
-    assert!(model.share_image(&key)?.is_none());
+    assert!(model.share_image(&key, Kind::Original)?.is_none());
+    assert!(model.share_image(&key, Kind::Thumbnail)?.is_none());
     assert_eq!(
         model
             .durable
             .query_row("SELECT count(*) FROM attachments", [], |r| r
+                .get::<_, i64>(0))?,
+        0
+    );
+    assert_eq!(
+        model
+            .durable
+            .query_row("SELECT count(*) FROM thumbnails", [], |r| r
                 .get::<_, i64>(0))?,
         0
     );
@@ -110,7 +162,11 @@ fn local_image_upload_is_atomic_and_live_bytes_never_persist() -> Result<()> {
         post: record.id(&room),
         image: Image::from_bytes(bytes)?,
     };
-    assert_eq!(model.share_image(&key)?.as_deref(), Some(bytes));
+    assert_eq!(
+        model.share_image(&key, Kind::Original)?.as_deref(),
+        Some(bytes)
+    );
+    assert!(model.share_image(&key, Kind::Thumbnail)?.is_some());
     assert_eq!(
         model
             .durable
@@ -125,11 +181,54 @@ fn local_image_upload_is_atomic_and_live_bytes_never_persist() -> Result<()> {
                 .get::<_, i64>(0))?,
         1
     );
+    assert_eq!(
+        model
+            .durable
+            .query_row("SELECT count(*) FROM thumbnails", [], |r| r
+                .get::<_, i64>(0))?,
+        0
+    );
+    assert_eq!(
+        model
+            .volatile
+            .query_row("SELECT count(*) FROM thumbnails", [], |r| r
+                .get::<_, i64>(0))?,
+        1
+    );
     model.action("leave", Value::Null)?;
-    assert!(model.share_image(&key)?.is_none());
+    assert!(model.share_image(&key, Kind::Original)?.is_none());
+    assert!(model.share_image(&key, Kind::Thumbnail)?.is_none());
     drop(model);
     let model = public_model(dir.path())?;
-    assert!(model.share_image(&key)?.is_none());
+    assert!(model.share_image(&key, Kind::Original)?.is_none());
+    assert!(model.share_image(&key, Kind::Thumbnail)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn preview_generation_failure_does_not_reject_a_v014_attachment() -> Result<()> {
+    use crate::blob::Kind;
+    use crate::protocol::UploadImage;
+
+    let dir = tempdir()?;
+    let mut model = public_model(dir.path())?;
+    enter(&mut model, "undecodable image", true)?;
+    // v0.14 validates the image header rather than decompressing the whole image.
+    let original = b"GIF89a\x01\x00\x01\x00";
+    model.action(
+        "send",
+        json!({"text":"attachment","rich":{"image":UploadImage::from_bytes(original)?}}),
+    )?;
+    let state = model.state()?;
+    let id = state["messages"][0]["id"].as_str().unwrap();
+    let ImageRequest::FetchThumbnail(key, _) = model.thumbnail_request(&json!({"id":id}))? else {
+        panic!("original cannot be decoded to a preview");
+    };
+    assert!(model.share_image(&key, Kind::Thumbnail)?.is_none());
+    let ImageRequest::Ready(image) = model.image(id)? else {
+        panic!("original attachment should still be available");
+    };
+    assert_eq!(image.bytes()?, original.as_slice());
     Ok(())
 }
 

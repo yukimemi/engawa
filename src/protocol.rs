@@ -695,7 +695,7 @@ pub(crate) fn valid_handle(name: &str) -> bool {
         })
 }
 
-fn verify_signature(key: &str, sig: &str, data: blake3::Hash) -> bool {
+pub(crate) fn verify_signature(key: &str, sig: &str, data: blake3::Hash) -> bool {
     if !is_hex(key, 64) || !is_hex(sig, 128) {
         return false;
     }

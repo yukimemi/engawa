@@ -777,7 +777,20 @@ impl Model {
             unreachable!()
         };
         let room = j.room.id.clone();
-        self.apply_room_with_upload(&room, record, &bytes, upload.as_deref())?
+        // Generate before holding the profile's write lock. The signed preview is
+        // inserted only if the original record and bytes are admitted together.
+        let preview = upload.as_deref().and_then(|original| {
+            let image = record.rich_data()?.image.as_ref()?;
+            let key = crate::blob::BlobKey {
+                room: room.clone(),
+                post: record.id(&room),
+                image: image.clone(),
+            };
+            crate::thumbnail::Preview::create(&j.key, &key, original)?
+                .encode()
+                .ok()
+        });
+        self.apply_room_with_upload(&room, record, &bytes, upload.as_deref(), preview.as_deref())?
             .require_send(self.language)?;
         Ok(vec![Cmd::Send(bytes)])
     }
@@ -790,7 +803,7 @@ impl Model {
     }
 
     fn apply_room(&mut self, id: &str, rec: Record, bytes: &[u8]) -> Result<Admission> {
-        self.apply_room_with_upload(id, rec, bytes, None)
+        self.apply_room_with_upload(id, rec, bytes, None, None)
     }
 
     fn apply_room_with_upload(
@@ -799,6 +812,7 @@ impl Model {
         rec: Record,
         bytes: &[u8],
         upload: Option<&[u8]>,
+        preview: Option<&[u8]>,
     ) -> Result<Admission> {
         let foreground = self.joined.as_ref().is_some_and(|j| j.room.id == id);
         let mut no_watchers = None;
@@ -833,7 +847,7 @@ impl Model {
         } else {
             POSTS
         };
-        let live_tx = (!j.room.history)
+        let mut live_tx = (!j.room.history)
             .then(|| self.volatile.transaction())
             .transpose()?;
         let tx: &Connection = live_tx.as_deref().unwrap_or(&policy_tx);
@@ -893,10 +907,36 @@ impl Model {
                     params![room, j.room.name, rec.stamp])?;
             }
         }
-        if let Some(tx) = live_tx {
+        if let Some(tx) = live_tx.take() {
             tx.commit()?;
         }
+        drop(live_tx);
         policy_tx.commit()?;
+        if retained
+            && upload.is_some()
+            && let Some(wire) = preview
+        {
+            // A cache failure must not roll back the signed post or original.
+            let db = if j.room.history {
+                &mut self.durable
+            } else {
+                &mut self.volatile
+            };
+            let _ = (|| -> Result<()> {
+                let cache_tx =
+                    db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                let present: bool = cache_tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM records WHERE room=?1 AND id=?2 AND dead=0)",
+                    params![room, id],
+                    |r| r.get(0),
+                )?;
+                if present {
+                    attachments::store_thumbnail(&cache_tx, room, &id, wire, j.room.history)?;
+                }
+                cache_tx.commit()?;
+                Ok(())
+            })();
+        }
         if !retained {
             return Ok(Admission::Accepted);
         }

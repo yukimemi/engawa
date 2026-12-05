@@ -30,10 +30,10 @@ def upload(width, height):
     return {'mime': 'image/png', 'data': base64.b64encode(raw).decode('ascii')}, len(raw)
 
 
-def cached(profile, room, post):
+def cached(profile, room, post, table='attachments'):
     db, = profile.glob('verandas/*/history.sqlite3')
     with closing(sqlite3.connect(db.resolve().as_uri() + '?mode=ro', uri=True)) as conn:
-        return conn.execute('SELECT length(data) FROM attachments WHERE room=? AND post=?', (room, post)).fetchone()
+        return conn.execute(f'SELECT length(data) FROM {table} WHERE room=? AND post=?', (room, post)).fetchone()
 
 
 def run(binary, root):
@@ -55,6 +55,9 @@ def run(binary, root):
         assert set(descriptor) == {'mime', 'hash', 'size'} and descriptor['size'] == size
         assert len(descriptor['hash']) == 64 and descriptor['mime'] == 'image/png'
         assert alice('image', {'id': post['id']}) == large
+        preview = alice('thumbnail', {'id': post['id']})
+        jpeg = base64.b64decode(preview['data'])
+        assert preview['mime'] == 'image/jpeg' and jpeg.startswith(b'\xff\xd8') and len(jpeg) <= 16 * 1024
         with peer(binary, bob_dir, addr, config=config, request_timeout=120) as bob:
             until(lambda: any(r['id'] == room for r in bob()['rooms']), 'room discovered')
             bob('join', {'id': room})
@@ -62,11 +65,18 @@ def run(binary, root):
                              'late join signed image metadata history')
             assert received['rich'] == post['rich']
             assert cached(bob_dir, room, post['id']) is None, 'history must not download image bytes'
+            assert cached(bob_dir, room, post['id'], 'thumbnails') is None
+            assert bob('thumbnail', {'id': post['id']}) == preview
+            assert cached(bob_dir, room, post['id'], 'thumbnails') is not None
+            assert cached(bob_dir, room, post['id']) is None, 'preview must not download the original'
             bob('send', {'text': 'Thanks https://example.com', 'rich': {
                 'reply_to': post['id'], 'mentions': [post['sender_key']], 'image': small}})
             reply = until(lambda: next((m for m in alice()['messages'] if m['text'].startswith('Thanks')), None),
                           'reply delivered')
             assert reply['rich']['reply_to'] == post['id'] and reply['mentioned']
+            assert cached(alice_dir, room, reply['id']) is None
+            reply_preview = alice('thumbnail', {'id': reply['id']})
+            assert reply_preview == bob('thumbnail', {'id': reply['id']})
             assert cached(alice_dir, room, reply['id']) is None
             # Both peers request bytes at once; neither model may block its provider lookup.
             with ThreadPoolExecutor(max_workers=2) as pool:
@@ -81,12 +91,16 @@ def run(binary, root):
                   'repost delivered')
             bob('moderate', {'room': room, 'action': 'mute', 'value': post['sender_key']})
             denied(bob, 'image', {'id': post['id']})
+            denied(bob, 'thumbnail', {'id': post['id']})
             bob('moderate', {'room': room, 'action': 'allow', 'value': post['sender_key']})
             assert bob('image', {'id': post['id']}) == large
+            assert bob('thumbnail', {'id': post['id']}) == preview
             alice('retract', {'id': post['id']})
             until(lambda: all(m['id'] != post['id'] for m in bob()['messages']), 'image withdrawal delivered')
             denied(bob, 'image', {'id': post['id']})
             assert cached(bob_dir, room, post['id']) is None
+            denied(bob, 'thumbnail', {'id': post['id']})
+            assert cached(bob_dir, room, post['id'], 'thumbnails') is None
             alice('send', {'text': 'Unfetched', 'rich': {'image': unseen}})
             missing = until(lambda: next((m for m in bob()['messages'] if m['text'] == 'Unfetched'), None), 'metadata without fetch')
             assert cached(bob_dir, room, missing['id']) is None
@@ -96,11 +110,14 @@ def run(binary, root):
     with peer(binary, alice_dir, config=config, request_timeout=120) as alice:
         alice('join', {'id': room})
         assert alice('image', {'id': reply['id']}) == small
+        assert alice('thumbnail', {'id': reply['id']}) == reply_preview
         addr = until(lambda: (s := alice()['status']).startswith('local peer ') and s[11:], 'cache holder address')
         with peer(binary, root / 'charlie', addr, config=config, request_timeout=120) as charlie:
             until(lambda: any(r['id'] == room for r in charlie()['rooms']), 'retained room discovered')
             charlie('join', {'id': room})
             until(lambda: any(m['id'] == reply['id'] for m in charlie()['messages']), 'cached image descriptor')
+            assert cached(root / 'charlie', room, reply['id']) is None
+            assert charlie('thumbnail', {'id': reply['id']}) == reply_preview
             assert cached(root / 'charlie', room, reply['id']) is None
             assert charlie('image', {'id': reply['id']}) == small
     with peer(binary, bob_dir, config=config, request_timeout=120) as bob:
@@ -108,7 +125,33 @@ def run(binary, root):
         denied(bob, 'image', {'id': missing['id']})
 
 
+def run_legacy(binary, legacy, root):
+    config = root / 'compat.toml'
+    config.write_text(f'auto_update = false\n[veranda]\nname = "Compatibility"\nkey = "{secrets.token_hex(32)}"\n', encoding='utf-8')
+    attachment, _ = upload(320, 240)
+    with peer(binary, root / 'new', config=config, request_timeout=120) as new:
+        addr = until(lambda: (s := new()['status']).startswith('local peer ') and s[11:], 'seed address')
+        new('rooms', {'name': 'Compatible images', 'history': True})
+        room = new()['room']
+        new('send', {'text': 'new client image', 'rich': {'image': attachment}})
+        post, = new()['messages']
+        with peer(legacy, root / 'old', addr, config=config, request_timeout=120) as old:
+            until(lambda: any(r['id'] == room for r in old()['rooms']), 'legacy discovery')
+            old('join', {'id': room})
+            same = until(lambda: next((m for m in old()['messages'] if m['id'] == post['id']), None), 'legacy receives unchanged record')
+            assert same['rich'] == post['rich']
+            assert old('image', {'id': post['id']}) == attachment
+            old('send', {'text': 'legacy image', 'rich': {'image': attachment}})
+            old_post = until(lambda: next((m for m in new()['messages'] if m['text'] == 'legacy image'), None), 'new client receives legacy image')
+            denied(new, 'thumbnail', {'id': old_post['id']})
+            assert new('image', {'id': old_post['id']}) == attachment
+
+
 if __name__ == '__main__':
     with tempfile.TemporaryDirectory() as directory:
-        run(str(Path(sys.argv[1]).resolve()), Path(directory))
-    print('PASS: private on-demand 9+ MiB image transfer, simultaneous fetch, metadata-only history, cache, moderation and withdrawal')
+        root = Path(directory)
+        binary = str(Path(sys.argv[1]).resolve())
+        run(binary, root)
+        if len(sys.argv) > 2:
+            run_legacy(binary, str(Path(sys.argv[2]).resolve()), root)
+    print('PASS: signed thumbnails, preview-only cache, original image transfers, cached redistribution, moderation and withdrawal')

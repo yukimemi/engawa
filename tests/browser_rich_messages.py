@@ -18,17 +18,17 @@ from browser_invite import Static, stop_node
 from rich_messages import image
 
 
-def cached_size(page, room, post):
-    return page.evaluate('''([room, post]) => new Promise((resolve, reject) => {
-      const request = indexedDB.open('engawa-guest-history', 3);
+def cached_size(page, room, post, store='blobs'):
+    return page.evaluate('''([room, post, store]) => new Promise((resolve, reject) => {
+      const request = indexedDB.open('engawa-guest-history');
       request.onerror = () => reject(request.error);
       request.onsuccess = () => {
-        const db = request.result, tx = db.transaction('blobs', 'readonly');
-        const get = tx.objectStore('blobs').get([room, post]);
+        const db = request.result, tx = db.transaction(store, 'readonly');
+        const get = tx.objectStore(store).get([room, post]);
         tx.oncomplete = () => { db.close(); resolve(get.result?.size ?? null); };
         tx.onabort = () => { db.close(); reject(tx.error); };
       };
-    })''', [room, post])
+    })''', [room, post, store])
 
 
 def smoke(binary, relay):
@@ -78,11 +78,38 @@ def smoke(binary, relay):
         guest.locator('#draft').fill('A reply')
         guest.locator('#send').click()
         reply = host.locator('#messages li').filter(has=host.get_by_text('A reply', exact=True))
-        expect(reply.locator('.rich-context:not(.image-status)')).to_contain_text('See https://example.com')
+        expect(reply.locator('.rich-context:not([role=status])')).to_contain_text('See https://example.com')
         reply.locator('.rich-actions button').nth(1).click()
         host.locator('#draft').fill('A mention')
         host.locator('#compose button[type=submit]').click()
         expect(guest.locator('#messages li').filter(has=guest.get_by_text('A mention', exact=True)).locator('.mentioned')).to_be_visible()
+        guest_key = reply.get_attribute('data-sender')
+        host.locator('#draft').fill('@' + guest_key[:12])
+        expect(host.locator(f'#mention-suggestions [data-key="{guest_key}"]')).to_be_visible()
+        host.locator('#draft').press('Escape')
+        expect(host.locator('#mention-suggestions')).to_be_hidden()
+        host.locator('#draft').fill('@' + guest_key[:16])
+        host.locator('#draft').press('ArrowDown')
+        host.locator('#draft').press('Enter')
+        expect(host.locator('#rich-draft')).to_be_visible()
+        host.locator('#draft').press('End')
+        host.locator('#draft').press_sequentially('Desktop mention')
+        host.locator('#compose button[type=submit]').click()
+        expect(guest.locator('#messages li').filter(has_text='Desktop mention').locator('.mentioned')).to_be_visible()
+        # Select a participant directly from the mobile composer, without opening a post menu.
+        guest.locator('#draft').fill('@')
+        options = guest.locator('#mention-suggestions:not([hidden]) [role=option]')
+        expect(options.first).to_be_visible()
+        host_key = host.locator('#messages li').filter(has=host.get_by_text('See https://example.com <script>', exact=True)).get_attribute('data-sender')
+        guest.locator('#draft').fill('@' + host_key[:12])
+        option = guest.locator(f'#mention-suggestions [data-key="{host_key}"]')
+        expect(option).to_be_visible()
+        option.tap()
+        expect(guest.locator('#rich-draft')).to_be_visible()
+        guest.locator('#draft').press('End')
+        guest.locator('#draft').press_sequentially('Mobile mention')
+        guest.locator('#send').click()
+        expect(host.locator('#messages li').filter(has_text='Mobile mention').locator('.mentioned')).to_be_visible()
         original.locator('.rich-actions > summary').click()
         original.locator('.rich-actions button').nth(0).click()
         original.locator('.rich-actions > summary').click()
@@ -100,6 +127,13 @@ def smoke(binary, relay):
         expect(received.locator('.message-image')).to_be_hidden()
         post = received.get_attribute('data-id')
         assert cached_size(guest, room, post) is None, 'metadata must not download attachment bytes'
+        guest.bring_to_front()
+        received.scroll_into_view_if_needed()
+        preview = received.locator('.thumbnail-image')
+        expect(preview).to_be_visible(timeout=30000)
+        assert preview.evaluate('(img) => img.decode().then(() => Math.max(img.naturalWidth, img.naturalHeight))') <= 256
+        assert cached_size(guest, room, post, 'thumbnails') is not None
+        assert cached_size(guest, room, post) is None, 'automatic thumbnail must not download the original'
         assert received.locator('.message-image').get_attribute('src') is None
         received.locator('.image-toggle').click()
         expect(received.locator('.message-image')).to_be_visible(timeout=90000)
@@ -111,10 +145,32 @@ def smoke(binary, relay):
         guest.locator('#draft').fill('Mobile image')
         guest.locator('#send').click()
         mobile = host.locator('#messages li').filter(has=host.get_by_text('Mobile image', exact=True))
-        mobile.get_by_role('button', name='Show image').click()
+        host.bring_to_front()
+        mobile.scroll_into_view_if_needed()
+        expect(mobile.locator('.thumbnail-image')).to_be_visible(timeout=30000)
+        mobile.locator('.image-toggle').click()
         expect(mobile.locator('.message-image')).to_be_visible(timeout=90000)
         assert mobile.locator('.message-image').evaluate('(img) => img.decode().then(() => img.naturalWidth)') == 768
-    print('PASS: desktop and mobile browser links, replies, mentions, reposts and lazy 1+ MiB image transfers in both directions')
+        # A failed optional cache write must not abort the guest's signed post
+        # or its original attachment transaction.
+        guest.evaluate('''() => {
+          const put = IDBObjectStore.prototype.put;
+          IDBObjectStore.prototype.put = function (...args) {
+            if (this.name === 'thumbnails') throw new DOMException('Preview quota', 'QuotaExceededError');
+            return put.apply(this, args);
+          };
+        }''')
+        guest.locator('#image-file').set_input_files({'name': 'fixture.png', 'mimeType': 'image/png', 'buffer': raw})
+        guest.locator('#draft').fill('Image without preview')
+        guest.locator('#send').click()
+        fallback = host.locator('#messages li').filter(has=host.get_by_text('Image without preview', exact=True))
+        expect(fallback.locator('.image-toggle')).to_be_visible(timeout=30000)
+        post = fallback.get_attribute('data-id')
+        assert cached_size(guest, room, post, 'thumbnails') is None
+        assert cached_size(guest, room, post) == len(raw)
+        fallback.locator('.image-toggle').click()
+        expect(fallback.locator('.message-image')).to_be_visible(timeout=90000)
+    print('PASS: desktop and mobile browser rich messages, direct mention completion, automatic thumbnails and explicit original transfers')
 
 
 if __name__ == '__main__':

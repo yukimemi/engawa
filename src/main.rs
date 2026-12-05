@@ -11,6 +11,7 @@ mod public_lobby;
 mod rendezvous;
 mod scope;
 mod sync_rooms;
+mod thumbnail;
 mod trip_search;
 
 use std::{
@@ -174,35 +175,41 @@ fn queue_image(
     fetches: &mpsc::Sender<network::Fetch>,
     transfers: &mut tokio::task::JoinSet<ImageTransfer>,
 ) {
-    match request {
+    let (key, author) = match request {
         Ok(model::ImageRequest::Ready(image)) => {
-            reply.send(serde_json::to_value(image).map_err(Into::into))
+            reply.send(serde_json::to_value(image).map_err(Into::into));
+            return;
         }
-        Ok(model::ImageRequest::Fetch(key)) if online && transfers.len() < 2 => {
-            let (send, receive) = oneshot::channel();
-            if fetches
-                .try_send(network::Fetch {
-                    key: key.clone(),
-                    reply: send,
-                })
-                .is_err()
-            {
-                reply.send(Err(anyhow::anyhow!("image transfer unavailable or busy")));
-                return;
-            }
-            transfers.spawn(async move {
-                let result = receive
-                    .await
-                    .context("image transfer stopped")
-                    .and_then(|result| result);
-                (key, reply, result)
-            });
+        Ok(model::ImageRequest::Fetch(key)) => (key, None),
+        Ok(model::ImageRequest::FetchThumbnail(key, author)) => (key, Some(author)),
+        Err(error) => {
+            reply.send(Err(error));
+            return;
         }
-        Ok(model::ImageRequest::Fetch(_)) => {
-            reply.send(Err(anyhow::anyhow!("image transfer unavailable or busy")))
-        }
-        Err(error) => reply.send(Err(error)),
+    };
+    if !online || transfers.len() >= 2 {
+        reply.send(Err(anyhow::anyhow!("image transfer unavailable or busy")));
+        return;
     }
+    let (send, receive) = oneshot::channel();
+    if fetches
+        .try_send(network::Fetch {
+            key: key.clone(),
+            author,
+            reply: send,
+        })
+        .is_err()
+    {
+        reply.send(Err(anyhow::anyhow!("image transfer unavailable or busy")));
+        return;
+    }
+    transfers.spawn(async move {
+        let result = receive
+            .await
+            .context("image transfer stopped")
+            .and_then(|result| result);
+        (key, reply, result)
+    });
 }
 
 #[derive(Clone)]
@@ -211,6 +218,7 @@ struct Api {
     jobs: mpsc::Sender<RequestJob>,
     authorization: std::sync::Arc<str>,
     image_slots: std::sync::Arc<tokio::sync::Semaphore>,
+    thumbnail_slots: std::sync::Arc<tokio::sync::Semaphore>,
 }
 
 async fn auth(State(api): State<Api>, request: Request, next: Next) -> Response {
@@ -231,8 +239,13 @@ async fn auth(State(api): State<Api>, request: Request, next: Next) -> Response 
     }
     // Bound the large body before the JSON extractor buffers it, without
     // delaying state, room changes or moderation during downloads.
-    let _image_slot = if matches!(request.uri().path(), "/api/send" | "/api/image") {
-        match api.image_slots.try_acquire_owned() {
+    let slots = match request.uri().path() {
+        "/api/send" | "/api/image" => Some(api.image_slots),
+        "/api/thumbnail" => Some(api.thumbnail_slots),
+        _ => None,
+    };
+    let _image_slot = if let Some(slots) = slots {
+        match slots.try_acquire_owned() {
             Ok(permit) => Some(permit),
             Err(_) => {
                 return (
@@ -341,6 +354,13 @@ async fn image(State(api): State<Api>, Json(data): Json<Value>) -> Result<Json<V
     ask(api, "image".into(), data).await.map(Json)
 }
 
+async fn thumbnail(
+    State(api): State<Api>,
+    Json(data): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    ask(api, "thumbnail".into(), data).await.map(Json)
+}
+
 async fn action(
     State(api): State<Api>,
     Path(op): Path<String>,
@@ -417,6 +437,7 @@ async fn worker(
     let mut online = true;
     let mut failure = None;
     let mut transfers = tokio::task::JoinSet::<ImageTransfer>::new();
+    let mut thumbnails = tokio::task::JoinSet::<ImageTransfer>::new();
     loop {
         if model.take_pref_leave() && online {
             pending.push_back(network::Cmd::Leave);
@@ -425,14 +446,19 @@ async fn worker(
             dispatch.cancel_room(&id, &mut pending);
         }
         tokio::select! {
-            Some(blob::Lookup { key, reply }) = lookups.recv() => {
+            Some(blob::Lookup { key, kind, reply }) = lookups.recv() => {
                 if !reply.is_closed() {
-                    let _ = reply.send(model.share_image(&key).ok().flatten());
+                    let _ = reply.send(model.share_image(&key, kind).ok().flatten());
                 }
             }
             Some(Ok((key, reply, result))) = transfers.join_next(), if !transfers.is_empty() => {
                 if !reply.is_closed() {
                     reply.send(result.and_then(|bytes| model.finish_image(&key, &bytes)));
+                }
+            }
+            Some(Ok((key, reply, result))) = thumbnails.join_next(), if !thumbnails.is_empty() => {
+                if !reply.is_closed() {
+                    reply.send(result.and_then(|bytes| model.finish_thumbnail(&key, &bytes)));
                 }
             }
             _ = pref_ticks.tick() => {
@@ -526,6 +552,9 @@ async fn worker(
                     })
                 } else if op == "image" {
                     queue_image(model.image_request(&data), ImageReply::Editor(reply), online && !commands.is_closed(), &fetches, &mut transfers);
+                    continue;
+                } else if op == "thumbnail" {
+                    queue_image(model.thumbnail_request(&data), ImageReply::Editor(reply), online && !commands.is_closed(), &fetches, &mut thumbnails);
                     continue;
                 } else if matches!(op.as_str(), "moderate" | "room-pref") || ((!online || commands.is_closed()) && matches!(op.as_str(), "rename" | "close" | "join" | "leave")) {
                     model.action(&op, data).map(|batch| {
@@ -660,7 +689,8 @@ async fn main() -> Result<()> {
     let (commands, cmd_rx) = mpsc::channel(1);
     let (events, event_rx) = mpsc::channel(64);
     let (lookup, lookup_rx) = mpsc::channel(4);
-    let (fetches, fetch_rx) = mpsc::channel(2);
+    // Two original and two preview transfers can progress independently.
+    let (fetches, fetch_rx) = mpsc::channel(4);
     let network_task = tokio::spawn(async move {
         if let Err(e) = network::run(cmd_rx, events, scope, language, lookup, fetch_rx).await {
             eprintln!(
@@ -692,6 +722,7 @@ async fn main() -> Result<()> {
         jobs,
         authorization: format!("Bearer {token}").into(),
         image_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(4)),
+        thumbnail_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(2)),
     };
     let dashboard = dashboard(language);
     let app = Router::new()
@@ -703,6 +734,10 @@ async fn main() -> Result<()> {
         .route(
             "/api/image",
             post(image).layer(DefaultBodyLimit::max(32 * 1024)),
+        )
+        .route(
+            "/api/thumbnail",
+            post(thumbnail).layer(DefaultBodyLimit::max(32 * 1024)),
         )
         .route(
             "/api/send",

@@ -36,11 +36,11 @@ Room names match exactly; use the room ID from `rooms` if multiple rooms have th
 
 ### Rich messages
 
-Both dashboards turn HTTP(S) URLs into links. Select a message to reply, repost it in the same room, or mention its posting key. Mentions distinguish people with identical display names (including anonymous posters); they are highlighted for the mentioned peer in that room. A reply or repost references the original message ID, rather than copying its text. If the original is unavailable, withdrawn, or hidden by your local filters, its content is not revealed by the reference.
+Both dashboards turn HTTP(S) URLs into links. Select a message to reply, repost it in the same room, or mention its posting key. You can also type `@` in the composer and select a suggestion by display name or key prefix; suggestions come from visible posts in that room, not a live membership list. Distinct posters with the same name (including anonymous posters) are distinguished by their posting keys. A mention is highlighted for the addressed peer. A reply or repost references the original message ID, rather than copying its text. If the original is unavailable, withdrawn, or hidden by your local filters, its content is not revealed by the reference.
 
-Attach a PNG, JPEG, GIF or WebP file up to 10 MiB and 4096 pixels per side. Room gossip carries only the signed image hash, MIME type and size. When you open an attachment, the client fetches the bytes directly from a peer over a separate authenticated iroh stream and verifies the hash; there is no central file storage or automatic image download. If no reachable peer has the bytes, the attachment remains unavailable until one returns.
+Attach a PNG, JPEG, GIF or WebP file up to 10 MiB and 4096 pixels per side. Room gossip carries only the signed image hash, MIME type and size. Both dashboards automatically show a small thumbnail for newly uploaded images as their messages become visible. The thumbnail is a separately signed JPEG preview (up to 256 pixels per side and 16 KiB), retrieved from peers without downloading the original. Tap the preview to fetch and verify the full-resolution image. If a preview is unavailable, including for images posted by earlier clients, the original-image button still works. There is no central file storage.
 
-Uploaded and explicitly downloaded images are cached locally. Retained rooms can serve cached images within the usual history sharing window; live-only images are kept in memory and disappear with the session. The image cache is bounded to 256 MiB per retained profile and 64 MiB for live-only rooms, evicting older cached images when full. A withdrawal or history expiry removes the corresponding local attachment. Local moderation also applies to image access. External images in links are never loaded automatically.
+Uploaded and explicitly downloaded original images are cached locally. Retained rooms can serve cached images within the usual history sharing window; live-only images are kept in memory and disappear with the session. The original-image cache is bounded to 256 MiB per retained profile and 64 MiB for live-only rooms, evicting older cached images when full. Previews use separate 16 MiB retained and 4 MiB live caches. A withdrawal or history expiry removes the corresponding local attachment and preview. Local moderation also applies to image access. External images in links are never loaded automatically.
 
 In the CLI, take message IDs and `sender_key` values from `read --json` or `watch --jsonl`:
 
@@ -53,6 +53,8 @@ engawa image '#engawa-dev' <message-id> --out screenshot.png
 ```
 
 Plain posts retain their original wire format. Clients without rich-message support cannot receive the new posts; upgrade them to see references and attachments. Do not downgrade a profile after it has saved rich posts: older clients cannot decode those records. Use an independent data directory if you need an older client.
+
+Engawa v0.14 clients can still read new image posts and fetch their original images: thumbnails use a separate protocol and do not change the signed post format.
 
 ### Desktop configuration
 
@@ -238,7 +240,7 @@ engawa moderate '#engawa-dev' remove-word 'literal text' --json
 
 `mute`, `block` and `allow` take the `sender_key` from a visible message in `engawa read … --json`. Restart a `watch` after its filters change so the new snapshot replaces any locally cached output. A posting key can choose timestamps within the accepted history window; key rotation and backdating mean these limits cannot guarantee a spam-free room or a fixed share per human.
 
-For retained history, admission accounting stores identifiers and timestamps, not a second copy of the message text. Live-only admission accounting is in memory. The client also needs access to its local room rules for a live-only room: if it cannot read them, it will not silently disable a block. The browser upgrades its history database to IndexedDB version 3 for the independent image cache. Close older tabs when prompted; an older browser bundle cannot open the upgraded database. Use a different browser profile to try an older version rather than deleting your data.
+For retained history, admission accounting stores identifiers and timestamps, not a second copy of the message text. Live-only admission accounting is in memory. The client also needs access to its local room rules for a live-only room: if it cannot read them, it will not silently disable a block. The browser upgrades its history database to IndexedDB version 4 for the separate thumbnail cache. Close older tabs when prompted; an older browser bundle cannot open the upgraded database. Use a different browser profile to try an older version rather than deleting your data.
 
 ## Organize rooms for yourself
 
@@ -287,8 +289,9 @@ Start `engawa serve --stdio` as a child process. Read one line of JSON from stdo
 | POST | `/api/retract` | `{"id":"<your message id>"}` |
 | POST | `/api/moderate` | `{"room":"<current room id>","action":"mute","value":"<sender_key>"}`. Use `block` or `allow` for a key, `add_word` or `remove_word` for a literal. Rules appear in `state.moderation`; visible posts expose `sender_key`. |
 | POST | `/api/image` | `{"id":"<message id>"}` — returns `{"mime":"image/png","data":"<base64>"}` for a visible attachment in the current room. |
+| POST | `/api/thumbnail` | `{"id":"<message id>"}` — returns `{"mime":"image/jpeg","data":"<base64>"}` for an available verified preview of a visible image. It does not fetch the original. |
 
-Use `Content-Type: application/json` for POST requests. A successful action returns `204 No Content` (except `/api/image`, which returns JSON); it is not a delivery receipt.
+Use `Content-Type: application/json` for POST requests. A successful action returns `204 No Content` (except `/api/image` and `/api/thumbnail`, which return JSON); it is not a delivery receipt.
 
 `state.rich_messages` indicates support. A send's optional `rich` object may contain `reply_to`, `repost_of` (mutually exclusive, message IDs), `mentions` (up to eight distinct room posting keys), and `image` (`mime`, `data` in standard base64, at most 10 MiB decoded). The text may be empty when posting an image or repost. Each visible message exposes only the image descriptor (`mime`, BLAKE3 `hash`, byte `size`), never the bytes. Fetch the image separately by message ID; the request may take up to 90 seconds while fetching from peers. The `mentioned` flag is true if the post mentions the local posting key.
 
