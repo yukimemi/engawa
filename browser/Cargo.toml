@@ -17,7 +17,7 @@ base64 = "0.23.1"
 blake3 = "1.8.9"
 chacha20poly1305 = { version = "0.11.0", default-features = false }
 ed25519-dalek = "3"
-futures-lite = "2.6.1"
+futures-lite = "2.7.0"
 futures-util = "0.3.34"
 getrandom = { version = "0.4.3", features = ["std", "wasm_js"] }
 hex = "0.4.3"
