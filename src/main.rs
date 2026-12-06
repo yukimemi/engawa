@@ -594,8 +594,9 @@ async fn main() -> Result<()> {
         }
         return Ok(());
     }
-    // iroh uses ring; kaishin's HTTP stack can also enable aws-lc in the same build.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    // iroh selects its own ring provider. Use aws-lc-rs for the process-wide
+    // default so clients such as Nostr and kaishin support post-quantum key exchange.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let update =
         kaishin::KaishinOptions::new("yukimemi", "engawa", "engawa", env!("CARGO_PKG_VERSION"))
             .crate_name(env!("CARGO_PKG_NAME"));
