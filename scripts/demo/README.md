@@ -20,7 +20,7 @@ This overwrites `assets/engawa-web-demo.gif`. Pass `--out <file>` to write somew
 
 ## GitHub Actions
 
-[Record dashboard demo](../../.github/workflows/demo.yml) records on relevant pushes to `main`, on pull requests changing the recorder or workflow, and on manual dispatch. Successful runs upload the verified `engawa-web-demo` artifact.
+[Record dashboard demo](../../.github/workflows/demo.yml) records on relevant pushes to `main`, on pull requests changing the recorder or workflow, and on manual dispatch. Successful runs upload the verified `engawa-web-demo-<attempt>` artifact.
 
 Only runs on `main` can publish. If the GIF changed and `KATA_APPLY_TOKEN` is configured, the workflow opens or updates a PR with the GIF and its source commit, run URL and checksum. Review and merge the PR to update the README image; auto-merge is not enabled.
 

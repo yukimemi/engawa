@@ -28,6 +28,9 @@ jobs:
   record:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    outputs:
+      attempt: ${{ steps.record.outputs.attempt }}
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -40,6 +43,7 @@ jobs:
           uv run --with playwright==1.65.2 playwright install --with-deps webkit
       - run: cargo build --locked --bin engawa
       - name: Record and verify dashboard GIF
+        id: record
         run: |
           out="$RUNNER_TEMP/engawa-web-demo.gif"
           uv run scripts/demo/capture.py target/debug/engawa --out "$out"
@@ -49,9 +53,11 @@ jobs:
               (.streams | length == 1) and
               (.streams[0] | .codec_name == "gif" and .width > 0 and .height > 0 and (.nb_read_frames | tonumber) > 1) and
               (.format.duration | tonumber) > 0'
+          echo "attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v7
+        id: upload
         with:
-          name: engawa-web-demo
+          name: engawa-web-demo-${{ steps.record.outputs.attempt }}
           path: ${{ runner.temp }}/engawa-web-demo.gif
           if-no-files-found: error
           retention-days: 14
@@ -69,18 +75,20 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
-          name: engawa-web-demo
+          artifact-ids: ${{ needs.record.outputs.artifact_id }}
           path: ${{ runner.temp }}/demo
       - name: Prepare GIF and provenance
         id: prepare
         env:
           DEMO_TOKEN: ${{ secrets.KATA_APPLY_TOKEN }}
+          RECORD_ATTEMPT: ${{ needs.record.outputs.attempt }}
         run: |
           if [[ -z "$DEMO_TOKEN" ]]; then
             echo '::notice::KATA_APPLY_TOKEN is not configured; the GIF is available as an artifact.'
             exit 0
           fi
-          if ! git merge-base --is-ancestor "$GITHUB_SHA" HEAD ||
+          if [[ "$(git ls-remote origin refs/heads/main | cut -f1)" != "$(git rev-parse HEAD)" ]] ||
+             ! git merge-base --is-ancestor "$GITHUB_SHA" HEAD ||
              ! git diff --quiet "$GITHUB_SHA" HEAD -- .github/workflows/demo.yml scripts/demo/capture.py src assets/logo.svg Cargo.toml Cargo.lock rust-toolchain.toml; then
             echo '::notice::Recording source no longer matches main; skipping publication.'
             exit 0
@@ -93,7 +101,7 @@ jobs:
           cp "$gif" assets/engawa-web-demo.gif
           jq -n --arg source_sha "$GITHUB_SHA" \
             --arg run_url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
-            --argjson run_attempt "$GITHUB_RUN_ATTEMPT" \
+            --argjson run_attempt "$RECORD_ATTEMPT" \
             --arg gif_sha256 "$(sha256sum "$gif" | cut -d ' ' -f1)" \
             '$ARGS.named' > assets/engawa-web-demo.provenance.json
           echo 'changed=true' >> "$GITHUB_OUTPUT"
@@ -114,6 +122,6 @@ jobs:
             Automatically recorded the local Engawa dashboard with isolated synthetic peers.
 
             - Source: ${{ github.sha }}
-            - Recording: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}
+            - Recording: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ needs.record.outputs.attempt }}
 
             Review the GIF before merging. This workflow does not enable auto-merge.
