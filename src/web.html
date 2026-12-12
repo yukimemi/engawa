@@ -22,7 +22,11 @@
     .in-room footer { display: none; }
     #directory { overflow: auto; }
     #conversation { display: flex; flex-direction: column; min-height: 0; }
-    #chat { flex: 1; min-height: 0; }
+    #chat { flex: 1; min-height: 0; overflow: auto; }
+    #chat-view { min-height: min-content; }
+    /* Keep message history scrollable without letting its length set the room's minimum height. */
+    #messages { contain: size; }
+    #messages:not(:empty) { min-height: 2.5rem; }
     #directory-header { display: flex; align-items: center; justify-content: space-between; gap: .5rem; margin-bottom: .5rem; }
     #directory-header h2 { margin: 0; }
     h1, h2, h3, p { margin: 0 0 .65rem; }
@@ -58,7 +62,9 @@
       body > header { flex-wrap: wrap; }
       #welcome { display: none; }
       .in-room { padding: 0; }
-      .in-room > header, .in-room #directory { display: none; }
+      .in-room:not(.disconnected) > header, .in-room > header > :not(#status), .in-room #directory { display: none; }
+      .in-room > header { margin: 0; padding: max(.25rem, env(safe-area-inset-top)) .65rem .25rem; }
+      .in-room #status { margin: 0; color: var(--danger); }
       .in-room #conversation { height: 100%; }
       #chat { border: 0; border-radius: 0; }
     }
@@ -676,6 +682,7 @@
       richEnabled = state.rich_messages === true;
       $('rich-compose').hidden = !richEnabled;
       label($('status'), state.status);
+      document.body.classList.remove('disconnected');
       label($('veranda-name'), state.veranda ?? '{{Public veranda|みんなの縁側}}');
       label($('welcome-title'), state.veranda ?? '{{Take a break on the veranda.|作業の合間に、縁側へ。}}');
       label($('directory-title'), state.veranda ? '{{Rooms on this veranda|うちの縁側の部屋}}' : '{{Public rooms|公開の部屋}}');
@@ -751,7 +758,13 @@
       if (!token || reading || writing) return;
       const start = version; reading = true;
       try { const state = await api('state'); if (start === version) { mediaOnline = true; render(state); synced = true; } }
-      catch { if (start === version) { synced = false; if (mediaOnline) mediaEpoch++; mediaOnline = false; closeMentions(); setInvite(''); setLobbyInvite(''); label($('status'), '{{Cannot connect. Check that engawa is running.|接続できません。engawa が起動中か確認してください。}}'); } }
+      catch {
+        if (start === version) {
+          synced = false; if (mediaOnline) mediaEpoch++; mediaOnline = false; closeMentions(); setInvite(''); setLobbyInvite('');
+          document.body.classList.add('disconnected');
+          label($('status'), '{{Cannot connect. Check that engawa is running.|接続できません。engawa が起動中か確認してください。}}');
+        }
+      }
       finally { reading = false; if (start !== version && !writing) refresh(); }
     }
     async function act(op, body, accepted) {
