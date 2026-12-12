@@ -1,6 +1,6 @@
 [package]
 name = "engawa-chat"
-version = "0.15.0"
+version = "0.15.1"
 edition = "2024"
 description = "A peer-to-peer chat lobby for editors and browsers"
 license = "MIT"
