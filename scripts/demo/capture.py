@@ -171,10 +171,8 @@ class Stage:
             await asyncio.sleep(0.03)
 
 
-async def scenario(stage, mika):
+async def scenario(stage, mika, rust, coffee):
     page = stage.page
-    rooms = page.locator("#rooms li > button:first-child")
-    rust, coffee = rooms.filter(has_text="#Rust"), rooms.filter(has_text="#Coffee break")
     await asyncio.sleep(1.0)
     await stage.glide(coffee)
     await asyncio.sleep(0.6)
@@ -225,14 +223,17 @@ async def capture(aoi, mika, videos, secrets):
         page = await context.new_page()
         opened = time.monotonic()
         await page.goto(f"{aoi.url}/#token={aoi.token}")
-        await expect(page.locator("#rooms li")).to_have_count(2, timeout=30000)
+        rooms = page.locator("#rooms li > button:first-child")
+        rust, coffee = rooms.filter(has_text="#Rust"), rooms.filter(has_text="#Coffee break")
+        await expect(rust).to_be_visible(timeout=30000)
+        await expect(coffee).to_be_visible(timeout=30000)
         if "token" in page.url:
             raise SystemExit("the dashboard kept its session credential in the address")
         stage = Stage(page)
         await page.mouse.move(*stage.home)
         await asyncio.sleep(0.5)
         start = time.monotonic()
-        await scenario(stage, mika)
+        await scenario(stage, mika, rust, coffee)
         span = (start - opened, time.monotonic() - start)
         rendered = await page.evaluate(
             "() => [location.href, document.documentElement.outerHTML,"

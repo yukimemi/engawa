@@ -1,0 +1,118 @@
+name: Record dashboard demo
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/demo.yml'
+      - 'scripts/demo/capture.py'
+      - 'src/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+  pull_request:
+    paths:
+      - '.github/workflows/demo.yml'
+      - 'scripts/demo/capture.py'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: demo-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  record:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v10.4.2
+      - name: Install recording dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+          uv run --with playwright==1.65.2 playwright install --with-deps webkit
+      - run: cargo build --locked --bin engawa
+      - name: Record and verify dashboard GIF
+        run: |
+          out="$RUNNER_TEMP/engawa-web-demo.gif"
+          uv run scripts/demo/capture.py target/debug/engawa --out "$out"
+          ffprobe -v error -count_frames -select_streams v:0 \
+            -show_entries stream=codec_name,width,height,nb_read_frames:format=duration \
+            -of json "$out" | jq -e '
+              (.streams | length == 1) and
+              (.streams[0] | .codec_name == "gif" and .width > 0 and .height > 0 and (.nb_read_frames | tonumber) > 1) and
+              (.format.duration | tonumber) > 0'
+      - uses: actions/upload-artifact@v7
+        with:
+          name: engawa-web-demo
+          path: ${{ runner.temp }}/engawa-web-demo.gif
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    needs: record
+    if: github.repository == 'yukimemi/engawa' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: engawa-web-demo
+          path: ${{ runner.temp }}/demo
+      - name: Prepare GIF and provenance
+        id: prepare
+        env:
+          DEMO_TOKEN: ${{ secrets.KATA_APPLY_TOKEN }}
+        run: |
+          if [[ -z "$DEMO_TOKEN" ]]; then
+            echo '::notice::KATA_APPLY_TOKEN is not configured; the GIF is available as an artifact.'
+            exit 0
+          fi
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" HEAD ||
+             ! git diff --quiet "$GITHUB_SHA" HEAD -- .github/workflows/demo.yml scripts/demo/capture.py src Cargo.toml Cargo.lock rust-toolchain.toml; then
+            echo '::notice::Recording source no longer matches main; skipping publication.'
+            exit 0
+          fi
+          gif="$RUNNER_TEMP/demo/engawa-web-demo.gif"
+          if cmp -s "$gif" assets/engawa-web-demo.gif; then
+            echo '::notice::GIF unchanged; no update needed.'
+            exit 0
+          fi
+          cp "$gif" assets/engawa-web-demo.gif
+          jq -n --arg source_sha "$GITHUB_SHA" \
+            --arg run_url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            --argjson run_attempt "$GITHUB_RUN_ATTEMPT" \
+            --arg gif_sha256 "$(sha256sum "$gif" | cut -d ' ' -f1)" \
+            '$ARGS.named' > assets/engawa-web-demo.provenance.json
+          echo 'changed=true' >> "$GITHUB_OUTPUT"
+      - name: Open or update demo PR
+        if: steps.prepare.outputs.changed == 'true'
+        uses: peter-evans/create-pull-request@v8.1.3
+        with:
+          token: ${{ secrets.KATA_APPLY_TOKEN }}
+          base: main
+          branch: automation/demo-gif
+          delete-branch: true
+          add-paths: |
+            assets/engawa-web-demo.gif
+            assets/engawa-web-demo.provenance.json
+          title: 'chore(demo): update dashboard GIF'
+          commit-message: 'chore(demo): update dashboard GIF'
+          body: |
+            Automatically recorded the local Engawa dashboard with isolated synthetic peers.
+
+            - Source: ${{ github.sha }}
+            - Recording: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}
+
+            Review the GIF before merging. This workflow does not enable auto-merge.
