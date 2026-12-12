@@ -15,14 +15,15 @@ def check(host, guest, invite, official, room_id):
             page.locator('#pref-done').click()
         if page.locator('#settings-dialog').count() and page.locator('#settings-dialog').is_visible():
             page.locator('#close-settings').click()
+        if page.locator('#room-options-dialog').count() and page.locator('#room-options-dialog').is_visible():
+            page.locator('#close-room-options').click()
 
     def open_preferences(page):
         row = page.locator(visible).locator('.room-settings')
         if page.locator('#open-settings').count() and row.is_visible():
             row.click()
             return
-        if page.locator('#open-settings').count():
-            page.locator('#open-settings').click()
+        page.locator('#open-settings' if page.locator('#open-settings').count() else '#room-options').click()
         page.locator('#current-room-prefs').click()
 
     def alias(page, text):
@@ -55,9 +56,11 @@ def check(host, guest, invite, official, room_id):
     assert parse_qs(urlsplit(host.locator('#invite-link').input_value()).fragment)['name'] == [official]
 
     new_name = official + '-renamed'
+    host.locator('#room-options').click()
     host.locator('#management > summary').click()
     host.locator('#new-name').fill(new_name)
     host.locator('#rename button').click()
+    host.locator('#close-room-options').click()
     open_preferences(guest)
     expect(guest.locator('#pref-official-name')).to_contain_text(new_name, timeout=60000)
     expect(guest.locator('#room-name')).to_contain_text(theirs)

@@ -164,8 +164,10 @@ class Stage:
         self.cursor = (x, y)
 
     async def scroll(self, to_bottom, steps=12):
-        script = "() => document.documentElement.scrollHeight - innerHeight - scrollY" if to_bottom else "() => -scrollY"
-        distance = await self.page.evaluate(script)
+        messages = self.page.locator("#messages")
+        await self.glide(messages)
+        script = "el => el.scrollHeight - el.clientHeight - el.scrollTop" if to_bottom else "el => -el.scrollTop"
+        distance = await messages.evaluate(script)
         for _ in range(steps):
             await self.page.mouse.wheel(0, distance / steps)
             await asyncio.sleep(0.03)
