@@ -62,9 +62,10 @@
       body > header { flex-wrap: wrap; }
       #welcome { display: none; }
       .in-room { padding: 0; }
-      .in-room:not(.disconnected) > header, .in-room > header > :not(#status), .in-room #directory { display: none; }
-      .in-room > header { margin: 0; padding: max(.25rem, env(safe-area-inset-top)) .65rem .25rem; }
-      .in-room #status { margin: 0; color: var(--danger); }
+      .in-room > header > :not(#status), .in-room #directory { display: none; }
+      .in-room > header { flex: none; margin: 0; padding: max(.25rem, env(safe-area-inset-top)) .65rem .25rem; }
+      .in-room #status { margin: 0; max-height: 3em; overflow: auto; }
+      .in-room.disconnected #status { color: var(--danger); }
       .in-room #conversation { height: 100%; }
       #chat { border: 0; border-radius: 0; }
     }
