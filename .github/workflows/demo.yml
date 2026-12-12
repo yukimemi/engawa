@@ -7,6 +7,7 @@ on:
       - '.github/workflows/demo.yml'
       - 'scripts/demo/capture.py'
       - 'src/**'
+      - 'assets/logo.svg'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'rust-toolchain.toml'
@@ -80,7 +81,7 @@ jobs:
             exit 0
           fi
           if ! git merge-base --is-ancestor "$GITHUB_SHA" HEAD ||
-             ! git diff --quiet "$GITHUB_SHA" HEAD -- .github/workflows/demo.yml scripts/demo/capture.py src Cargo.toml Cargo.lock rust-toolchain.toml; then
+             ! git diff --quiet "$GITHUB_SHA" HEAD -- .github/workflows/demo.yml scripts/demo/capture.py src assets/logo.svg Cargo.toml Cargo.lock rust-toolchain.toml; then
             echo '::notice::Recording source no longer matches main; skipping publication.'
             exit 0
           fi
