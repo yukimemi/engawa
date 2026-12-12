@@ -170,7 +170,10 @@ def check_lobby(engine, host, guest, room_url, lobby_url, desktop_room, phone_la
         host.locator('#draft').fill('desktop joined the phone-created room')
         host.locator('#compose button[type=submit]').click()
         expect(other.locator('#messages')).to_contain_text('desktop joined the phone-created room', timeout=30000)
+        host.locator('#room-options').click()
+        expect(host.locator('#room-options-dialog')).to_be_visible()
         expect(host.locator('#management')).to_be_hidden()
+        host.locator('#close-room-options').click()
         expect(other.locator('#room-management')).to_be_hidden()
         guest.locator('#open-settings').click()
         guest.locator('#room-management').click()
@@ -254,6 +257,7 @@ def desktop_filters(host, guest):
     expect(original).to_have_count(0)
     rules.get_by_role('button').click()
     expect(original).to_be_visible()
+    host.locator('#close-room-options').click()
     original.locator('.sender-filter').click()
     host.once('dialog', lambda dialog: dialog.accept())
     host.locator('#block').click()
@@ -268,6 +272,7 @@ def desktop_filters(host, guest):
     rules.get_by_role('button').click()
     expect(rules.locator('li')).to_have_count(0)
     expect(original).to_have_count(0)
+    host.locator('#close-room-options').click()
 
 
 def phone_filters(host, guest):
@@ -401,16 +406,28 @@ def smoke(binary, relay, base=None, private=False, *, portable=False, check_pref
             assert fields['key'] == [key] and fields['veranda'] == [veranda]
         assert set(fields) == expected and fields['kind'] == ['lobby'] and fields['v'] == ['2' if private else '1']
         assert lobby_url.startswith(base + '#') and session['token'] not in lobby_url
-        host.locator('#create').locator('..').locator('summary').click()
+        host.locator('#open-create').click()
         name = 'phone-' + secrets.token_hex(6)
         host.locator('#name').fill(name)
         host.locator('#policy').select_option('on')
         host.locator('#create button').click()
+        expect(host.locator('#title')).to_have_text('#' + name)
+        host.set_viewport_size({'width': 1100, 'height': 800})
+        expect(host.locator('#directory')).to_be_visible()
         host.locator('#draft').fill('Before the phone joined')
+        host.set_viewport_size({'width': 390, 'height': 700})
+        expect(host.locator('#directory')).to_be_hidden()
+        expect(host.locator('#status')).to_be_in_viewport()
+        expect(host.locator('#draft')).to_be_in_viewport()
+        expect(host.locator('#draft')).to_have_value('Before the phone joined')
+        host.set_viewport_size({'width': 1100, 'height': 800})
+        expect(host.locator('#directory')).to_be_visible()
         host.locator('#compose button[type=submit]').click()
+        host.locator('#room-options').click()
         host.locator('#invite-link').locator('xpath=ancestor::details[1]').locator('summary').click()
         expect(host.locator('#invite-link')).to_have_value(invite_pattern, timeout=60000)
         invite = host.locator('#invite-link').input_value()
+        host.locator('#close-room-options').click()
         assert invite.startswith(base + '#') and session['token'] not in invite
         fields = parse_qs(urlsplit(invite).fragment)
         assert fields['v'] == ['4' if private else '3']
@@ -472,9 +489,11 @@ def smoke(binary, relay, base=None, private=False, *, portable=False, check_pref
         desktop_filters(host, guest)
         phone_filters(host, guest)
         renamed = name + '-native-rename'
+        host.locator('#room-options').click()
         host.locator('#management > summary').click()
         host.locator('#new-name').fill(renamed)
         host.locator('#rename button').click()
+        host.locator('#close-room-options').click()
         expect(guest.locator('#room-name')).to_have_text('#' + renamed, timeout=60000)
         expect(guest.locator('#room-management')).to_be_hidden()
         expect(guest.locator('#messages')).to_contain_text('Before the phone joined')

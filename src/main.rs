@@ -266,7 +266,7 @@ async fn no_store(request: Request, next: Next) -> Response {
     let headers = res.headers_mut();
     headers.insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
     headers.insert(header::REFERRER_POLICY, "no-referrer".parse().unwrap());
-    headers.insert(header::CONTENT_SECURITY_POLICY, "default-src 'none'; img-src 'self' blob:; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'".parse().unwrap());
+    headers.insert(header::CONTENT_SECURITY_POLICY, "default-src 'none'; img-src 'self' blob:; script-src 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'".parse().unwrap());
     res
 }
 
@@ -746,6 +746,15 @@ async fn main() -> Result<()> {
         )
         .route_layer(middleware::from_fn_with_state(api.clone(), auth))
         .route("/", get(move || std::future::ready(dashboard.clone())))
+        .route(
+            "/assets/conversation.css",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+                    include_str!("../assets/conversation.css"),
+                )
+            }),
+        )
         .route(
             "/assets/icon.svg",
             get(|| async {

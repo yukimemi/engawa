@@ -1,0 +1,49 @@
+:root {
+  color-scheme: light dark;
+  --paper: #f8f6ef;
+  --panel: #fffdf7;
+  --ink: #292f27;
+  --muted: #515f54;
+  --line: #cbd0c4;
+  --accent: #315d46;
+  --on-accent: white;
+  --danger: #993b35;
+  font: 100%/1.6 system-ui, sans-serif;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --paper: #1b211d;
+    --panel: #242d26;
+    --ink: #e5eee5;
+    --muted: #b2c0b2;
+    --line: #506052;
+    --accent: #abd4b5;
+    --on-accent: #172a20;
+    --danger: #ffa79c;
+  }
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+.rooms { list-style: none; margin: 0; padding: 0; }
+.rooms li { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: stretch; border-bottom: 1px solid var(--line); }
+.rooms button[data-room-id] { display: grid; min-height: 44px; gap: 0; text-align: start; overflow-wrap: anywhere; padding: .35rem .6rem; border-color: transparent; }
+.rooms small { font-size: .8rem; }
+.rooms .room-settings { border-color: transparent; min-width: 44px; min-height: 44px; padding: .25rem; }
+.rooms .room-settings::before { content: '⋯'; font-size: 1.35rem; }
+.rooms button[aria-current="true"] { border-color: var(--accent); box-shadow: inset .25rem 0 var(--accent); background: color-mix(in srgb, var(--accent) 16%, var(--panel)); }
+#chat { display: flex; flex-direction: column; min-width: 0; height: 100%; padding: 0; margin: 0; overflow: hidden; }
+#chat-view { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+#room-header { display: flex; align-items: center; gap: .4rem; padding: max(.25rem, env(safe-area-inset-top)) max(.5rem, env(safe-area-inset-right)) .25rem max(.5rem, env(safe-area-inset-left)); margin: 0; border-bottom: 1px solid var(--line); }
+#room-header button { flex-shrink: 0; min-width: 44px; min-height: 44px; padding-inline: .55rem; }
+.room-heading { flex: 1; min-width: 0; margin: 0; font-size: 1.15rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#messages { flex: 1; min-height: 0; overflow: auto; list-style: none; margin: 0; padding: 0 max(.65rem, env(safe-area-inset-right)) 0 max(.65rem, env(safe-area-inset-left)); overscroll-behavior: contain; }
+#messages li { padding: .4rem 0; border-top: 1px solid var(--line); }
+#messages li:first-child { border-top: 0; }
+#messages p { margin: .2rem 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+#compose { flex-shrink: 0; display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: .15rem .5rem; padding: .25rem max(.65rem, env(safe-area-inset-right)) max(.35rem, env(safe-area-inset-bottom)) max(.65rem, env(safe-area-inset-left)); border-top: 1px solid var(--line); }
+#compose label, #messages-title { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+#draft { width: 100%; margin: 0; min-height: 44px; max-height: calc(min(100dvh, var(--chat-height, 100dvh)) * .3); resize: none; overflow-y: auto; padding: .5rem; }
+#rich-compose, #mention-suggestions { grid-column: 1 / -1; }
+dialog { width: min(38rem, calc(100% - 1rem)); max-height: 85dvh; overscroll-behavior: contain; border: 1px solid var(--line); border-radius: 1rem; background: var(--panel); color: var(--ink); }
+dialog::backdrop { background: rgb(0 0 0 / .55); }

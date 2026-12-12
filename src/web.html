@@ -2,47 +2,98 @@
 <html lang="{{en|ja}}">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
   <meta name="referrer" content="no-referrer">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' blob:; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' blob:; script-src 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'">
   <title>engawa — {{Veranda|縁側}}</title>
   <link rel="icon" href="/assets/icon.svg" type="image/svg+xml" sizes="any">
+  <link rel="stylesheet" href="/assets/conversation.css">
   <style>
-    :root { color-scheme: light dark; --paper: #f8f6ef; --panel: #fffdf7; --ink: #292f27; --muted: #515f54; --line: #cbd0c4; --accent: #315d46; --wash: #e6eee2; --on-accent: #fff; --danger: #993b35; font: 100%/1.6 system-ui, sans-serif; }
-    @media (prefers-color-scheme: dark) { :root { --paper: #1b211d; --panel: #242d26; --ink: #e5eee5; --muted: #b2c0b2; --line: #506052; --accent: #abd4b5; --wash: #334537; --on-accent: #172a20; --danger: #ffa79c; } }
-    * { box-sizing: border-box; } [hidden] { display: none !important; }
-    body { margin: 0; background: var(--paper); color: var(--ink); } header, main, footer { max-width: 72rem; margin: auto; padding: 1.2rem clamp(1rem, 4vw, 3rem); }
-    header { display: flex; align-items: center; gap: .8rem; border-bottom: 1px solid var(--line); } header span, small, .muted, footer { color: var(--muted); } #status { margin-left: auto; font-size: .86rem; overflow-wrap: anywhere; min-width: 0; }
-    main { display: grid; grid-template-columns: minmax(14rem, 1fr) minmax(0, 2fr); gap: 1.25rem; align-items: start; } h1, h2, h3, p { margin: 0 0 .7rem; } h1 { font-size: 1.6rem; } h2 { font-size: 1.15rem; } h3 { font-size: 1rem; } .kicker { color: var(--accent); font: 700 .75rem/1.4 monospace; letter-spacing: .14em; margin-bottom: .5rem; }
-    .panel { border: 1px solid var(--line); border-radius: 1rem; background: var(--panel); padding: 1.2rem; min-width: 0; } .rooms, .messages { padding: 0; margin: 0; list-style: none; }
-    button, select, input, textarea { font: inherit; color: inherit; border: 1px solid var(--line); border-radius: .5rem; background: var(--panel); } button { cursor: pointer; padding: .4rem .85rem; } button:hover, button[aria-current="true"] { background: var(--wash); } :focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; } .primary { background: var(--accent); color: var(--on-accent); } .primary:hover { background: var(--accent); filter: brightness(.92); }
-    .rooms button { display: grid; width: 100%; text-align: start; margin-top: .45rem; overflow-wrap: anywhere; } .rooms strong { font-size: 1rem; } label { display: block; margin-top: .6rem; font-size: .9rem; } input, select, textarea { display: block; width: 100%; padding: .5rem; margin: .2rem 0 .65rem; } textarea { resize: vertical; } details { margin-top: 1.2rem; border-top: 1px solid var(--line); padding-top: .7rem; } summary { cursor: pointer; }
-    .welcome { padding-block: 3rem; } .room-head, .send-row { display: flex; align-items: center; justify-content: space-between; gap: 1rem; } .room-head > div { min-width: 0; overflow-wrap: anywhere; } .room-head > button { flex: none; } .messages { max-height: 48vh; overflow: auto; padding: 0 .35rem .35rem 0; } .messages li { border-top: 1px solid var(--line); padding: .65rem 0; } .messages p { white-space: pre-wrap; overflow-wrap: anywhere; margin: .15rem 0 0; } .retract { margin-left: .6rem; font-size: .8rem; padding: 0 .45rem; } #error { color: var(--danger); overflow-wrap: anywhere; } footer { font-size: .85rem; }
-    #room-prefs { width: min(32rem, 94vw); max-height: 85dvh; overflow: auto; color: var(--ink); } #room-prefs::backdrop { background: rgb(0 0 0 / .55); } #room-prefs p { overflow-wrap: anywhere; }
-    .rooms .room-settings { display: inline-block; width: auto; margin-top: .15rem; padding: .2rem .65rem; font-size: .85rem; } button:disabled { opacity: .6; cursor: default; }
+    :root { --wash: color-mix(in srgb, var(--accent) 16%, var(--panel)); }
+    body { margin: auto; max-width: 100rem; padding: .5rem; background: var(--paper); color: var(--ink); }
+    body > header { display: flex; align-items: center; gap: .8rem; margin-bottom: .5rem; }
+    body > header img { width: min(36vw, 165px); height: auto; }
+    small, .muted, footer, #status { color: var(--muted); }
+    #status { margin-inline-start: auto; font-size: .85rem; min-width: 0; overflow-wrap: anywhere; }
+    main { display: grid; grid-template-columns: clamp(14rem, 24vw, 19rem) minmax(0, 1fr); gap: .5rem; }
+    #directory, #conversation { min-width: 0; }
+    .in-room { display: flex; flex-direction: column; height: 100dvh; overflow: hidden; }
+    .in-room main { flex: 1; min-height: 0; }
+    .in-room footer { display: none; }
+    #directory { overflow: auto; }
+    #conversation { display: flex; flex-direction: column; min-height: 0; }
+    #chat { flex: 1; min-height: 0; overflow: auto; }
+    #chat-view { min-height: min-content; }
+    /* Keep message history scrollable without letting its length set the room's minimum height. */
+    #messages { contain: size; }
+    #messages:not(:empty) { min-height: 2.5rem; }
+    #directory-header { display: flex; align-items: center; justify-content: space-between; gap: .5rem; margin-bottom: .5rem; }
+    #directory-header h2 { margin: 0; }
+    h1, h2, h3, p { margin: 0 0 .65rem; }
+    h2 { font-size: 1.05rem; }
+    .kicker { color: var(--accent); font: 700 .8rem/1.5 monospace; letter-spacing: .12em; }
+    .panel { border: 1px solid var(--line); border-radius: 1rem; background: var(--panel); padding: .75rem; min-width: 0; }
+    .welcome { display: grid; place-content: center; justify-items: center; text-align: center; min-height: 24rem; padding: 1.5rem; }
+    button, select, input, textarea { font: inherit; color: inherit; border: 1px solid var(--line); border-radius: .5rem; background: var(--panel); }
+    button { min-height: 44px; cursor: pointer; padding: .4rem .85rem; }
+    button:hover { background: var(--wash); }
+    button:disabled { opacity: .6; cursor: default; }
+    .primary { background: var(--accent); color: var(--on-accent); }
+    .primary:hover { background: var(--accent); filter: brightness(.92); }
+    label { display: block; margin-top: .6rem; font-size: .9rem; }
+    input, select, textarea { display: block; width: 100%; padding: .5rem; margin: .2rem 0 .65rem; }
+    details { margin-top: 1rem; border-top: 1px solid var(--line); padding-top: .75rem; }
+    summary { cursor: pointer; }
+    dialog { padding: 1rem; overflow-wrap: anywhere; }
+    #no-messages { padding-inline: .65rem; }
+    #room-options::before { content: '⋯'; font-size: 1.35rem; }
+    #compose .send-row { grid-column: 1 / -1; display: flex; align-items: center; gap: .5rem; }
+    #draft { field-sizing: content; }
+    #compose > button { grid-column: 2; grid-row: 1; }
+    #rich-compose { max-height: 20vh; overflow: auto; }
+    .retract { margin-inline-start: .6rem; font-size: .8rem; padding: 0 .45rem; }
+    #error, #create-error, #room-options-error { color: var(--danger); overflow-wrap: anywhere; }
+    footer { font-size: .85rem; margin-top: 1rem; }
     .rich-context { color: var(--muted); overflow-wrap: anywhere; white-space: pre-wrap; font-size: .85rem; } .rich-actions { display: flex; flex-wrap: wrap; gap: .25rem; margin-top: .3rem; } .rich-actions button { font-size: .85rem; padding: .15rem .5rem; } .message-image { display: block; max-width: 100%; max-height: 18rem; margin-block: .4rem; object-fit: contain; } .mentioned { color: var(--accent); font-weight: bold; } .messages a { color: var(--accent); }
     .image-toggle { display: inline-flex; flex-direction: column; align-items: center; gap: .25rem; padding: .3rem; max-width: 100%; } .thumbnail-image { display: block; width: 10rem; max-width: 100%; height: 7.5rem; object-fit: contain; }
     #mention-suggestions { max-height: 10rem; overflow: auto; list-style: none; padding: .2rem; margin: 0 0 .5rem; border: 1px solid var(--line); border-radius: .5rem; background: var(--panel); } #mention-suggestions button { display: block; width: 100%; text-align: start; overflow-wrap: anywhere; border-color: transparent; padding: .35rem .5rem; } #mention-suggestions [aria-selected="true"] { background: var(--wash); border-color: var(--accent); }
-    @media (max-width: 42rem) { main { grid-template-columns: 1fr; } header { flex-wrap: wrap; } .messages { max-height: 45vh; } }
+    @media (width < 48rem) {
+      main { display: block; }
+      body > header { flex-wrap: wrap; }
+      #welcome { display: none; }
+      .in-room { padding: 0; }
+      .in-room > header > :not(#status), .in-room #directory { display: none; }
+      .in-room > header { flex: none; margin: 0; padding: max(.25rem, env(safe-area-inset-top)) .65rem .25rem; }
+      .in-room #status { margin: 0; max-height: 3em; overflow: auto; }
+      .in-room.disconnected #status { color: var(--danger); }
+      .in-room #conversation { height: 100%; }
+      #chat { border: 0; border-radius: 0; }
+    }
   </style>
 </head>
 <body>
   <header><img src="/assets/logo.svg" width="165" height="44" alt="Engawa"><span id="veranda-name" dir="auto">{{Veranda|縁側}}</span><span id="status" role="status">{{Connecting…|接続中…}}</span></header>
   <main>
-    <aside class="panel" aria-label="{{Veranda|縁側}}">
-      <p class="kicker">{{VERANDA|縁側}}</p><h2 id="directory-title">{{Rooms|部屋一覧}}</h2>
+    <aside id="directory" class="panel" aria-labelledby="directory-title">
+      <div id="directory-header">
+        <h2 id="directory-title" tabindex="-1">{{Rooms|部屋一覧}}</h2>
+        <button id="open-create" type="button" aria-haspopup="dialog" aria-controls="create-dialog">{{+ Create|＋ 作成}}</button>
+      </div>
       <p id="directory-hint" class="muted">{{Check the history policy, then choose a room.|履歴の設定を見て、入る部屋を選んでください。}}</p>
       <ul id="rooms" class="rooms"></ul><p id="no-rooms" class="muted">{{Looking for rooms.|部屋を探しています。}}</p>
       <details id="hidden-room-list"><summary>{{Hidden rooms on this device|この端末で非表示の部屋}}</summary>
         <ul id="hidden-rooms" class="rooms"></ul><p id="no-hidden-rooms" class="muted">{{No muted or blocked rooms.|ミュート・ブロック中の部屋はありません。}}</p>
       </details>
-      <details id="create-details"><summary>{{Create a room|部屋を作る}}</summary>
+      <dialog id="create-dialog" aria-labelledby="create-title">
+        <h2 id="create-title">{{Create a room|部屋を作る}}</h2>
         <form id="create" autocomplete="off"><label for="name">{{Room name|部屋の名前}}</label><input id="name" required spellcheck="false">
           <label for="policy">{{History (cannot be changed after creation)|履歴（作成後は変更できません）}}</label>
           <select id="policy"><option value="off">{{Live only · no history sync|その場だけ · 履歴同期なし}}</option><option value="on">{{History · sync up to 200 messages from the last 7 days|履歴あり · 直近7日・最大200件を同期}}</option></select>
           <button class="primary" type="submit">{{Create and join|作成して入室}}</button>
         </form>
-      </details>
+        <p id="create-error" role="alert" hidden></p>
+        <button id="close-create" type="button">{{Cancel|キャンセル}}</button>
+      </dialog>
       <details id="lobby-invite-details"><summary>{{Invite someone to the veranda|縁側に招待する}}</summary>
         <p>{{Leave engawa running on this computer and send the link to someone’s phone. They can choose a room without you joining it.|この PC で engawa を起動したまま、スマートフォンにリンクを送ってください。相手は自分で部屋を選べます。この PC で同じ部屋に入る必要はありません。}}</p>
         <p class="invite-warning" hidden>{{Anyone with the link can share access to this entire veranda. Send it only to people you trust.|受け取った人は、この縁側全体への招待を転送できます。信頼できる相手にだけ送ってください。}}</p>
@@ -55,12 +106,25 @@
         <p id="lobby-invite-feedback" role="status"></p>
       </details>
     </aside>
-    <div>
+    <div id="conversation">
       <p id="error" role="alert" hidden></p>
       <section id="welcome" class="panel welcome"><p class="kicker">{{ENGAWA / VERANDA|ENGAWA / 縁側}}</p><h1 id="welcome-title">{{Take a break on the veranda.|作業の合間に、縁側へ。}}</h1><p id="welcome-body">{{Choose a room to chat with the people there.|部屋を選ぶと、そこに居合わせた人と話せます。}}</p><p id="welcome-note" class="muted">{{If no one is around, you are the first to arrive.|誰もいないときは、あなたが最初のひとりです。}}</p><button id="welcome-create" type="button" class="primary" hidden>{{Create the first room|最初の部屋を作る}}</button></section>
       <section id="chat" class="panel" hidden aria-labelledby="title">
-        <div class="room-head"><div><p class="kicker">{{ENGAWA / ROOM|ENGAWA / 部屋}}</p><h1 id="title"></h1></div><button id="leave" type="button">{{Leave room|退室}}</button></div>
+        <div id="chat-view">
+          <header id="room-header">
+            <button id="leave" type="button">{{← Rooms|← 部屋一覧}}</button>
+            <h1 id="title" class="room-heading" dir="auto" tabindex="-1"></h1>
+            <button id="room-options" type="button" aria-label="{{Room settings|部屋の設定}}" aria-haspopup="dialog" aria-controls="room-options-dialog"></button>
+          </header>
+          <h2 id="messages-title">{{Messages received on this device|この端末に届いた発言}}</h2>
+          <ol id="messages" class="messages" aria-labelledby="messages-title" tabindex="0"></ol>
+          <p id="no-messages" class="muted">{{No messages received yet.|まだ発言は届いていません。}}</p>
+        </div>
+        <dialog id="room-options-dialog" aria-labelledby="room-options-title">
+        <h2 id="room-options-title">{{Room settings|部屋の設定}}</h2>
+        <button id="close-room-options" type="button">{{Done|閉じる}}</button>
         <p id="description" class="muted"></p>
+        <p id="room-options-error" role="alert" hidden></p>
         <button type="button" id="current-room-prefs" aria-haspopup="dialog">{{My display settings|自分用の表示設定}}</button>
         <details id="moderation" hidden><summary>{{My room filters|この部屋のフィルター}}</summary>
           <p>{{These rules apply only to this profile and room. Muting hides posts. Blocking also rejects new posts from that key and stops sharing its saved posts in history replies.|この端末のこの部屋だけに適用します。ミュートは非表示にします。ブロックはさらに、その鍵の新しい投稿を拒否し、保存済みの投稿も履歴として配りません。}}</p>
@@ -88,17 +152,17 @@
           </div>
           <p id="invite-feedback" role="status"></p>
         </details>
-        <h2>{{Messages received on this device|この端末に届いた発言}}</h2>
-        <ol id="messages" class="messages" aria-label="{{Messages|発言一覧}}" tabindex="0"></ol><p id="no-messages" class="muted">{{No messages received yet.|まだ発言は届いていません。}}</p>
-        <form id="compose" autocomplete="off"><label for="draft">{{Write a message|発言を書く}}</label><textarea id="draft" rows="3" maxlength="1024" spellcheck="false" aria-autocomplete="list" aria-controls="mention-suggestions" aria-expanded="false"></textarea>
+        </dialog>
+        <form id="compose" autocomplete="off"><label for="draft">{{Write a message|発言を書く}}</label><textarea id="draft" rows="1" maxlength="1024" spellcheck="false" aria-autocomplete="list" aria-controls="mention-suggestions" aria-expanded="false" placeholder="{{Write a message|発言を書く}}"></textarea>
+          <button class="primary" type="submit">{{Send|送信}}</button>
           <div id="mention-suggestions" role="listbox" aria-label="{{Mention a participant|参加者をメンション}}" hidden></div>
           <div id="rich-compose" hidden>
             <p id="rich-draft" class="rich-context" role="status" hidden></p>
             <button id="clear-rich" type="button" hidden>{{Clear references and image|参照と画像をクリア}}</button>
             <label for="image-file">{{Attach image (PNG, JPEG, GIF or WebP, up to 10 MiB, 4096 pixels per side)|画像を添付（PNG・JPEG・GIF・WebP、10 MiBまで、各辺4096ピクセル以下）}}</label>
-            <input id="image-file" type="file" accept="image/png,image/jpeg,image/gif,image/webp,.png,.jpg,.jpeg,.gif,.webp">
+            <input id="image-file" type="file" hidden accept="image/png,image/jpeg,image/gif,image/webp,.png,.jpg,.jpeg,.gif,.webp">
           </div>
-          <div class="send-row"><small>{{Ctrl / ⌘ + Enter to send|Ctrl / ⌘ + Enter でも送信}}</small><button class="primary" type="submit">{{Send|送信}}</button></div>
+          <div class="send-row"><button id="pick-image" type="button" hidden>{{Attach image|画像を添付}}</button><small>{{Ctrl / ⌘ + Enter to send|Ctrl / ⌘ + Enter でも送信}}</small></div>
         </form>
       </section>
     </div>
@@ -252,6 +316,7 @@
       rich = {}; imageSelection++; imageReader?.abort(); imageReader = null; $('image-file').value = ''; closeMentions(true); renderDraft();
     }
     $('clear-rich').onclick = clearRich;
+    $('pick-image').onclick = () => $('image-file').click();
     draft.oninput = () => { dismissedMention = null; renderDraft(); renderMentions(); };
     $('image-file').onchange = () => {
       const file = $('image-file').files[0], selection = ++imageSelection;
@@ -386,7 +451,13 @@
     const findRoom = id => directory.find(r => r.id === id) ?? hiddenRooms.find(r => r.id === id);
     const visibilityLabel = v => v === 'blocked' ? '{{Blocked on this device|この端末でブロック中}}'
       : v === 'muted' ? '{{Muted on this device|この端末でミュート中}}' : '{{Shown in the room list|部屋一覧に表示中}}';
-    function error(message) { label($('error'), message); $('error').hidden = !message; }
+    function error(message) {
+      const dialogError = $('create-dialog').open ? $('create-error') : $('room-options-dialog').open ? $('room-options-error') : null;
+      for (const node of [$('error'), $('create-error'), $('room-options-error')]) {
+        const value = node === (dialogError ?? $('error')) ? message : '';
+        label(node, value); node.hidden = !value;
+      }
+    }
     function inviteUrl(state, i, fields) {
       if (!i || typeof i.peer !== 'string' || !/^[a-f0-9]{64}$/.test(i.peer)) return '';
       const privateInvite = typeof state.veranda === 'string' && state.veranda.length > 0;
@@ -479,7 +550,9 @@
       button.append(title, document.createElement('small'));
       button.onclick = () => { if (!button.disabled && room !== id) act('join', {id}); };
       const settings = document.createElement('button'); settings.type = 'button'; settings.className = 'room-settings';
-      settings.setAttribute('aria-haspopup', 'dialog'); label(settings, '{{My display settings|自分用の表示設定}}'); settings.onclick = () => openPrefs(id);
+      settings.setAttribute('aria-haspopup', 'dialog');
+      settings.setAttribute('aria-label', '{{My display settings|自分用の表示設定}}');
+      settings.onclick = () => openPrefs(id);
       li.append(button, settings); return li;
     }
     function updateRow(li, r) {
@@ -538,7 +611,8 @@
         if (!li.dataset.sender || !room) return;
         const target = $('filter-target'); target.dataset.sender = li.dataset.sender; target.dataset.room = room;
         label($('filter-sender'), owner.textContent + ' · ' + li.dataset.sender.slice(0, 12));
-        target.hidden = false; $('moderation').open = true; $('mute').focus();
+        target.hidden = false; $('moderation').open = true;
+        $('room-options-dialog').showModal(); $('mute').focus();
       };
       const refs = document.createElement('p'); refs.className = 'rich-context';
       const mentioned = document.createElement('span'); mentioned.className = 'mentioned'; mentioned.textContent = '{{Mentioned you|あなたへのメンション}}';
@@ -598,6 +672,7 @@
       scope = state.veranda;
       directory = state.rooms; hiddenRooms = state.hidden_rooms ?? [];
       if (changed) {
+        $('room-options-dialog').close();
         $('draft').value = ''; $('filter-word').value = ''; $('moderation').open = false; $('filter-target').hidden = true;
         delete $('filter-target').dataset.sender; label($('filter-sender'), '');
         roomEpoch++; mediaEpoch++; clearRich();
@@ -608,6 +683,7 @@
       richEnabled = state.rich_messages === true;
       $('rich-compose').hidden = !richEnabled;
       label($('status'), state.status);
+      document.body.classList.remove('disconnected');
       label($('veranda-name'), state.veranda ?? '{{Public veranda|みんなの縁側}}');
       label($('welcome-title'), state.veranda ?? '{{Take a break on the veranda.|作業の合間に、縁側へ。}}');
       label($('directory-title'), state.veranda ? '{{Rooms on this veranda|うちの縁側の部屋}}' : '{{Public rooms|公開の部屋}}');
@@ -642,7 +718,10 @@
       const current = findRoom(room);
       $('management').hidden = !current?.owned;
       if (changed) { $('management').open = false; $('new-name').value = ''; }
+      document.body.classList.toggle('in-room', room !== null);
       $('welcome').hidden = room !== null; $('chat').hidden = room === null;
+      $('pick-image').hidden = !richEnabled;
+      if (changed && !prefs.open && !$('create-dialog').open) $(room ? 'title' : 'directory-title').focus();
       setInvite(roomInviteUrl(state, current));
       setLobbyInvite(state.lobby_invite?.kind === 'lobby' ? inviteUrl(state, state.lobby_invite, {kind: 'lobby'}) : '');
       label($('title'), current ? '#' + (current.alias || current.name) : '{{Current room|現在の部屋}}');
@@ -680,7 +759,13 @@
       if (!token || reading || writing) return;
       const start = version; reading = true;
       try { const state = await api('state'); if (start === version) { mediaOnline = true; render(state); synced = true; } }
-      catch { if (start === version) { synced = false; if (mediaOnline) mediaEpoch++; mediaOnline = false; closeMentions(); setInvite(''); setLobbyInvite(''); label($('status'), '{{Cannot connect. Check that engawa is running.|接続できません。engawa が起動中か確認してください。}}'); } }
+      catch {
+        if (start === version) {
+          synced = false; if (mediaOnline) mediaEpoch++; mediaOnline = false; closeMentions(); setInvite(''); setLobbyInvite('');
+          document.body.classList.add('disconnected');
+          label($('status'), '{{Cannot connect. Check that engawa is running.|接続できません。engawa が起動中か確認してください。}}');
+        }
+      }
       finally { reading = false; if (start !== version && !writing) refresh(); }
     }
     async function act(op, body, accepted) {
@@ -704,8 +789,12 @@
       e.preventDefault();
       if (room) act('moderate', {room, action: 'add_word', value: $('filter-word').value}, () => $('add-word').reset());
     };
-    $('welcome-create').onclick = () => { $('create-details').open = true; $('name').focus(); };
-    $('create').onsubmit = e => { e.preventDefault(); const name = $('name').value.trim(); if (name) act('rooms', {name, history: $('policy').value === 'on'}, () => { $('create').reset(); $('create').closest('details').open = false; }); };
+    const createDialog = $('create-dialog'), roomOptions = $('room-options-dialog');
+    $('open-create').onclick = $('welcome-create').onclick = () => { error(''); createDialog.showModal(); $('name').focus(); };
+    $('close-create').onclick = () => createDialog.close();
+    $('room-options').onclick = () => { error(''); roomOptions.showModal(); };
+    $('close-room-options').onclick = () => roomOptions.close();
+    $('create').onsubmit = e => { e.preventDefault(); const name = $('name').value.trim(); if (name) act('rooms', {name, history: $('policy').value === 'on'}, () => { $('create').reset(); createDialog.close(); }); };
     $('leave').onclick = () => act('leave', {});
     $('rename').onsubmit = e => { e.preventDefault(); if (room) act('rename', {id: room, name: $('new-name').value}, () => $('rename').reset()); };
     $('close-room').onclick = () => {
