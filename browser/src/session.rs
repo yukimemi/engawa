@@ -222,8 +222,7 @@ impl Joined {
         loop {
             let (revision, rules_changed) = self.transcript.sync_state(&self.scope).await?;
             if revision == self.transcript.revision {
-                let profiles_changed = self.transcript.refresh_profiles(&self.scope).await?;
-                return Ok(changed || rules_changed || profiles_changed);
+                return Ok(changed || rules_changed);
             }
             self.reload().await?;
             changed = true;
@@ -298,7 +297,7 @@ impl Joined {
         if !update.verified(&self.transcript.room().id) {
             return Ok(false);
         }
-        let refreshed = self.refresh_if_stale().await?;
+        let mut refreshed = self.refresh_if_stale().await?;
         let t = &mut self.transcript;
         if t.moderation.rules.is_blocked(&update.author) {
             return Ok(refreshed);
@@ -312,11 +311,11 @@ impl Joined {
             }
             return Ok(t.apply_profile(update) || refreshed);
         }
-        let mut changed = refreshed;
+        refreshed |= t.refresh_profiles(&self.scope).await?;
         loop {
             let previous = t.profiles.get(&update.author);
             if previous.is_some_and(|old| old.rank(&t.room().id) >= update.rank(&t.room().id)) {
-                return Ok(changed);
+                return Ok(refreshed);
             }
             let revision = storage::merge_profile(
                 &self.scope,
@@ -329,14 +328,14 @@ impl Joined {
             )
             .await?;
             if revision < 0 {
-                return Ok(changed);
+                return Ok(refreshed);
             }
             if revision == 0 {
                 ensure!(
                     t.refresh_profiles(&self.scope).await?,
                     "Profile could not be reloaded"
                 );
-                changed = true;
+                refreshed = true;
                 continue;
             }
             Self::apply_saved_profile(t, &self.scope, update, revision as u64).await?;
@@ -388,6 +387,7 @@ impl Joined {
             live.publish(t, update);
             return Ok(Some(wire));
         }
+        t.refresh_profiles(&self.scope).await?;
         loop {
             let image = match &choice {
                 Some(image) => image.clone(),
@@ -436,7 +436,10 @@ impl Joined {
         }
     }
 
-    fn profile_offer(&mut self) -> Result<Vec<Vec<u8>>> {
+    async fn profile_offer(&mut self) -> Result<Vec<Vec<u8>>> {
+        if self.transcript.refresh_profiles(&self.scope).await.is_err() {
+            return Ok(Vec::new());
+        }
         self.last_profile_offer = Some(time::Instant::now());
         self.transcript.profile_offer()
     }
@@ -496,7 +499,7 @@ impl Joined {
     ) -> Result<()> {
         if self.refresh_if_stale().await.is_ok() {
             let mut pages = self.transcript.inventory(now())?;
-            pages.extend(self.profile_offer()?);
+            pages.extend(self.profile_offer().await?);
             self.broadcast_pages(pages, scope, key, sequence, prefs)
                 .await?;
             self.broadcast(Packet::Hello.encode()?, scope, key, sequence, prefs)
@@ -1024,9 +1027,12 @@ impl Session {
             avatar: Option<String>,
             avatars: BTreeMap<&'a str, &'a str>,
         }
-        if let Some(r) = &mut self.room {
+        let profile_snapshot_stale = if let Some(r) = &mut self.room {
             r.snapshot_stale = r.refresh_if_stale().await.is_err();
-        }
+            r.transcript.refresh_profiles(&r.scope).await.is_err()
+        } else {
+            false
+        };
         self.refresh_prefs().await?;
         let observed_at = seconds();
         let room = self.room.as_ref();
@@ -1133,7 +1139,7 @@ impl Session {
                 None
             },
             avatars: room
-                .filter(|r| !r.snapshot_stale)
+                .filter(|r| !r.snapshot_stale && !profile_snapshot_stale)
                 .map_or_else(BTreeMap::new, |r| r.transcript.avatars()),
             archive: room
                 .filter(|r| r.transcript.retained())
@@ -1422,6 +1428,7 @@ impl Session {
             return Ok(());
         };
         joined.refresh_if_stale().await?;
+        let _ = joined.transcript.refresh_profiles(&joined.scope).await;
         joined.transcript.expire(now());
         if !joined.transcript.has_holdings() {
             return Ok(());
@@ -1510,6 +1517,7 @@ impl Session {
             last_profile_offer: None,
         };
         joined.refresh_if_stale().await?;
+        let _ = joined.transcript.refresh_profiles(&joined.scope).await;
         self.remember_holdings(&joined).await?;
         if !self
             .management
@@ -2273,7 +2281,13 @@ impl Session {
                     false
                 };
                 let t = now();
-                let changed = r.transcript.expire(t) || reloaded;
+                let mut changed = r.transcript.expire(t) || reloaded;
+                if matches!(packet, Packet::ProfileOffer(_) | Packet::ProfileNeed(_)) {
+                    match r.transcript.refresh_profiles(&r.scope).await {
+                        Ok(refreshed) => changed |= refreshed,
+                        Err(_) => return Ok((changed, true)),
+                    }
+                }
                 let incoming = match packet {
                     Packet::Hello => {
                         let Incoming::Replies(mut replies) =
@@ -2284,7 +2298,7 @@ impl Session {
                         if r.last_profile_offer
                             .is_none_or(|last| last.elapsed() >= Duration::from_secs(2))
                         {
-                            replies.extend(r.profile_offer()?);
+                            replies.extend(r.profile_offer().await?);
                         }
                         Incoming::Replies(replies)
                     }

@@ -79,6 +79,8 @@ Your choice is saved on this browser profile or native data directory. Changes a
 
 Retained rooms preserve signed avatars and removals independently of chat history; another upgraded peer can catch up from any peer still holding the latest state, even when you are offline. Live-only profiles and posting keys are held only in memory: past live-session keys cannot be recovered after restarting, so their posts cannot be updated by the new key. If nobody still holds a live room’s profile state, it cannot be recovered.
 
+A device tracks up to 512 avatar senders per room, with space reserved for its own posting key. A sender's removal still counts: discarding it would let a replayed signed image bring back the removed avatar. Once a room reaches this limit on a device, new senders' posts still arrive but show the silhouette there.
+
 The room protocol adds v1 signed profile packets to the existing history exchange; ordinary post packets, room IDs and invitations are unchanged. Upgrade the clients that should display or relay avatars; older clients ignore the new packets. The browser upgrades its history database to IndexedDB schema 5 without deleting posts or retained-room signing keys. The native client adds avatar storage and starts persisting room posting keys for retained rooms. Posts from before the upgrade whose signing key was never saved will continue to show the silhouette. No reset is needed. If a stale browser tab blocks the database upgrade, close it and reload. To run an older browser build, use a separate browser profile rather than deleting your current site data.
 
 ### Desktop configuration
