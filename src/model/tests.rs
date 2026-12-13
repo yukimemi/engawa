@@ -107,6 +107,13 @@ fn metadata_fixtures() -> Result<[(Vec<u8>, Vec<u8>); 4]> {
     ))?;
     let mut tagged_webp = webp.clone();
     tagged_webp[20] |= 0x0c;
+    // RFC 9649 permits extension chunks after the frame's pixel data.
+    let extension = b"JUNK\x07\0\0\0private\0";
+    let frame_size = u32::from_le_bytes(tagged_webp[48..52].try_into()?) as usize;
+    let end = 52 + frame_size;
+    let new_size = (frame_size + extension.len()) as u32;
+    tagged_webp[48..52].copy_from_slice(&new_size.to_le_bytes());
+    tagged_webp.splice(end..end, *extension);
     tagged_webp.extend_from_slice(b"EXIF\x06\0\0\0Exif\0\0XMP \x07\0\0\0private\0");
     let riff_size = (tagged_webp.len() - 8) as u32;
     tagged_webp[4..8].copy_from_slice(&riff_size.to_le_bytes());

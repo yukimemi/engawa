@@ -78,6 +78,7 @@ fn png(file: &mut Filter) -> Option<()> {
     file.rest().strip_prefix(b"\x89PNG\r\n\x1a\n")?;
     file.consume(8, true);
     let (mut colour, mut palette, mut idat, mut after_idat) = (None, false, false, false);
+    let mut default_data = false;
     let (mut frames, mut frame_count, mut sequence, mut frame_data) = (None, 0, 0, false);
     let mut default_is_frame = false;
     loop {
@@ -115,10 +116,11 @@ fn png(file: &mut Filter) -> Option<()> {
             }
             b"IDAT" if !after_idat && (colour != Some(3) || palette) => {
                 idat = true;
-                frame_data = true;
+                default_data |= !data.is_empty();
+                frame_data = default_data;
                 true
             }
-            b"IEND" if idat && size == 0 => {
+            b"IEND" if default_data && size == 0 => {
                 if frames.is_some_and(|n| n != frame_count || !frame_data) {
                     return None;
                 }
@@ -148,7 +150,7 @@ fn png(file: &mut Filter) -> Option<()> {
                     return None;
                 }
                 sequence += 1;
-                frame_data = true;
+                frame_data |= size > 4;
                 true
             }
             // Colour, sample precision, transparency and compositing information.
@@ -316,6 +318,20 @@ const GIF_XMP_TRAILER: [u8; 258] = {
     magic
 };
 
+fn gif_xmp_len(data: &[u8]) -> Option<usize> {
+    // Raw XMP has no NUL before the trailer's final two bytes. A sub-block
+    // chain also has a NUL terminator, so this probe never scans past that chain.
+    let first_zero = data.iter().position(|&byte| byte == 0)?;
+    let raw = data.get(..first_zero + 2);
+    if let Some(raw) = raw.filter(|raw| raw.ends_with(&GIF_XMP_TRAILER)) {
+        return Some(raw.len());
+    }
+    if data.starts_with(b"<?xpacket") {
+        return None;
+    }
+    gif_sub_blocks(data)
+}
+
 fn gif(file: &mut Filter) -> Option<()> {
     let bytes = file.rest();
     if !matches!(bytes.get(..6)?, b"GIF87a" | b"GIF89a") {
@@ -348,22 +364,7 @@ fn gif(file: &mut Filter) -> Option<()> {
                     let app = bytes.get(3..14)?;
                     let data = &bytes[14..];
                     match app {
-                        b"XMP DataXMP" => {
-                            let len = if let Some(end) = data
-                                .windows(GIF_XMP_TRAILER.len())
-                                .position(|w| w == GIF_XMP_TRAILER)
-                            {
-                                if data[..end].contains(&0) {
-                                    return None;
-                                }
-                                end + GIF_XMP_TRAILER.len()
-                            } else if data.starts_with(b"<?xpacket") {
-                                return None;
-                            } else {
-                                gif_sub_blocks(data)?
-                            };
-                            (14 + len, false)
-                        }
+                        b"XMP DataXMP" => (14 + gif_xmp_len(data)?, false),
                         b"NETSCAPE2.0" | b"ANIMEXTS1.0"
                             if matches!(data.get(..5)?, [3, 1, _, _, 0]) =>
                         {
@@ -416,17 +417,31 @@ impl WebpImage {
     }
 }
 
-fn webp_frame(mut data: &[u8]) -> Option<()> {
-    if *data.get(15)? & !3 != 0 {
+fn webp_frame(file: &mut Filter, size: usize) -> Option<()> {
+    const HEADER: usize = 8 + 16; // RIFF chunk header and ANMF frame header.
+    if size < 16 || file.rest()[HEADER - 1] & !3 != 0 {
         return None;
     }
-    data = &data[16..];
+    let end = file.read + 8 + size;
+    let start = file.written;
+    file.consume(HEADER, true);
     let mut image = WebpImage::default();
-    while !data.is_empty() {
-        let (kind, payload, total) = webp_chunk(data)?;
-        image.chunk(kind, payload)?;
-        data = &data[total..];
+    while file.read < end {
+        let (kind, payload, total) = webp_chunk(&file.bytes[file.read..end])?;
+        let keep = match kind {
+            b"ALPH" | b"VP8 " | b"VP8L" => {
+                image.chunk(kind, payload)?;
+                true
+            }
+            b"VP8X" | b"ICCP" | b"ANIM" | b"ANMF" | b"EXIF" | b"XMP " => return None,
+            // RFC 9649 allows unknown chunks after the frame's bitstream.
+            _ if image.pixels => false,
+            _ => return None,
+        };
+        file.consume(total, keep);
     }
+    let size = (file.written - start - 8) as u32;
+    file.bytes[start + 4..start + 8].copy_from_slice(&size.to_le_bytes());
     image.pixels.then_some(())
 }
 
@@ -469,9 +484,10 @@ fn webp(file: &mut Filter) -> Option<()> {
                 true
             }
             b"ANMF" if animation => {
-                webp_frame(data)?;
+                let size = data.len();
+                webp_frame(file, size)?;
                 frame = true;
-                true
+                continue;
             }
             b"ALPH" | b"VP8 " | b"VP8L" if flags.unwrap_or(0) & 2 == 0 => {
                 if kind == b"ALPH" && flags.unwrap_or(0) & 0x10 == 0 {
@@ -534,15 +550,47 @@ mod tests {
         assert_eq!(stripped, clean);
     }
 
+    fn png_chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
+        let mut chunk = (data.len() as u32).to_be_bytes().to_vec();
+        chunk.extend_from_slice(kind);
+        chunk.extend_from_slice(data);
+        chunk.extend_from_slice(&crc32(&chunk[4..]).to_be_bytes());
+        chunk
+    }
+
+    #[test]
+    fn png_metadata_removal_requires_nonempty_data_for_default_image_and_frames() {
+        let mut png = encoded(ImageFormat::Png);
+        let iend = png.len() - 12;
+        let mut empty = png[..33].to_vec();
+        empty.extend(png_chunk(b"tEXt", b"Comment\0private"));
+        empty.extend(png_chunk(b"IDAT", b""));
+        empty.extend_from_slice(&png[iend..]);
+        assert_eq!(strip("image/png", empty), None);
+
+        // An empty IDAT alongside a nonempty one is legal.
+        png.splice(33..33, png_chunk(b"IDAT", b""));
+        assert_eq!(strip("image/png", png.clone()), Some(png.clone()));
+
+        png.splice(33..33, png_chunk(b"acTL", b"\0\0\0\x01\0\0\0\0"));
+        let mut control = [0; 26];
+        control[7] = 3;
+        control[11] = 2;
+        let iend = png.len() - 12;
+        png.splice(
+            iend..iend,
+            png_chunk(b"fcTL", &control)
+                .into_iter()
+                .chain(png_chunk(b"fdAT", b"\0\0\0\x01")),
+        );
+        assert_eq!(strip("image/png", png), None);
+    }
+
     #[test]
     fn png_metadata_removal_retains_hdr_chunks() {
         let mut png = encoded(ImageFormat::Png);
         for (kind, data) in [(b"mDCV", &[0; 24][..]), (b"cLLI", &[0; 8][..])] {
-            let mut chunk = (data.len() as u32).to_be_bytes().to_vec();
-            chunk.extend_from_slice(kind);
-            chunk.extend_from_slice(data);
-            chunk.extend_from_slice(&crc32(&chunk[4..]).to_be_bytes());
-            png.splice(33..33, chunk);
+            png.splice(33..33, png_chunk(kind, data));
         }
         assert_eq!(strip("image/png", png.clone()), Some(png));
     }
@@ -562,6 +610,22 @@ mod tests {
         let end = malformed.len() - 2;
         malformed.splice(end..end, [0xff, 0xff, 0x00]);
         assert_eq!(strip("image/jpeg", malformed), None);
+    }
+
+    #[test]
+    fn gif_metadata_removal_handles_many_xmp_sub_blocks_before_raw_xmp() {
+        let clean = encoded(ImageFormat::Gif);
+        let mut tagged = clean[..clean.len() - 1].to_vec();
+        for _ in 0..4096 {
+            tagged.extend_from_slice(b"\x21\xff\x0bXMP DataXMP\x06<xmp/>\0");
+        }
+        let mut sub_blocks_only = tagged.clone();
+        sub_blocks_only.push(0x3b);
+        assert_eq!(strip("image/gif", sub_blocks_only), Some(clean.clone()));
+        tagged.extend_from_slice(b"\x21\xff\x0bXMP DataXMP<xmp/>");
+        tagged.extend_from_slice(&GIF_XMP_TRAILER);
+        tagged.push(0x3b);
+        assert_eq!(strip("image/gif", tagged), Some(clean));
     }
 
     #[test]
