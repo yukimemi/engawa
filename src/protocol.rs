@@ -101,8 +101,8 @@ impl Validation {
                 "10 MiB以下、各辺4096ピクセル以下のPNG・JPEG・GIF・WebP画像を指定してください。",
             ),
             Self::ImageMetadata => (
-                "Could not safely remove image metadata. Try exporting the image again.",
-                "画像のメタデータを安全に削除できませんでした。画像を保存し直してお試しください。",
+                "Could not safely remove image metadata. Check the file or turn off metadata removal for this attachment.",
+                "画像のメタデータを安全に削除できませんでした。ファイルを確認するか、この添付のメタデータ削除をオフにしてください。",
             ),
         };
         if japanese { ja } else { en }

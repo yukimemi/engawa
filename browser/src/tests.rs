@@ -535,6 +535,37 @@ fn repost_snapshot_contains_only_the_reference_even_when_original_is_missing() {
 }
 
 #[test]
+fn guest_attachment_metadata_choices_and_localized_failure() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+
+    let clean = STANDARD
+        .decode("R0lGODlhAQABAIAAAP///wAAACH5BAEAAAAALAAAAAABAAEAAAICRAEAOw==")
+        .unwrap();
+    let mut tagged = clean[..clean.len() - 1].to_vec();
+    tagged.extend_from_slice(b"\x21\xfe\x0cGUEST_SECRET\0\x3b");
+    let decode = |image| {
+        serde_json::from_value::<protocol::RichInput>(json!({"image": image}))
+            .unwrap()
+            .decode()
+    };
+    let data = STANDARD.encode(&tagged);
+    let (_, stripped) = decode(json!({"mime": "image/gif", "data": data})).unwrap();
+    assert_eq!(stripped.unwrap(), clean);
+    let (_, kept) =
+        decode(json!({"mime": "image/gif", "data": data, "keep_metadata": true})).unwrap();
+    assert_eq!(kept.unwrap(), tagged);
+
+    tagged.pop();
+    let error = decode(json!({"mime": "image/gif", "data": STANDARD.encode(tagged)})).unwrap_err();
+    let english = diagnostic(&error);
+    set_language("ja");
+    let japanese = diagnostic(&error);
+    set_language("en");
+    assert!(english.contains("turn off metadata removal for this attachment"));
+    assert!(japanese.contains("この添付のメタデータ削除をオフにしてください"));
+}
+
+#[test]
 fn language_switch_only_changes_trusted_labels_and_errors() {
     assert!(!japanese());
     let time = 2 * WEEK;

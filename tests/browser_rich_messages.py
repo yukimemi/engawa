@@ -118,6 +118,11 @@ def metadata_smoke(host, guest):
     replacement = png_with_text(stripped)
     for sender, receiver, name in ((guest, host, 'Guest'), (host, guest, 'Host')):
         remove = attach_with_metadata(sender, 'original.png', kept)
+        note = sender.locator('#image-metadata-note')
+        expect(note).to_be_visible()
+        expect(remove).to_have_accessible_description(
+            "Removes EXIF, XMP and text metadata. Image orientation may change if it depends on EXIF. "
+            "Uncheck to share only this attachment's file unchanged.")
         remove.uncheck()
         send_and_check_image(sender, receiver, f'{name} keeps metadata', kept)
         expect(remove).to_be_hidden()
@@ -127,6 +132,18 @@ def metadata_smoke(host, guest):
         attach_with_metadata(sender, 'original.png', kept).uncheck()
         attach_with_metadata(sender, 'replacement.png', replacement)
         send_and_check_image(sender, receiver, f'{name} strips metadata', stripped)
+
+        # Corrupt the IEND CRC without invalidating the upload's image header.
+        corrupt = replacement[:-1] + bytes([replacement[-1] ^ 1])
+        remove = attach_with_metadata(sender, 'corrupt.png', corrupt)
+        caption = f'{name} corrupt image'
+        sender.locator('#draft').fill(caption)
+        sender.locator('#send').click()
+        expect(sender.locator('#error')).to_contain_text('turn off metadata removal for this attachment')
+        expect(remove).to_be_checked()
+        expect(sender.locator('#messages').get_by_text(caption, exact=True)).to_have_count(0)
+        expect(receiver.locator('#messages').get_by_text(caption, exact=True)).to_have_count(0)
+        sender.locator('#clear-rich').click()
 
 
 def smoke(binary, relay):
@@ -151,7 +168,7 @@ def smoke(binary, relay):
         engine = pw.webkit.launch()
         stack.callback(engine.close)
         host = engine.new_page()
-        guest = engine.new_page(viewport={'width': 390, 'height': 844}, is_mobile=True, has_touch=True)
+        guest = engine.new_page(viewport={'width': 390, 'height': 844}, is_mobile=True, has_touch=True, locale='en-US')
         host.set_default_timeout(30000)
         guest.set_default_timeout(30000)
         host.goto(session['url'] + '/#token=' + session['token'])

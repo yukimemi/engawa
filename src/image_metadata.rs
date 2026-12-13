@@ -188,10 +188,10 @@ fn png(file: &mut Filter) -> Option<()> {
             {
                 true
             }
-            b"mDCv" if size == 24 => true,
-            b"cLLi" if size == 8 => true,
+            b"mDCV" if size == 24 => true,
+            b"cLLI" if size == 8 => true,
             b"acTL" | b"fcTL" | b"fdAT" | b"cHRM" | b"gAMA" | b"iCCP" | b"sBIT" | b"sRGB"
-            | b"tRNS" | b"bKGD" | b"cICP" | b"mDCv" | b"cLLi" => return None,
+            | b"tRNS" | b"bKGD" | b"cICP" | b"mDCV" | b"cLLI" => return None,
             _ if kind[0].is_ascii_uppercase() => return None,
             _ => false,
         };
@@ -252,7 +252,14 @@ fn jpeg(file: &mut Filter) -> Option<()> {
                 }
                 true
             }
-            0xe2 => data.starts_with(b"ICC_PROFILE\0") && data.len() >= 14,
+            0xe2 if data.starts_with(b"ICC_PROFILE\0") => {
+                let sequence = *data.get(12)?;
+                let total = *data.get(13)?;
+                if sequence == 0 || sequence > total {
+                    return None;
+                }
+                true
+            }
             0xee => data.starts_with(b"Adobe") && data.len() == 12,
             0xe0..=0xef | 0xfe => false,
             _ => return None,
@@ -270,6 +277,7 @@ fn jpeg_scan_end(bytes: &[u8]) -> Option<usize> {
         let marker = at + bytes.get(at..)?.iter().position(|&b| b == 0xff)?;
         at = marker + bytes[marker..].iter().take_while(|&&b| b == 0xff).count();
         match *bytes.get(at)? {
+            0x00 if at != marker + 1 => return None,
             0x00 | 0xd0..=0xd7 => at += 1,
             _ => return Some(marker),
         }
@@ -341,10 +349,20 @@ fn gif(file: &mut Filter) -> Option<()> {
                     let data = &bytes[14..];
                     match app {
                         b"XMP DataXMP" => {
-                            let end = data
+                            let len = if let Some(end) = data
                                 .windows(GIF_XMP_TRAILER.len())
-                                .position(|w| w == GIF_XMP_TRAILER)?;
-                            (14 + end + GIF_XMP_TRAILER.len(), false)
+                                .position(|w| w == GIF_XMP_TRAILER)
+                            {
+                                if data[..end].contains(&0) {
+                                    return None;
+                                }
+                                end + GIF_XMP_TRAILER.len()
+                            } else if data.starts_with(b"<?xpacket") {
+                                return None;
+                            } else {
+                                gif_sub_blocks(data)?
+                            };
+                            (14 + len, false)
                         }
                         b"NETSCAPE2.0" | b"ANIMEXTS1.0"
                             if matches!(data.get(..5)?, [3, 1, _, _, 0]) =>
@@ -476,4 +494,87 @@ fn webp(file: &mut Filter) -> Option<()> {
         file.bytes[20] = flags & !(0x08 | 0x04);
     }
     Some(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::{ImageDecoder, ImageFormat, ImageReader, metadata::Orientation};
+    use std::io::Cursor;
+
+    fn encoded(format: ImageFormat) -> Vec<u8> {
+        let mut output = Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(3, 2)
+            .write_to(&mut output, format)
+            .unwrap();
+        output.into_inner()
+    }
+
+    #[test]
+    fn jpeg_metadata_removal_clears_exif_orientation_without_changing_pixels() {
+        let clean = encoded(ImageFormat::Jpeg);
+        let mut tagged = clean.clone();
+        tagged.splice(
+            2..2,
+            *b"\xff\xe1\x00\x22Exif\0\0MM\0\x2a\0\0\0\x08\
+            \0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0",
+        );
+        let orientation = |bytes: &[u8]| {
+            ImageReader::with_format(Cursor::new(bytes), ImageFormat::Jpeg)
+                .into_decoder()
+                .unwrap()
+                .orientation()
+                .unwrap()
+        };
+        let pixels = image::load_from_memory(&tagged).unwrap();
+        assert_eq!(orientation(&tagged), Orientation::Rotate90);
+        let stripped = strip("image/jpeg", tagged).unwrap();
+        assert_eq!(orientation(&stripped), Orientation::NoTransforms);
+        assert_eq!(image::load_from_memory(&stripped).unwrap(), pixels);
+        assert_eq!(stripped, clean);
+    }
+
+    #[test]
+    fn png_metadata_removal_retains_hdr_chunks() {
+        let mut png = encoded(ImageFormat::Png);
+        for (kind, data) in [(b"mDCV", &[0; 24][..]), (b"cLLI", &[0; 8][..])] {
+            let mut chunk = (data.len() as u32).to_be_bytes().to_vec();
+            chunk.extend_from_slice(kind);
+            chunk.extend_from_slice(data);
+            chunk.extend_from_slice(&crc32(&chunk[4..]).to_be_bytes());
+            png.splice(33..33, chunk);
+        }
+        assert_eq!(strip("image/png", png.clone()), Some(png));
+    }
+
+    #[test]
+    fn jpeg_metadata_removal_validates_icc_segment_numbers_and_scan_stuffing() {
+        let jpeg = encoded(ImageFormat::Jpeg);
+        for (sequence, total) in [(1, 1), (0, 1), (1, 0), (2, 1)] {
+            let mut tagged = jpeg.clone();
+            let mut segment = *b"\xff\xe2\x00\x11ICC_PROFILE\0\0\0*";
+            segment[16..18].copy_from_slice(&[sequence, total]);
+            tagged.splice(2..2, segment);
+            let valid = (sequence, total) == (1, 1);
+            assert_eq!(strip("image/jpeg", tagged.clone()), valid.then_some(tagged));
+        }
+        let mut malformed = jpeg;
+        let end = malformed.len() - 2;
+        malformed.splice(end..end, [0xff, 0xff, 0x00]);
+        assert_eq!(strip("image/jpeg", malformed), None);
+    }
+
+    #[test]
+    fn gif_metadata_removal_accepts_xmp_sub_blocks_but_rejects_nul_in_raw_xmp() {
+        let clean = encoded(ImageFormat::Gif);
+        let mut tagged = clean[..clean.len() - 1].to_vec();
+        tagged.extend_from_slice(b"\x21\xff\x0bXMP DataXMP\x06<xmp/>\0\x3b");
+        assert_eq!(strip("image/gif", tagged), Some(clean.clone()));
+
+        let mut malformed = clean[..clean.len() - 1].to_vec();
+        malformed.extend_from_slice(b"\x21\xff\x0bXMP DataXMP<?xpacket\0<xmp/>");
+        malformed.extend_from_slice(&GIF_XMP_TRAILER);
+        malformed.push(0x3b);
+        assert_eq!(strip("image/gif", malformed), None);
+    }
 }

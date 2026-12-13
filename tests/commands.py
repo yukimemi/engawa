@@ -197,6 +197,11 @@ def run(binary, root):
         source.write_bytes(tagged)
         missing_image = invoke('send', alias, 'no attachment', '--keep-image-metadata', check=False)
         assert missing_image.returncode and '--image' in missing_image.stderr
+        corrupt = root / 'corrupt.gif'
+        corrupt.write_bytes(tagged[:-1])
+        refused = invoke('send', alias, 'corrupt image', '--image', str(corrupt), check=False)
+        assert refused.returncode and 'turn off metadata removal for this attachment' in refused.stderr
+        assert all(m['text'] != 'corrupt image' for m in result('read', alias)['messages'])
         assert result('send', alias, 'image reply', '--reply-to', remote['id'],
                       '--mention', sender, '--image', str(source))['status'] == 'queued_locally'
         attached = until(lambda: next((m for m in editor()['messages'] if m['text'] == 'image reply'), None),

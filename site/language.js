@@ -89,7 +89,7 @@ const copy = {
   readingImage: ["Reading image…", "画像を読み込み中…"],
   loadingImage: ["Loading image…", "画像を取得中…"],
   loadingThumbnail: ["Loading preview…", "プレビューを取得中…"],
-  thumbnailUnavailable: ["Preview unavailable. You can still request the original image.", "プレビューを取得できません。元の画像の取得は試せます。"],
+  thumbnailUnavailable: ["Preview unavailable. You can still request the full image.", "プレビューを取得できません。本体の画像の取得は試せます。"],
   imageUnavailable: ["Image unavailable. A peer holding it may be offline. Try again later.", "画像を取得できません。画像を保持する参加者がオフラインかもしれません。時間をおいて再試行してください。"],
   imageReadError: ["Could not read image.", "画像を読み込めませんでした。"],
   uploadAvatar: ["Upload avatar", "プロフィール画像をアップロード"],
