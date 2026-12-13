@@ -13,7 +13,7 @@ def run():
         '<head>', '<head><meta name="engawa-native" content="en">', 1)
     token = 'a' * 32
     rooms = [dict(id=c * 64, name=name, history=True, visibility='normal',
-                  managed=True, owned=True, active=True)
+                  managed=True, owned=True, confirmed_devices=0)
              for c, name in [('b', 'First'), ('c', 'Second')]]
     current = rooms[0]
     pending = []
@@ -25,7 +25,8 @@ def run():
             v=3, room=current['id'], name=current['name'], history=current['history'],
             peer='d' * 64, relay='https://example.test/', owner={'closed': False})
         moderation = dict(muted=[], blocked=[], words=[]) if current else None
-        route.fulfill(json=dict(rooms=rooms, room=current['id'] if current else None,
+        rows = [dict(room, confirmed_devices=room['confirmed_devices'] + (room is current)) for room in rooms]
+        route.fulfill(json=dict(rooms=rows, room=current['id'] if current else None,
                                 messages=[], status='Connected', language='en',
                                 network_online=True, invite=invitation, moderation=moderation))
 
@@ -83,6 +84,13 @@ def run():
         loc = page.locator
         expect(loc('#rooms li')).to_have_count(2)
         expect(loc('#room-name')).to_have_text('#First')
+        first_count = loc('#rooms li').nth(0).locator('small')
+        second_count = loc('#rooms li').nth(1).locator('small')
+        expect(first_count).to_have_text('History · Connection confirmed: 1 device')
+        expect(second_count).to_have_text('History · Connection confirmed: 0 devices')
+        rooms[0]['confirmed_devices'] = 1
+        expect(first_count).to_have_text('History · Connection confirmed: 2 devices')
+        rooms[0]['confirmed_devices'] = 0
 
         other_draft = other.locator('#draft')
         expect(other.locator('#room-name')).to_have_text('#First')
@@ -138,6 +146,8 @@ def run():
         expect(loc('#share-room')).to_be_hidden()
         release_state()
         expect(loc('#room-name')).to_have_text('#Second')
+        expect(first_count).to_have_text('History · Connection confirmed: 0 devices')
+        expect(second_count).to_have_text('History · Connection confirmed: 1 device')
         loc('#open-settings').click()
         assert_invite(current)
         loc('#close-settings').click()

@@ -10,6 +10,8 @@ mod management;
 #[path = "../../src/moderation.rs"]
 mod moderation;
 mod preferences;
+#[path = "../../src/presence.rs"]
+mod presence;
 #[path = "../../src/protocol.rs"]
 mod protocol;
 #[path = "../../src/public_lobby.rs"]
@@ -172,7 +174,7 @@ pub async fn invite_room_view(json: &str) -> Result<String, JsError> {
         false
     };
     serde_json::to_string(&View {
-        room: prefs.view(topic, &invite.room, false),
+        room: prefs.view(topic, &invite.room, 0),
         closed,
     })
     .map_err(js)

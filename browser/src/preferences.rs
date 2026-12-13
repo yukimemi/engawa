@@ -61,7 +61,7 @@ pub struct RoomView<'a> {
     room: &'a Room,
     alias: Option<&'a str>,
     pub visibility: Visibility,
-    active: bool,
+    confirmed_devices: usize,
 }
 
 pub struct Preferences {
@@ -131,7 +131,12 @@ impl Preferences {
         Ok(())
     }
 
-    pub fn view<'a>(&'a self, topic: TopicId, room: &'a Room, active: bool) -> RoomView<'a> {
+    pub fn view<'a>(
+        &'a self,
+        topic: TopicId,
+        room: &'a Room,
+        confirmed_devices: usize,
+    ) -> RoomView<'a> {
         let pref = self.rows.get(&topic);
         let visibility = pref.map_or(Visibility::Normal, |p| p.visibility);
         let room = pref
@@ -141,7 +146,11 @@ impl Preferences {
             room,
             alias: pref.and_then(|p| p.alias.as_deref()),
             visibility,
-            active: active && visibility == Visibility::Normal,
+            confirmed_devices: if visibility == Visibility::Normal {
+                confirmed_devices
+            } else {
+                0
+            },
         }
     }
 
@@ -210,6 +219,13 @@ mod tests {
         let topic = room_topic(&hidden.id).unwrap();
         directory.metadata(room_topic(&visible.id).unwrap(), &visible, true);
         let renamed = scope.revise_room(&hidden, &key, "renamed", false).unwrap();
+        assert!(directory.observe(
+            topic,
+            hidden.clone(),
+            iroh::SecretKey::from_bytes(&[17; 32]).public(),
+            1,
+            1,
+        ));
         prefs.rows.insert(
             topic,
             Preference {
@@ -218,31 +234,35 @@ mod tests {
                 visibility: Visibility::Muted,
             },
         );
-        let listing = |hidden| {
+        let listing = |directory: &Directory, hidden, now| {
             serde_json::to_value(Rooms {
-                directory: Some(&directory),
+                directory: Some(directory),
                 prefs: &prefs,
                 current: None,
+                now,
                 hidden,
             })
             .unwrap()
         };
         assert!(
-            listing(false)
+            listing(&directory, false, 1)
                 .as_array()
                 .unwrap()
                 .iter()
                 .any(|r| r["id"] == visible.id && r["alias"].is_null())
         );
-        let hidden_rows = listing(true);
+        assert_eq!(listing(&directory, true, 1)[0]["confirmed_devices"], 0);
+        assert!(directory.expire(100, None, |_| false));
+        assert!(directory.room(topic).is_err());
+        let hidden_rows = listing(&directory, true, 100);
         assert_eq!(hidden_rows.as_array().unwrap().len(), 1);
         let row = &hidden_rows[0];
         assert_eq!(row["id"], hidden.id);
         assert_eq!(row["name"], "renamed");
         assert_eq!(row["alias"], "mine");
         assert_eq!(row["visibility"], "muted");
-        assert_eq!(row["active"], false);
-        let invite_view = serde_json::to_value(prefs.view(topic, &hidden, true)).unwrap();
+        assert_eq!(row["confirmed_devices"], 0);
+        let invite_view = serde_json::to_value(prefs.view(topic, &hidden, 0)).unwrap();
         assert_eq!(invite_view["name"], "renamed");
         let canonical = serde_json::to_value(hidden).unwrap();
         assert!(canonical.get("alias").is_none() && canonical.get("visibility").is_none());

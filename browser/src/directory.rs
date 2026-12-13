@@ -10,7 +10,8 @@ use serde::{Serialize, Serializer};
 use crate::{
     lobby_wire::{HINT_TTL, MAX_HINT_ROOMS, MAX_ROOM_PEERS, room_topic},
     preferences::{Preferences, Visibility},
-    protocol::{PRESENCE, ROOMS, Room},
+    presence::{Presence, TTL},
+    protocol::{ROOMS, Room},
     scope::Scope,
 };
 
@@ -19,6 +20,7 @@ struct Listing {
     pinned: bool,
     seen: Option<u64>,
     holding: Option<u64>,
+    presence: Presence,
 }
 
 pub struct Directory {
@@ -27,7 +29,7 @@ pub struct Directory {
 }
 
 fn recent(stamp: u64, now: u64) -> bool {
-    now.saturating_sub(stamp) < (PRESENCE / 1000) as u64
+    now.saturating_sub(stamp) < TTL
 }
 
 impl Directory {
@@ -41,6 +43,7 @@ impl Directory {
                     pinned: true,
                     seen: None,
                     holding: None,
+                    presence: Presence::default(),
                 },
             );
         }
@@ -81,6 +84,7 @@ impl Directory {
                 pinned: true,
                 seen: None,
                 holding: None,
+                presence: Presence::default(),
             },
         );
         true
@@ -107,6 +111,7 @@ impl Directory {
             pinned: false,
             seen: None,
             holding: None,
+            presence: Presence::default(),
         });
         l.pinned |= room.history;
         l.seen = Some(now);
@@ -162,6 +167,7 @@ impl Directory {
         if !live && (!room.history || room.closed()) {
             return false;
         }
+        let signed_at = stamp;
         let stamp = stamp.min(now);
         if now - stamp >= HINT_TTL.as_secs() {
             return false;
@@ -188,8 +194,12 @@ impl Directory {
             }
             let changed = l.seen.is_none_or(|old| !recent(old, now));
             l.seen = Some(l.seen.map_or(stamp, |old| old.max(stamp)));
-            changed
+            l.presence.observe(peer, signed_at, now) || changed
         } else if self.rooms.len() < ROOMS {
+            let mut presence = Presence::default();
+            if live {
+                presence.observe(peer, signed_at, now);
+            }
             self.rooms.insert(
                 topic,
                 Listing {
@@ -197,6 +207,7 @@ impl Directory {
                     pinned: false,
                     seen: live.then_some(stamp),
                     holding: (!live).then_some(stamp),
+                    presence,
                 },
             );
             true
@@ -226,6 +237,26 @@ impl Directory {
             .map(|(_, listing)| &listing.room)
     }
 
+    pub fn next_presence_expiry(&self) -> Option<u64> {
+        self.rooms
+            .values()
+            .flat_map(|l| l.presence.stamps())
+            .min()
+            .map(|stamp| stamp + TTL)
+    }
+
+    pub fn expire_presence(&mut self, now: u64) -> bool {
+        let mut changed = false;
+        for listing in self.rooms.values_mut() {
+            changed |= listing.presence.expire(now);
+        }
+        changed
+    }
+
+    pub fn confirmed_devices(&self, topic: TopicId, now: u64) -> usize {
+        self.rooms.get(&topic).map_or(0, |l| l.presence.count(now))
+    }
+
     pub fn expire(
         &mut self,
         now: u64,
@@ -238,6 +269,7 @@ impl Directory {
         });
         let mut changed = false;
         self.rooms.retain(|id, l| {
+            changed |= l.presence.expire(now);
             if l.seen.is_some_and(|t| !recent(t, now)) {
                 l.seen = None;
                 changed = true;
@@ -263,6 +295,7 @@ pub struct Rooms<'a> {
     pub directory: Option<&'a Directory>,
     pub prefs: &'a Preferences,
     pub current: Option<TopicId>,
+    pub now: u64,
     pub hidden: bool,
 }
 
@@ -276,7 +309,7 @@ impl Serialize for Rooms<'_> {
                 self.prefs.view(
                     *id,
                     &listing.room,
-                    self.current == Some(*id) || listing.seen.is_some(),
+                    listing.presence.count(self.now) + usize::from(self.current == Some(*id)),
                 )
             });
         // Preference metadata also represents live-only rooms after their hints expire.
@@ -285,7 +318,10 @@ impl Serialize for Rooms<'_> {
             .rows
             .iter()
             .filter(|(id, _)| !self.directory.is_some_and(|d| d.rooms.contains_key(*id)))
-            .map(|(id, p)| self.prefs.view(*id, &p.room, self.current == Some(*id)));
+            .map(|(id, p)| {
+                self.prefs
+                    .view(*id, &p.room, usize::from(self.current == Some(*id)))
+            });
         serializer.collect_seq(
             listed
                 .chain(remembered)
@@ -392,6 +428,67 @@ mod tests {
         assert!(!dir.expire(600, None, cached));
         assert!(dir.expire(601, None, |_| false));
         assert!(dir.room(topic).is_err());
+    }
+
+    #[test]
+    fn room_counts_follow_signers_deadlines_and_local_selection() {
+        let scope = Scope::Public;
+        let mut dir = Directory::new(&scope);
+        let prefs = Preferences::new(&scope);
+        let (room, _) = scope.create_room("retained", true).unwrap();
+        let (other, _) = scope.create_room("other", true).unwrap();
+        let topic = room_topic(&room.id).unwrap();
+        let other_topic = room_topic(&other.id).unwrap();
+        let first = SecretKey::from_bytes(&[1; 32]).public();
+        let second = SecretKey::from_bytes(&[2; 32]).public();
+        let holder = SecretKey::from_bytes(&[3; 32]).public();
+        let counts = |dir: &Directory, current, now| {
+            let rows = serde_json::to_value(Rooms {
+                directory: Some(dir),
+                prefs: &prefs,
+                current,
+                now,
+                hidden: false,
+            })
+            .unwrap();
+            [&room, &other].map(|room| {
+                rows.as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|r| r["id"] == room.id)
+                    .unwrap()["confirmed_devices"]
+                    .as_u64()
+                    .unwrap()
+            })
+        };
+
+        assert!(dir.metadata(topic, &room, true));
+        assert!(dir.metadata(other_topic, &other, true));
+        assert!(!dir.hold(topic, room.clone(), holder, 10, 10));
+        assert_eq!(counts(&dir, None, 10), [0, 0]);
+        assert!(dir.observe(topic, room.clone(), first, 10, 11));
+        assert!(!dir.observe(topic, room.clone(), first, 10, 12));
+        assert!(!dir.observe(topic, room.clone(), first, 9, 13));
+        for now in [14, 15] {
+            assert!(!dir.observe(topic, room.clone(), holder, 30, now));
+        }
+        assert_eq!(counts(&dir, None, 15), [1, 0]);
+        assert_eq!(dir.next_presence_expiry(), Some(100));
+        assert!(!dir.observe(topic, room.clone(), first, 20, 20));
+        assert_eq!(dir.next_presence_expiry(), Some(110));
+        assert!(dir.observe(topic, room.clone(), second, 21, 21));
+        assert_eq!(counts(&dir, None, 109), [2, 0]);
+        assert_eq!(counts(&dir, Some(topic), 109), [3, 0]);
+        assert_eq!(counts(&dir, Some(other_topic), 109), [2, 1]);
+        assert_eq!(counts(&dir, None, 109), [2, 0]);
+
+        // Snapshots reject expired notices even if the timer has not run yet.
+        assert_eq!(counts(&dir, None, 110), [1, 0]);
+        assert!(dir.expire_presence(110));
+        assert_eq!(dir.next_presence_expiry(), Some(111));
+        assert_eq!(counts(&dir, None, 111), [0, 0]);
+        assert!(dir.expire_presence(111));
+        assert_eq!(dir.next_presence_expiry(), None);
     }
 
     #[test]

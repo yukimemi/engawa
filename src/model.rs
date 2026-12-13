@@ -12,12 +12,14 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail, ensure};
 use ed25519_dalek::{Signer, SigningKey};
+use iroh::EndpointId;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
 use crate::config::{Identity, Language};
 use crate::history::{History, LIVE_ROOMS};
 use crate::network::{Cmd, Event};
+use crate::presence::Presence;
 use crate::protocol::{
     Body, FRAME, PAGE, POSTS, PRESENCE, Packet, ROOMS, Record, RichInput, Room, SKEW, WEEK, digest,
     is_hex,
@@ -40,6 +42,7 @@ struct Listing {
     favorite: bool,
     owned: bool,
     seen: Option<i64>,
+    presence: Presence,
 }
 
 fn field<'a>(language: Language, data: &'a Value, key: &str) -> Result<&'a str> {
@@ -309,6 +312,7 @@ impl Model {
                     favorite: false,
                     owned: false,
                     seen: None,
+                    presence: Presence::default(),
                 },
             );
         }
@@ -319,6 +323,7 @@ impl Model {
                 room,
                 pinned: true,
                 seen: None,
+                presence: Presence::default(),
                 favorite: false,
                 owned: false,
             });
@@ -352,6 +357,7 @@ impl Model {
                         owned: false,
                         favorite: false,
                         seen: None,
+                        presence: Presence::default(),
                     },
                 );
             }
@@ -383,6 +389,7 @@ impl Model {
                             owned: false,
                             favorite: false,
                             seen: None,
+                            presence: Presence::default(),
                         },
                     );
                 }
@@ -632,6 +639,7 @@ impl Model {
                 favorite: false,
                 owned,
                 seen: None,
+                presence: Presence::default(),
             });
         listing.room = room.clone();
         listing.pinned |= room.history || owned;
@@ -1197,9 +1205,10 @@ impl Model {
         room: Room,
         stamp: u64,
         time: i64,
-        live: bool,
+        signer: Option<EndpointId>,
     ) -> Result<Vec<Cmd>> {
-        // Presence ages from the origin's signed time; a holding notice is never presence.
+        let live = signer.is_some();
+        // Keep the existing discovery and history-sync timestamps separate from presence.
         let seen = (stamp.saturating_mul(1000).min(i64::MAX as u64) as i64).min(time);
         if seen <= time - PRESENCE || !self.scope.accepts(&room) || (!live && !room.history) {
             return Ok(vec![]);
@@ -1223,6 +1232,7 @@ impl Model {
                         favorite: false,
                         owned,
                         seen: None,
+                        presence: Presence::default(),
                     },
                 );
             }
@@ -1239,8 +1249,16 @@ impl Model {
                     favorite: false,
                     owned: false,
                     seen: live.then_some(seen),
+                    presence: Presence::default(),
                 },
             );
+        }
+        if let Some(signer) = signer
+            && let Some(listing) = self.listings.get_mut(&id)
+        {
+            listing
+                .presence
+                .observe(signer, stamp, (time / 1000) as u64);
         }
         if self.listings.get(&id).is_some_and(|l| l.room.history)
             && preferences::available(&self.durable, &id)?
@@ -1277,8 +1295,10 @@ impl Model {
                     j.subscribed = j.room.id == id;
                 }
             }
-            Event::Lobby(room, stamp) => return self.receive_notice(room, stamp, time, true),
-            Event::Holding(room, stamp) => return self.receive_notice(room, stamp, time, false),
+            Event::Lobby(room, signer, stamp) => {
+                return self.receive_notice(room, stamp, time, Some(signer));
+            }
+            Event::Holding(room, stamp) => return self.receive_notice(room, stamp, time, None),
             Event::Metadata(room) => {
                 if room.owner.is_some() && self.scope.accepts(&room) {
                     return self.receive_managed(room, None);
@@ -1427,6 +1447,7 @@ impl Model {
             .execute("DELETE FROM records WHERE stamp<=?1", [time - WEEK])?;
         self.holdings.retain(|_, seen| *seen > time - PRESENCE);
         self.listings.retain(|id, l| {
+            l.presence.expire((time / 1000) as u64);
             l.pinned
                 || current == Some(id)
                 || l.seen.is_some_and(|s| s > time - PRESENCE)
