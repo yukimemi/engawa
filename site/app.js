@@ -1385,7 +1385,8 @@ const thumbnailObserver = new IntersectionObserver(entries => {
 messages.addEventListener('scroll', pumpThumbnails);
 function pumpThumbnails() {
   const s = session;
-  if (!s?.guest || s.recovering || !s.currentRoom || s.busy || document.hidden || (!nativeMode && !navigator.onLine)) return;
+  if (!s?.guest || s.recovering || !s.currentRoom || s.busy || document.hidden ||
+      (nativeMode ? !s.ready : !navigator.onLine)) return;
   for (const node of thumbnailQueue) {
     if (thumbnailActive >= 2) break;
     if (!mediaRow(node) || node.thumbnailAttempted) { thumbnailQueue.delete(node); continue; }
