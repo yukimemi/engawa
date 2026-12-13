@@ -47,3 +47,40 @@ impl Presence {
         self.0.values().copied()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iroh::SecretKey;
+
+    #[test]
+    fn signed_stamps_control_observation_and_expiry() {
+        let mut presence = Presence::default();
+        let first = SecretKey::from_bytes(&[1; 32]).public();
+        let second = SecretKey::from_bytes(&[2; 32]).public();
+
+        assert!(!presence.observe(first, 910, 1000));
+        assert!(!presence.observe(first, 1001, 1000));
+        assert_eq!(presence.stamps().next(), None);
+
+        assert!(presence.observe(first, 1000, 1000));
+        assert!(!presence.observe(first, 1000, 1040));
+        assert!(!presence.observe(first, 1060, 1040));
+        assert_eq!(presence.stamps().next(), Some(1000));
+
+        assert!(!presence.observe(first, 1020, 1040));
+        assert!(!presence.observe(first, 1010, 1045));
+        assert_eq!(presence.stamps().next(), Some(1020));
+        assert!(presence.observe(second, 1050, 1050));
+
+        assert_eq!(presence.count(1109), 2);
+        assert!(!presence.expire(1109));
+        assert_eq!(presence.count(1110), 1);
+        assert!(presence.expire(1110));
+        assert_eq!(presence.stamps().next(), Some(1050));
+        assert_eq!(presence.count(1139), 1);
+        assert_eq!(presence.count(1140), 0);
+        assert!(presence.expire(1140));
+        assert_eq!(presence.stamps().next(), None);
+    }
+}

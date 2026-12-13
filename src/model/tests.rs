@@ -389,7 +389,7 @@ fn invite_urls_never_embed_credentials_or_direct_peer_addresses() -> Result<()> 
 fn room_counts_follow_signed_live_notices_and_the_open_room() -> Result<()> {
     let dir = tempdir()?;
     let mut model = public_model(dir.path())?;
-    let (room, _) = model.scope.create_room("retained", true)?;
+    let (room, owner) = model.scope.create_room("retained", true)?;
     let other = model.scope.default_rooms().remove(0);
     let first = notice_signer();
     let second = iroh::SecretKey::from_bytes(&[18; 32]).public();
@@ -403,11 +403,15 @@ fn room_counts_follow_signed_live_notices_and_the_open_room() -> Result<()> {
         }))
     };
 
-    model.event(Event::Metadata(room.clone()))?;
     model.receive_notice(room.clone(), 100, 100_000, None)?;
     assert_eq!(counts(&model, 100_000)?, [0, 0]);
+    model.receive_notice(room.clone(), 100, 110_000, Some(first))?;
+    assert_eq!(counts(&model, 110_000)?, [1, 0]);
+    let renamed = model.scope.revise_room(&room, &owner, "renamed", false)?;
+    model.event(Event::Metadata(renamed))?;
+    assert_eq!(model.listings[&room.id].room.name, "renamed");
+    assert_eq!(counts(&model, 110_000)?, [1, 0]);
     for (signer, stamp, received) in [
-        (first, 100, 110_000),
         (first, 100, 111_000),
         (first, 99, 112_000),
         (holder, 130, 113_000),
@@ -425,6 +429,34 @@ fn room_counts_follow_signed_live_notices_and_the_open_room() -> Result<()> {
     assert_eq!(counts(&model, 189_999)?, [2, 0]);
     assert_eq!(counts(&model, 190_000)?, [1, 0]);
     assert_eq!(counts(&model, 195_000)?, [0, 0]);
+    Ok(())
+}
+
+#[test]
+fn room_counts_exclude_live_notices_received_while_blocked() -> Result<()> {
+    let dir = tempdir()?;
+    let mut model = public_model(dir.path())?;
+    let second = iroh::SecretKey::from_bytes(&[18; 32]).public();
+    for room in [
+        model.scope.create_room("retained", true)?.0,
+        model.scope.room("live only", false)?,
+    ] {
+        let count_at = |model: &Model, time| -> Result<u64> {
+            let (rows, _) = model.known_rooms(time)?;
+            let row = rows.iter().find(|r| r["id"] == room.id).unwrap();
+            Ok(row["confirmed_devices"].as_u64().unwrap())
+        };
+        model.receive_notice(room.clone(), 100, 100_000, Some(notice_signer()))?;
+        model.room_pref(&room.id, "block", None)?;
+        model.receive_notice(room.clone(), 110, 110_000, Some(second))?;
+        model.receive_notice(room.clone(), 110, 110_000, Some(notice_signer()))?;
+        model.room_pref(&room.id, "show", None)?;
+        assert_eq!(count_at(&model, 110_000)?, 1);
+        assert_eq!(count_at(&model, 190_000)?, 0);
+
+        model.receive_notice(room.clone(), 190, 190_000, Some(second))?;
+        assert_eq!(count_at(&model, 190_000)?, 1);
+    }
     Ok(())
 }
 

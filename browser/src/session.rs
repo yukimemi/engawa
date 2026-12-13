@@ -2091,19 +2091,27 @@ impl Session {
         let mut relays = relay_events.stream();
         let mut fetches = FuturesUnordered::<ImageFetch>::new();
         let mut previews = FuturesUnordered::<ImageFetch>::new();
+        let mut expiry_timer = None;
         loop {
             let expiry = self
                 .lobby
                 .as_ref()
                 .and_then(|p| p.directory.next_presence_expiry());
+            if expiry_timer.as_ref().map(|(deadline, _)| *deadline) != expiry {
+                expiry_timer = expiry.map(|deadline| {
+                    let millis = (deadline * 1000).saturating_sub(now().max(0) as u64);
+                    let sleep = Box::pin(async move {
+                        if millis != 0 {
+                            time::sleep(Duration::from_millis(millis)).await;
+                        }
+                    });
+                    (deadline, sleep)
+                });
+            }
             let expire_presence = async {
-                if let Some(expiry) = expiry {
-                    let millis = (expiry * 1000).saturating_sub(now().max(0) as u64);
-                    if millis != 0 {
-                        time::sleep(Duration::from_millis(millis)).await;
-                    }
-                } else {
-                    pending::<()>().await;
+                match &mut expiry_timer {
+                    Some((_, sleep)) => sleep.await,
+                    None => pending().await,
                 }
             };
             // There is no forwarding task for a room: replacing its subscription drops
@@ -2210,8 +2218,11 @@ impl Session {
                         self.room_result(result).await? || changed
                     } else { changed }
                 }
-                _ = expire_presence => self.lobby.as_mut().expect("presence deadline")
-                    .directory.expire_presence(seconds()),
+                _ = expire_presence => {
+                    expiry_timer = None;
+                    self.lobby.as_mut().expect("presence deadline")
+                        .directory.expire_presence(seconds())
+                }
                 _ = tick.tick() => {
                     let result = self.refresh(false).await;
                     self.room_result(result).await?;

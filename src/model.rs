@@ -1253,16 +1253,18 @@ impl Model {
                 },
             );
         }
-        if let Some(signer) = signer
-            && let Some(listing) = self.listings.get_mut(&id)
-        {
+        let Some(listing) = self.listings.get_mut(&id) else {
+            return Ok(cmds);
+        };
+        if !preferences::available(&self.durable, &id)? {
+            return Ok(cmds);
+        }
+        if let Some(signer) = signer {
             listing
                 .presence
                 .observe(signer, stamp, (time / 1000) as u64);
         }
-        if self.listings.get(&id).is_some_and(|l| l.room.history)
-            && preferences::available(&self.durable, &id)?
-        {
+        if listing.room.history {
             if !live {
                 let holding = self.holdings.entry(id.clone()).or_insert(seen);
                 *holding = (*holding).max(seen);
