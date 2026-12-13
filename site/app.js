@@ -749,7 +749,10 @@ function controls() {
   $('saving-note').hidden = $('save-veranda').hidden;
   const link = lobbyLink();
   $('share-veranda').hidden = !link;
-  if (nativeMode) $('native-share-warning').hidden = !s?.source.label || !(link || roomLink);
+  if (nativeMode) {
+    $('native-share-warning').hidden = !s?.source.label || !(link || roomLink);
+    $('native-public-note').hidden = !s?.hasDirectory || !!s.source.label;
+  }
   if (!link || (!$('manual-share').hidden && $('share-link').value !== link)) {
     $('manual-share').hidden = true;
     $('share-link').value = '';
@@ -774,7 +777,7 @@ function controls() {
   const live = inRoom && room?.history === false;
   label($('back-to-lobby'), msg(split ? (live ? 'leaveDeselect' : 'deselect') : (live ? 'leaveRoom' : 'backRooms')));
   $('live-exit-note').hidden = !live;
-  $('back-to-lobby').disabled = !!s?.busy;
+  $('back-to-lobby').disabled = !!s?.busy || !!nativeMode && !ready;
   $('directory').hidden = !directory;
   const browsing = ready && lobby && (split || !s.room) && !s.busy;
   $('open-create').disabled = !browsing;
@@ -1377,7 +1380,7 @@ const thumbnailObserver = new IntersectionObserver(entries => {
 messages.addEventListener('scroll', pumpThumbnails);
 function pumpThumbnails() {
   const s = session;
-  if (!s?.guest || s.recovering || !s.currentRoom || s.busy || document.hidden || !navigator.onLine) return;
+  if (!s?.guest || s.recovering || !s.currentRoom || s.busy || document.hidden || (!nativeMode && !navigator.onLine)) return;
   for (const node of thumbnailQueue) {
     if (thumbnailActive >= 2) break;
     if (!mediaRow(node) || node.thumbnailAttempted) { thumbnailQueue.delete(node); continue; }
@@ -1394,7 +1397,7 @@ async function fetchThumbnail(node, owner, guest) {
   if (following) messages.scrollTop = messages.scrollHeight;
   try {
     const payload = JSON.parse(await guest.thumbnail(node.dataset.id));
-    if (owner !== session || guest !== owner.guest || epoch !== roomEpoch || network !== mediaEpoch || !navigator.onLine || !mediaRow(node)) return;
+    if (owner !== session || guest !== owner.guest || epoch !== roomEpoch || network !== mediaEpoch || (!nativeMode && !navigator.onLine) || !mediaRow(node)) return;
     node.thumbnailUrl = imageObjectUrl(payload, maxThumbnailBytes, thumbnailTypes);
     image.src = node.thumbnailUrl; image.hidden = !!node.imageUrl;
     status.hidden = true;
@@ -1848,7 +1851,7 @@ setInterval(() => {
 
 async function mutate(action, accepted, {needsConnection = true, changesRoomInvite = false} = {}) {
   const s = session;
-  if (!s?.guest || s.recovering || (needsConnection && !s.ready) || s.busy) return false;
+  if (!s?.guest || s.recovering || ((nativeMode || needsConnection) && !s.ready) || s.busy) return false;
   const controller = s.controller;
   if (nativeMode && changesRoomInvite) s.nativeRoomInvite = '';
   s.busy = true; error(); controls();
@@ -1916,7 +1919,7 @@ function inviteLink(route) {
 function directLink() {
   const s = session, room = s?.currentRoom;
   if (!s?.guest || !room || s.recovering) return '';
-  if (nativeMode) return s.nativeRoomInvite ?? '';
+  if (nativeMode) return s.ready ? s.nativeRoomInvite ?? '' : '';
   if (!s.relay) return '';
   const route = invite.builtin ? s.publicInvite : invite.route;
   if (!route) return '';
@@ -2084,6 +2087,7 @@ window.addEventListener('hashchange', () => {
 window.addEventListener('pageshow', resumeSession);
 window.addEventListener('online', () => { resumeSession(); pumpThumbnails(); });
 window.addEventListener('offline', () => {
+  if (nativeMode) return;
   mediaEpoch++;
   // Let the active endpoint observe the loss, but never start a new endpoint while offline.
   session?.guest?.resume();

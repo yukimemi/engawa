@@ -372,6 +372,7 @@ def smoke(binary, relay, base=None, private=False, *, portable=False, check_pref
         guest.set_default_timeout(60000)
         requests = []
         guest.on('request', lambda req: requests.append(req.url))
+        host.add_init_script('AbortSignal.any = undefined; AbortSignal.timeout = undefined;')
         host.goto(session['url'] + '/#token=' + session['token'])
         expect(host.locator('#directory')).to_be_visible(timeout=30000)
         assert host.url == session['url'] + '/', 'dashboard did not clear the session fragment'

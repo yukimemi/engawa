@@ -184,16 +184,16 @@ export async function startNative(token, update, signal) {
   return {
     create: (name, history) => mutate('rooms', {name, history}),
     enter: id => mutate('join', {id}),
-    leave_room: () => mutate('leave', {}),
+    leave_room: () => mutate('leave', {room: last.room}),
     retract: id => mutate('retract', {id}),
     rename_room: (id, name) => mutate('rename', {id, name}),
     close_room: id => mutate('close', {id}),
     moderate: (room, action, value) => mutate('moderate', {room, action, value}),
     room_pref: (id, action, value) => mutate('room-pref', {id, action, value}),
     // Native posting identity is configured on the server, not overridden per request.
-    send: text => mutate('send', {text}),
+    send: text => mutate('send', {room: last.room, text}),
     async send_rich(text, _handle, _trip, rich) {
-      await mutate('send', {text, rich: JSON.parse(rich)});
+      await mutate('send', {room: last.room, text, rich: JSON.parse(rich)});
     },
     image: id => media('image', id),
     thumbnail: id => media('thumbnail', id),

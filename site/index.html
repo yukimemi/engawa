@@ -194,7 +194,8 @@
           <select id="history"><option value="off" data-ja="その場だけ · 履歴なし">Live only · No history</option><option value="on" data-ja="履歴あり · 同期は直近7日・最大200件">With history · Syncs up to 200 posts from the last 7 days</option></select>
           <button class="primary" type="submit" disabled data-ja="作成して入室">Create and enter</button>
         </form>
-        <p class="muted" data-ja="作成した部屋はこのブラウザーだけで改名・閉鎖できます。サイトデータを消すと管理鍵も失われます。">Only this browser can rename or close a room you create here. Clearing site data also removes its management key.</p>
+        <p class="muted" data-pages-only data-ja="作成した部屋はこのブラウザーだけで改名・閉鎖できます。サイトデータを消すと管理鍵も失われます。">Only this browser can rename or close a room you create here. Clearing site data also removes its management key.</p>
+        <p class="muted" data-native-only data-ja="作成した部屋の管理鍵は engawa のプロフィールに保存されます。プロフィールを失うと改名・閉鎖できなくなります。">Engawa saves the room’s management key in your local profile. Keep that profile to rename or close the room.</p>
         <p id="create-error" role="alert"></p>
         <button id="close-create" type="button" data-ja="閉じる">Close</button>
       </dialog>
@@ -311,6 +312,7 @@
       <p id="saving-note" class="muted" hidden data-ja="招待情報はこのブラウザーに保存されます。共有端末では保存せずに使えます。">Invitations are saved in this browser. On a shared device, you can join without saving.</p>
       <p id="veranda-notice" role="status"></p>
       <p id="native-share-warning" class="muted" hidden data-native-only data-ja="招待リンクは信頼できる相手だけに共有してください。部屋への招待でも縁側全体に入れます。">Share private invitations only with people you trust. Even a room invitation grants access to the entire veranda.</p>
+      <p id="native-public-note" class="muted" hidden data-native-only data-ja="この縁側の部屋は誰でも参加できます。">Anyone can join rooms on this public veranda.</p>
       <div id="manual-share" hidden><label for="share-link" data-ja="手動でコピーする招待リンク">Invitation link to copy manually</label><input id="share-link" readonly spellcheck="false" autocomplete="off"></div>
       <details id="session-menu" data-pages-only><summary data-ja="接続の管理・切断">Manage connection or disconnect</summary>
         <button id="leave" type="button" data-ja="切断して自分の縁側へ">Disconnect and return to my verandas</button>
