@@ -2091,14 +2091,14 @@ impl Session {
         let mut relays = relay_events.stream();
         let mut fetches = FuturesUnordered::<ImageFetch>::new();
         let mut previews = FuturesUnordered::<ImageFetch>::new();
-        let mut expiry_timer = None;
+        let mut presence_timer = None;
         loop {
-            let expiry = self
+            let next_change = self
                 .lobby
                 .as_ref()
-                .and_then(|p| p.directory.next_presence_expiry());
-            if expiry_timer.as_ref().map(|(deadline, _)| *deadline) != expiry {
-                expiry_timer = expiry.map(|deadline| {
+                .and_then(|p| p.directory.next_presence_change());
+            if presence_timer.as_ref().map(|(deadline, _)| *deadline) != next_change {
+                presence_timer = next_change.map(|deadline| {
                     let millis = (deadline * 1000).saturating_sub(now().max(0) as u64);
                     let sleep = Box::pin(async move {
                         if millis != 0 {
@@ -2108,8 +2108,8 @@ impl Session {
                     (deadline, sleep)
                 });
             }
-            let expire_presence = async {
-                match &mut expiry_timer {
+            let advance_presence = async {
+                match &mut presence_timer {
                     Some((_, sleep)) => sleep.await,
                     None => pending().await,
                 }
@@ -2218,10 +2218,10 @@ impl Session {
                         self.room_result(result).await? || changed
                     } else { changed }
                 }
-                _ = expire_presence => {
-                    expiry_timer = None;
+                _ = advance_presence => {
+                    presence_timer = None;
                     self.lobby.as_mut().expect("presence deadline")
-                        .directory.expire_presence(seconds())
+                        .directory.advance_presence(seconds())
                 }
                 _ = tick.tick() => {
                     let result = self.refresh(false).await;

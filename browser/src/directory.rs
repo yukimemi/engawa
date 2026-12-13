@@ -237,18 +237,17 @@ impl Directory {
             .map(|(_, listing)| &listing.room)
     }
 
-    pub fn next_presence_expiry(&self) -> Option<u64> {
+    pub fn next_presence_change(&self) -> Option<u64> {
         self.rooms
             .values()
-            .flat_map(|l| l.presence.stamps())
+            .filter_map(|l| l.presence.next_change())
             .min()
-            .map(|stamp| stamp + TTL)
     }
 
-    pub fn expire_presence(&mut self, now: u64) -> bool {
+    pub fn advance_presence(&mut self, now: u64) -> bool {
         let mut changed = false;
         for listing in self.rooms.values_mut() {
-            changed |= listing.presence.expire(now);
+            changed |= listing.presence.advance(now);
         }
         changed
     }
@@ -269,7 +268,7 @@ impl Directory {
         });
         let mut changed = false;
         self.rooms.retain(|id, l| {
-            changed |= l.presence.expire(now);
+            changed |= l.presence.advance(now);
             if l.seen.is_some_and(|t| !recent(t, now)) {
                 l.seen = None;
                 changed = true;
@@ -280,6 +279,7 @@ impl Directory {
                 l.holding = None;
             }
             let keep = l.pinned
+                || !l.presence.is_empty()
                 || current == Some(*id)
                 || l.seen.is_some()
                 || l.holding.is_some()
@@ -469,26 +469,33 @@ mod tests {
         assert!(dir.observe(topic, room.clone(), first, 10, 11));
         assert!(!dir.observe(topic, room.clone(), first, 10, 12));
         assert!(!dir.observe(topic, room.clone(), first, 9, 13));
-        for now in [14, 15] {
+        assert_eq!(dir.next_presence_change(), Some(100));
+        assert!(!dir.observe(topic, room.clone(), first, 20, 20));
+        assert_eq!(dir.next_presence_change(), Some(110));
+        assert!(dir.observe(topic, room.clone(), second, 21, 21));
+        for now in [28, 29] {
             assert!(!dir.observe(topic, room.clone(), holder, 30, now));
         }
-        assert_eq!(counts(&dir, None, 15), [1, 0]);
-        assert_eq!(dir.next_presence_expiry(), Some(100));
-        assert!(!dir.observe(topic, room.clone(), first, 20, 20));
-        assert_eq!(dir.next_presence_expiry(), Some(110));
-        assert!(dir.observe(topic, room.clone(), second, 21, 21));
-        assert_eq!(counts(&dir, None, 109), [2, 0]);
-        assert_eq!(counts(&dir, Some(topic), 109), [3, 0]);
-        assert_eq!(counts(&dir, Some(other_topic), 109), [2, 1]);
-        assert_eq!(counts(&dir, None, 109), [2, 0]);
+        assert_eq!(counts(&dir, None, 29), [2, 0]);
+        assert_eq!(dir.next_presence_change(), Some(30));
+        assert_eq!(counts(&dir, None, 30), [3, 0]);
+        assert!(dir.advance_presence(30));
+        assert_eq!(dir.next_presence_change(), Some(110));
+        assert_eq!(counts(&dir, Some(topic), 109), [4, 0]);
+        assert_eq!(counts(&dir, Some(other_topic), 109), [3, 1]);
+        assert_eq!(counts(&dir, None, 109), [3, 0]);
 
         // Snapshots reject expired notices even if the timer has not run yet.
-        assert_eq!(counts(&dir, None, 110), [1, 0]);
-        assert!(dir.expire_presence(110));
-        assert_eq!(dir.next_presence_expiry(), Some(111));
-        assert_eq!(counts(&dir, None, 111), [0, 0]);
-        assert!(dir.expire_presence(111));
-        assert_eq!(dir.next_presence_expiry(), None);
+        assert_eq!(counts(&dir, None, 110), [2, 0]);
+        assert!(dir.advance_presence(110));
+        assert_eq!(dir.next_presence_change(), Some(111));
+        assert_eq!(counts(&dir, None, 111), [1, 0]);
+        assert!(dir.advance_presence(111));
+        assert_eq!(dir.next_presence_change(), Some(120));
+        assert_eq!(counts(&dir, None, 119), [1, 0]);
+        assert!(dir.advance_presence(120));
+        assert_eq!(counts(&dir, None, 120), [0, 0]);
+        assert_eq!(dir.next_presence_change(), None);
     }
 
     #[test]

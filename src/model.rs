@@ -1426,7 +1426,10 @@ impl Model {
     }
 
     pub fn tick(&mut self) -> Result<Vec<Cmd>> {
-        let time = now();
+        self.tick_at(now())
+    }
+
+    fn tick_at(&mut self, time: i64) -> Result<Vec<Cmd>> {
         expire(&self.durable, time, self.history)?;
         policy::expire(&self.durable, time)?;
         policy::expire(&self.volatile, time)?;
@@ -1449,8 +1452,9 @@ impl Model {
             .execute("DELETE FROM records WHERE stamp<=?1", [time - WEEK])?;
         self.holdings.retain(|_, seen| *seen > time - PRESENCE);
         self.listings.retain(|id, l| {
-            l.presence.expire((time / 1000) as u64);
+            l.presence.advance((time / 1000) as u64);
             l.pinned
+                || !l.presence.is_empty()
                 || current == Some(id)
                 || l.seen.is_some_and(|s| s > time - PRESENCE)
                 || self.holdings.contains_key(id)

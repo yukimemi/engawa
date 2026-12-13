@@ -414,21 +414,24 @@ fn room_counts_follow_signed_live_notices_and_the_open_room() -> Result<()> {
     for (signer, stamp, received) in [
         (first, 100, 111_000),
         (first, 99, 112_000),
-        (holder, 130, 113_000),
-        (holder, 130, 114_000),
+        (holder, 116, 114_000),
         (second, 105, 115_000),
+        (holder, 116, 115_000),
     ] {
         model.receive_notice(room.clone(), stamp, received, Some(signer))?;
     }
-    assert_eq!(counts(&model, 189_999)?, [2, 0]);
+    assert_eq!(counts(&model, 115_999)?, [2, 0]);
+    assert_eq!(counts(&model, 116_000)?, [3, 0]);
     model.action("join", json!({"id":room.id}))?;
-    assert_eq!(counts(&model, 189_999)?, [3, 0]);
+    assert_eq!(counts(&model, 189_999)?, [4, 0]);
     model.action("join", json!({"id":other.id}))?;
-    assert_eq!(counts(&model, 189_999)?, [2, 1]);
+    assert_eq!(counts(&model, 189_999)?, [3, 1]);
     model.action("leave", Value::Null)?;
-    assert_eq!(counts(&model, 189_999)?, [2, 0]);
-    assert_eq!(counts(&model, 190_000)?, [1, 0]);
-    assert_eq!(counts(&model, 195_000)?, [0, 0]);
+    assert_eq!(counts(&model, 189_999)?, [3, 0]);
+    assert_eq!(counts(&model, 190_000)?, [2, 0]);
+    assert_eq!(counts(&model, 195_000)?, [1, 0]);
+    assert_eq!(counts(&model, 205_999)?, [1, 0]);
+    assert_eq!(counts(&model, 206_000)?, [0, 0]);
     Ok(())
 }
 
@@ -1015,8 +1018,7 @@ fn private_legacy_default_advert_is_temporary_and_signed_namesake_is_independent
     assert!(!model.listings[&legacy.id].pinned);
 
     // Once presence expires, it disappears without persisting.
-    model.listings.get_mut(&legacy.id).unwrap().seen = Some(now() - PRESENCE - 1000);
-    model.tick()?;
+    model.tick_at(seconds as i64 * 1000 + PRESENCE)?;
     assert_eq!(model.state()?["rooms"], json!([]));
 
     // Reopening also remains empty because the advert never wrote to disk.
@@ -1761,10 +1763,7 @@ fn empty_background_rooms_are_not_holders_and_expire() -> Result<()> {
             .iter()
             .any(|(room, held)| room.id == retained.id && *held)
     );
-    for listing in model.listings.values_mut() {
-        listing.seen = Some(time - PRESENCE - 1);
-    }
-    model.tick()?;
+    model.tick_at(time + PRESENCE)?;
     assert!(!model.listings.contains_key(&empty.id));
     assert!(!model.background.contains_key(&empty.id));
     assert!(model.listings.contains_key(&retained.id));

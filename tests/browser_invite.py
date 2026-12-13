@@ -342,6 +342,8 @@ def check_device_counts(host, guest, lobby_url):
     create_room(host, first, history=True)
     expect(count(host, first)).to_have_text('履歴あり · 接続確認：1端末')
     expect(host.locator('#directory-hint')).to_contain_text('P2Pで観測')
+    # The guest's Live announcements reach the desktop ahead of their signed time.
+    guest.add_init_script('const now = Date.now.bind(Date); Date.now = () => now() + 2000;')
     guest.goto(lobby_url)
     guest.locator('#language').select_option('en')
     guest.locator('#join').click()
