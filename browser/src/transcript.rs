@@ -189,6 +189,8 @@ pub struct Transcript {
     history: History,
     pub revision: u64,
     pub moderation: RoomRules,
+    pub profiles: crate::profile::Profiles,
+    pub profile_revision: u64,
     pub budget: Option<SharedBudget>,
     clock: i64,
     entries: BTreeMap<String, Entry>,
@@ -209,6 +211,8 @@ impl Transcript {
             history: History::default(),
             revision: 0,
             moderation: RoomRules::default(),
+            profiles: crate::profile::Profiles::default(),
+            profile_revision: 0,
             budget: None,
             clock: since,
             entries: BTreeMap::new(),
@@ -252,6 +256,53 @@ impl Transcript {
 
     pub fn room(&self) -> &Room {
         &self.room
+    }
+
+    pub fn author(&self) -> &str {
+        &self.author
+    }
+
+    pub fn apply_profile(&mut self, update: crate::profile::Update) -> bool {
+        self.profiles.apply(&self.room.id, update)
+    }
+
+    pub fn avatars(&self) -> BTreeMap<&str, &str> {
+        let authors: BTreeSet<_> = self
+            .posts
+            .iter()
+            .filter_map(|(_, id)| {
+                self.visible_message(id)
+                    .map(|(entry, _)| entry.record().author.as_str())
+            })
+            .collect();
+        self.profiles.view(|author| authors.contains(author))
+    }
+
+    pub fn profile_update(&self, revision: u64, image: Option<String>) -> crate::profile::Update {
+        crate::profile::Update::new(&self.key, &self.room.id, revision, image)
+    }
+
+    pub async fn refresh_profiles(&mut self, scope: &str) -> Result<bool> {
+        if !self.retained() {
+            return Ok(false);
+        }
+        let (revision, patch) =
+            crate::storage::profiles(scope, &self.room.id, self.profile_revision).await?;
+        let Some(patch) = patch else {
+            return Ok(false);
+        };
+        for update in serde_json::from_str::<Vec<crate::profile::Update>>(&patch)? {
+            if self
+                .profiles
+                .get(&update.author)
+                .is_none_or(|old| old.signature != update.signature)
+                && update.verified(&self.room.id)
+            {
+                self.profiles.apply(&self.room.id, update);
+            }
+        }
+        self.profile_revision = revision;
+        Ok(true)
     }
 
     pub async fn refresh_rules(&mut self, scope: &str) -> Result<bool> {
@@ -571,8 +622,28 @@ impl Transcript {
                     .then(|| Packet::Offer(page).encode())
                     .transpose()
             }
+            Packet::Profile(update) => {
+                if self.moderation.rules.is_blocked(&update.author) {
+                    return Ok(None);
+                }
+                self.profiles
+                    .get(&update.author)
+                    .map(|current| Packet::Profile(current.clone()).encode())
+                    .transpose()
+            }
+            Packet::ProfileOffer(items) => self.refresh_profile_page(items, Packet::ProfileOffer),
+            Packet::ProfileNeed(items) => self.refresh_profile_page(items, Packet::ProfileNeed),
             _ => Ok(Some(wire)),
         }
+    }
+
+    fn refresh_profile_page(
+        &self,
+        mut page: Vec<crate::profile::Entry>,
+        wrap: impl FnOnce(Vec<crate::profile::Entry>) -> Packet,
+    ) -> Result<Option<Vec<u8>>> {
+        page.retain(|(author, _, _)| !self.moderation.rules.is_blocked(author));
+        (!page.is_empty()).then(|| wrap(page).encode()).transpose()
     }
 
     pub fn current_wire(&self, id: &str, now: i64) -> Result<Option<Vec<u8>>> {

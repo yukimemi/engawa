@@ -41,6 +41,7 @@ use crate::{
     management::Registry,
     notify, now,
     preferences::{Changes, Preferences, RoomView, blocked_message},
+    profile::{self, Update},
     protocol::{FRAME, MAX_ROOM_FRAME, Packet, Record, Room, UploadImage},
     public_lobby,
     scope::Scope,
@@ -86,15 +87,18 @@ struct Joined {
     transcript: Transcript,
     snapshot_stale: bool,
     last_hello: time::Instant,
+    last_profile_offer: Option<time::Instant>,
 }
 
 impl Joined {
     async fn reload(&mut self) -> Result<()> {
         let room = self.transcript.room().clone();
         let stored = storage::load(&room.id, now()).await?;
-        let rules = std::mem::take(&mut self.transcript.moderation);
-        self.transcript = Transcript::restore(room, now(), stored);
-        self.transcript.moderation = rules;
+        let mut next = Transcript::restore(room, now(), stored);
+        next.moderation = std::mem::take(&mut self.transcript.moderation);
+        next.profiles = std::mem::take(&mut self.transcript.profiles);
+        next.profile_revision = self.transcript.profile_revision;
+        self.transcript = next;
         Ok(())
     }
 
@@ -103,7 +107,8 @@ impl Joined {
         loop {
             let (revision, rules_changed) = self.transcript.sync_state(&self.scope).await?;
             if revision == self.transcript.revision {
-                return Ok(changed || rules_changed);
+                let profiles_changed = self.transcript.refresh_profiles(&self.scope).await?;
+                return Ok(changed || rules_changed || profiles_changed);
             }
             self.reload().await?;
             changed = true;
@@ -174,6 +179,154 @@ impl Joined {
         Ok(result)
     }
 
+    async fn receive_profile(&mut self, update: Update) -> Result<bool> {
+        if !update.verified(&self.transcript.room().id) {
+            return Ok(false);
+        }
+        let refreshed = self.refresh_if_stale().await?;
+        let t = &mut self.transcript;
+        if t.moderation.rules.is_blocked(&update.author) {
+            return Ok(refreshed);
+        }
+        if !t.retained() {
+            if t.profiles.get(&update.author).is_none()
+                && t.profiles.get(t.author()).is_none()
+                && t.profiles.len() >= profile::MAX_PROFILES - 1
+            {
+                return Ok(refreshed);
+            }
+            return Ok(t.apply_profile(update) || refreshed);
+        }
+        let mut changed = refreshed;
+        loop {
+            let previous = t.profiles.get(&update.author);
+            if previous.is_some_and(|old| old.rank(&t.room().id) >= update.rank(&t.room().id)) {
+                return Ok(changed);
+            }
+            let revision = storage::merge_profile(
+                &self.scope,
+                &t.room().id,
+                t.author(),
+                previous.map_or("", |old| &old.signature),
+                &update,
+                false,
+                false,
+            )
+            .await?;
+            if revision < 0 {
+                return Ok(changed);
+            }
+            if revision == 0 {
+                ensure!(
+                    t.refresh_profiles(&self.scope).await?,
+                    "Profile could not be reloaded"
+                );
+                changed = true;
+                continue;
+            }
+            Self::apply_saved_profile(t, &self.scope, update, revision as u64).await?;
+            return Ok(true);
+        }
+    }
+
+    async fn apply_saved_profile(
+        t: &mut Transcript,
+        scope: &str,
+        update: Update,
+        revision: u64,
+    ) -> Result<()> {
+        if revision == t.profile_revision + 1 {
+            t.apply_profile(update);
+            t.profile_revision = revision;
+        } else {
+            t.refresh_profiles(scope).await?;
+        }
+        Ok(())
+    }
+
+    // None applies the already saved preference; Some is an explicit edit.
+    async fn set_avatar(&mut self, choice: Option<Option<String>>) -> Result<Option<Vec<u8>>> {
+        self.refresh_if_stale().await?;
+        let t = &mut self.transcript;
+        if t.moderation.rules.is_blocked(t.author()) {
+            ensure!(choice.is_none(), storage::Rejection::Blocked.message());
+            return Ok(None);
+        }
+        loop {
+            let image = match &choice {
+                Some(image) => image.clone(),
+                None => storage::avatar_choice().await?,
+            };
+            let previous = t.profiles.get(t.author());
+            if choice.is_none() && previous.and_then(|old| old.image.as_ref()) == image.as_ref() {
+                return Ok(None);
+            }
+            let revision = previous
+                .map_or(0, |old| old.revision)
+                .checked_add(1)
+                .context(tr(
+                    "The avatar revision limit has been reached",
+                    "アバターの更新上限に達しました",
+                ))?;
+            let update = t.profile_update(revision, image);
+            let wire = Packet::Profile(update.clone()).encode()?;
+            if !t.retained() {
+                if choice.is_some() {
+                    storage::save_avatar(
+                        &self.scope,
+                        &t.room().id,
+                        t.author(),
+                        update.image.clone(),
+                    )
+                    .await?;
+                }
+                t.apply_profile(update);
+                return Ok(Some(wire));
+            }
+
+            let revision = storage::merge_profile(
+                &self.scope,
+                &t.room().id,
+                t.author(),
+                previous.map_or("", |old| &old.signature),
+                &update,
+                true,
+                choice.is_some(),
+            )
+            .await?;
+            if revision == 0 {
+                ensure!(
+                    t.refresh_profiles(&self.scope).await?,
+                    "Profile could not be reloaded"
+                );
+                continue;
+            }
+            if revision == -3 {
+                continue;
+            }
+            if revision == -2 {
+                return Ok(None);
+            }
+            ensure!(
+                revision > 0,
+                tr(
+                    "The room avatar limit has been reached",
+                    "部屋のアバター保存上限に達しました"
+                )
+            );
+            Self::apply_saved_profile(t, &self.scope, update, revision as u64).await?;
+            return Ok(Some(wire));
+        }
+    }
+
+    fn profile_offer(&mut self) -> Result<Vec<Vec<u8>>> {
+        self.last_profile_offer = Some(time::Instant::now());
+        let t = &self.transcript;
+        t.profiles.offer(&t.room().id, |author| {
+            !t.moderation.rules.is_blocked(author)
+        })
+    }
+
     async fn broadcast(
         &self,
         bytes: Vec<u8>,
@@ -227,8 +380,9 @@ impl Joined {
         sequence: &mut u64,
         prefs: &Preferences,
     ) -> Result<()> {
-        if self.transcript.retained() && self.refresh_if_stale().await.is_ok() {
-            let pages = self.transcript.inventory(now())?;
+        if self.refresh_if_stale().await.is_ok() {
+            let mut pages = self.transcript.inventory(now())?;
+            pages.extend(self.profile_offer()?);
             self.broadcast_pages(pages, scope, key, sequence, prefs)
                 .await?;
             self.broadcast(Packet::Hello.encode()?, scope, key, sequence, prefs)
@@ -746,6 +900,8 @@ impl Session {
             messages: Messages<'a>,
             moderation: Option<&'a crate::moderation::Rules>,
             archive: Option<crate::history::History>,
+            avatar: Option<String>,
+            avatars: BTreeMap<&'a str, &'a str>,
         }
         if let Some(r) = &mut self.room {
             r.snapshot_stale = r.refresh_if_stale().await.is_err();
@@ -850,6 +1006,14 @@ impl Session {
                     .map(|r| &r.transcript),
             ),
             moderation: room.map(|r| &r.transcript.moderation.rules),
+            avatar: if room.is_some() {
+                storage::avatar_choice().await.unwrap_or_default()
+            } else {
+                None
+            },
+            avatars: room
+                .filter(|r| !r.snapshot_stale)
+                .map_or_else(BTreeMap::new, |r| r.transcript.avatars()),
             archive: room
                 .filter(|r| r.transcript.retained())
                 .map(|r| r.transcript.history()),
@@ -958,6 +1122,8 @@ impl Session {
             joined.transcript.update_room(&room);
             self.room = Some(joined);
             self.notice = None;
+            let _ = self.sync_avatar(None).await;
+            self.hello().await?;
             self.announce().await?;
             return Ok(true);
         }
@@ -986,8 +1152,10 @@ impl Session {
             scope,
             snapshot_stale: false,
             last_hello: time::Instant::now(),
+            last_profile_offer: None,
         });
         self.notice = None;
+        let _ = self.sync_avatar(None).await;
         self.announce().await?;
         Ok(true)
     }
@@ -1093,6 +1261,22 @@ impl Session {
             &self.prefs,
         )
         .await
+    }
+
+    async fn sync_avatar(&mut self, choice: Option<Option<String>>) -> Result<bool> {
+        let room = self
+            .room
+            .as_mut()
+            .with_context(|| tr("Join a room first", "入室していません"))?;
+        let wire = room.set_avatar(choice).await?;
+        if let Some(wire) = wire {
+            if room.sub.rx.is_joined() {
+                // Already saved. The next inventory retries delivery after disconnection.
+                let _ = self.broadcast(wire).await;
+            }
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     async fn hello(&mut self) -> Result<()> {
@@ -1203,6 +1387,7 @@ impl Session {
             transcript: Transcript::restore(room, now(), stored),
             snapshot_stale: false,
             last_hello: time::Instant::now(),
+            last_profile_offer: None,
         };
         joined.refresh_if_stale().await?;
         self.remember_history(&joined).await?;
@@ -1535,6 +1720,11 @@ impl Session {
                     return Ok(true);
                 }
                 return Ok(false);
+            }
+            Action::Avatar(image) => {
+                self.sync_active().await?;
+                self.sync_avatar(Some(image)).await?;
+                return Ok(true);
             }
             Action::Send {
                 text,
@@ -1920,8 +2110,15 @@ impl Session {
                 let Some(packet) = open_room_packet(&self.scope, r.sub.topic, &msg.content) else {
                     return Ok((false, true));
                 };
-                let reloaded = if r.transcript.retained()
-                    && matches!(packet, Packet::Hello | Packet::Need(_) | Packet::Offer(_))
+                let packet = match packet {
+                    Packet::Profile(update) => return Ok((r.receive_profile(update).await?, true)),
+                    other => other,
+                };
+                let reloaded = if matches!(
+                    packet,
+                    Packet::Hello | Packet::ProfileOffer(_) | Packet::ProfileNeed(_)
+                ) || (r.transcript.retained()
+                    && matches!(packet, Packet::Need(_) | Packet::Offer(_)))
                 {
                     match r.refresh_if_stale().await {
                         Ok(refreshed) => refreshed,
@@ -1932,7 +2129,34 @@ impl Session {
                 };
                 let t = now();
                 let changed = r.transcript.expire(t) || reloaded;
-                match r.transcript.receive(packet, t)? {
+                let allowed = |author: &str| !r.transcript.moderation.rules.is_blocked(author);
+                let incoming = match packet {
+                    Packet::ProfileOffer(items) => Incoming::Replies(r.transcript.profiles.need(
+                        &r.transcript.room().id,
+                        items,
+                        allowed,
+                    )?),
+                    Packet::ProfileNeed(items) => Incoming::Replies(r.transcript.profiles.serve(
+                        &r.transcript.room().id,
+                        items,
+                        allowed,
+                    )?),
+                    Packet::Hello => {
+                        let Incoming::Replies(mut replies) =
+                            r.transcript.receive(Packet::Hello, t)?
+                        else {
+                            unreachable!("hello produces replies only")
+                        };
+                        if r.last_profile_offer
+                            .is_none_or(|last| last.elapsed() >= Duration::from_secs(2))
+                        {
+                            replies.extend(r.profile_offer()?);
+                        }
+                        Incoming::Replies(replies)
+                    }
+                    other => r.transcript.receive(other, t)?,
+                };
+                match incoming {
                     Incoming::Verified(record) if r.transcript.retained() => {
                         match r.commit(record, t, false, None, None).await {
                             Ok((visible, _)) => Ok((visible || changed, true)),
@@ -2044,6 +2268,10 @@ impl Session {
             {
                 self.hello().await?;
             }
+        }
+        if self.room.is_some() {
+            // Another tab may have changed the preference while this room was open.
+            changed |= self.sync_avatar(None).await.unwrap_or(false);
         }
         self.refresh_background(force_hello).await;
         if self.room.as_ref().is_some_and(|r| r.transcript.retained())

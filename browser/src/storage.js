@@ -9,7 +9,7 @@ function storageFailure(code) {
 function connect() {
   if (connection) return connection;
   const opening = new Promise((resolve, reject) => {
-    const request = indexedDB.open('engawa-guest-history', 4);
+    const request = indexedDB.open('engawa-guest-history', 5);
     let blocked = false;
     request.onblocked = () => {
       blocked = true;
@@ -30,6 +30,7 @@ function connect() {
         records.createIndex('rank', ['room', 'dead', 'stamp', 'id']);
       }
       if (event.oldVersion < 2) db.createObjectStore('budget').createIndex('through', 'through');
+      if (event.oldVersion < 5) db.createObjectStore('profiles');
       for (const [version, name] of [[3, 'blobs'], [4, 'thumbnails']]) {
         if (event.oldVersion >= version) continue;
         const blobs = db.createObjectStore(name, {keyPath: ['room', 'id']});
@@ -238,6 +239,82 @@ export async function changeRoomPref(scope, json, action, alias, capacity) {
 }
 
 const ruleKey = (scope, room) => ['moderation', scope, room];
+
+const avatarKey = ['avatar'];
+const profileClock = room => ['profile-clock', room];
+
+export function getAvatar() {
+  return transaction(['keys'], (tx, on, finish) => {
+    on(tx.objectStore('keys').get(avatarKey), value => finish(value ?? null));
+  }, 'readonly');
+}
+
+export function putAvatar(scope, room, author, image) {
+  return transaction(['keys'], (tx, on) => {
+    const keys = tx.objectStore('keys');
+    guardRoom(keys, on, scope, room);
+    on(keys.get(ruleKey(scope, room)), rules => {
+      if (rules?.rules.blocked.includes(author)) throw storageFailure('AvatarBlocked');
+      keys.put(image ?? null, avatarKey);
+    });
+  });
+}
+
+export function readProfiles(scope, room, since) {
+  return transaction(['keys', 'profiles'], (tx, on, finish) => {
+    const keys = tx.objectStore('keys');
+    guardRoom(keys, on, scope, room);
+    on(keys.get(profileClock(room)), clock => {
+      const revision = clock ?? 0;
+      if (revision === since) return finish({revision});
+      // Keep the raw JSON: JavaScript numbers cannot round-trip a signed u64 revision.
+      on(tx.objectStore('profiles').getAll(prefix([room])), rows => {
+        finish({revision, patch: `[${rows.map(row => row.wire).join(',')}]`});
+      });
+    });
+  }, 'readonly');
+}
+
+export function putProfile(scope, room, author, expected, wire, capacity, own, saveChoice) {
+  const update = JSON.parse(wire);
+  return transaction(['keys', 'profiles'], (tx, on, finish) => {
+    const keys = tx.objectStore('keys'), profiles = tx.objectStore('profiles');
+    guardRoom(keys, on, scope, room);
+    const key = [room, update.author];
+    on(keys.get(ruleKey(scope, room)), rules => {
+      if (rules?.rules.blocked.includes(update.author)) {
+        if (saveChoice) throw storageFailure('AvatarBlocked');
+        return finish(-2);
+      }
+      const save = () => on(keys.get(profileClock(room)), clock => {
+        const revision = (clock ?? 0) + 1;
+        if (!Number.isSafeInteger(revision)) throw storageFailure('ManagementClock');
+        if (saveChoice) keys.put(update.image, avatarKey);
+        profiles.put({signature: update.signature, wire}, key);
+        keys.put(revision, profileClock(room));
+        finish(revision);
+      });
+      const compare = () => on(profiles.get(key), old => {
+        if ((old?.signature ?? '') !== expected) return finish(0);
+        if (old) return save();
+        on(profiles.count(prefix([room])), count => {
+          if (count >= capacity) return finish(-1);
+          if (update.author === author) return save();
+          on(profiles.getKey([room, author]), local => {
+            if (local === undefined && count === capacity - 1) return finish(-1);
+            save();
+          });
+        });
+      });
+      if (own && !saveChoice) {
+        on(keys.get(avatarKey), choice => {
+          if ((choice ?? null) !== update.image) return finish(-3);
+          compare();
+        });
+      } else compare();
+    });
+  });
+}
 
 export function roomState(scope, room, since, history) {
   return transaction(['keys'], (tx, on, finish) => {

@@ -318,6 +318,7 @@ function closeSettings(restore = true) {
   if (prefs.open) prefs.close();
   if (manage.open) closeManage(false);
   $('identity-settings').open = false;
+  cancelAvatarRead();
   resetPortableTrip();
   settings.close();
   $('open-settings').setAttribute('aria-expanded', 'false');
@@ -731,6 +732,7 @@ function controls() {
   label($('settings-room-name'), roomLabel);
   label($('room-policy'), room ? policy(room.history, s?.archive) : '');
   $('room-management').hidden = !inRoom || !s.guest || s.recovering || !s.canManage;
+  avatarControls(inRoom);
   if (manage.open) {
     if (inRoom && !s.recovering && s.canManage && room.id === manageId) label($('manage-room-name'), roomLabel);
     else closeManage();
@@ -1307,7 +1309,20 @@ function clearRich() {
 }
 function resetRichRoom() {
   roomEpoch++; visibleMessages.clear(); visibleSenders.clear(); clearRich();
+  cancelAvatarRead();
+  label($('avatar-notice'), '');
+  showAvatar($('avatar-preview'), null);
+  for (const avatar of postAvatarUrls.values()) if (avatar) URL.revokeObjectURL(avatar);
+  postAvatarUrls.clear();
   for (const node of messages.children) releaseMedia(node);
+}
+function uploadMime(file) {
+  const mime = imageMime(file);
+  return imageTypes.has(mime) && file.size && file.size <= maxImageBytes ? mime : null;
+}
+function uploadPayload(reader, mime) {
+  return typeof reader.result === 'string'
+    ? {mime, data: reader.result.slice(reader.result.indexOf(',') + 1)} : null;
 }
 $('clear-rich').onclick = () => { clearRich(); controls(); };
 $('pick-image').onclick = () => $('image-file').click();
@@ -1316,8 +1331,8 @@ $('image-file').onchange = () => {
   $('image-file').value = '';
   imageReader?.abort(); imageReader = null;
   if (!file) { renderRichDraft(); controls(); return; }
-  const mime = imageMime(file);
-  if (!imageTypes.has(mime) || !file.size || file.size > maxImageBytes) {
+  const mime = uploadMime(file);
+  if (!mime) {
     error(msg('imageLimit')); renderRichDraft(); controls(); return;
   }
   const reader = imageReader = new FileReader();
@@ -1325,8 +1340,9 @@ $('image-file').onchange = () => {
   reader.onloadend = () => {
     if (selection !== imageSelection) return;
     imageReader = null;
-    if (typeof reader.result === 'string') {
-      rich = {...rich, image: {mime, data: reader.result.slice(reader.result.indexOf(',') + 1)}};
+    const image = uploadPayload(reader, mime);
+    if (image) {
+      rich = {...rich, image};
       error();
     } else error(msg('imageReadError'));
     renderRichDraft(); controls();
@@ -1362,7 +1378,7 @@ function releaseMedia(node) {
   thumbnailObserver.unobserve(node); thumbnailQueue.delete(node);
   releaseImage(node); releaseThumbnail(node);
 }
-function imageObjectUrl(payload, maxBytes, types) {
+function imageBytes(payload, maxBytes, types) {
   if (!types.has(payload.mime) || typeof payload.data !== 'string' || payload.data.length > Math.ceil(maxBytes / 3) * 4) throw new Error();
   let bytes;
   if (Uint8Array.fromBase64) bytes = Uint8Array.fromBase64(payload.data);
@@ -1372,9 +1388,112 @@ function imageObjectUrl(payload, maxBytes, types) {
     for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
   }
   if (!bytes.length || bytes.length > maxBytes) throw new Error();
-  return URL.createObjectURL(new Blob([bytes], {type: payload.mime}));
+  return bytes;
 }
-const thumbnailTypes = new Set(['image/jpeg']);
+function imageObjectUrl(payload, maxBytes, types) {
+  return URL.createObjectURL(new Blob([imageBytes(payload, maxBytes, types)], {type: payload.mime}));
+}
+const jpegTypes = new Set(['image/jpeg']);
+const maxAvatarBytes = 2304;
+const maxAvatarBase64 = Math.ceil(maxAvatarBytes / 3) * 4;
+const avatarSide = 64;
+const avatarAuthorKey = /^[a-f0-9]{64}$/;
+const postAvatarUrls = new Map();
+let avatarReader, previewData, previewUrl;
+
+function avatarUrl(data) {
+  if (typeof data !== 'string' || !data) return null;
+  const mime = 'image/jpeg';
+  try {
+    const bytes = imageBytes({mime, data}, maxAvatarBytes, jpegTypes);
+    if (bytes[0] !== 0xff || bytes[1] !== 0xd8 || bytes[2] !== 0xff ||
+        bytes.at(-2) !== 0xff || bytes.at(-1) !== 0xd9) return null;
+    return URL.createObjectURL(new Blob([bytes], {type: mime}));
+  } catch { return null; }
+}
+function showAvatar(image, url) {
+  if (image.getAttribute('src') === url) return;
+  image.hidden = true;
+  if (!url) { image.removeAttribute('src'); return; }
+  image.src = url;
+}
+function configureAvatar(image) {
+  image.onload = () => {
+    image.hidden = image.naturalWidth !== avatarSide || image.naturalHeight !== avatarSide;
+  };
+  image.onerror = () => { image.hidden = true; };
+  return image;
+}
+configureAvatar($('avatar-preview'));
+
+function avatarControls(inRoom) {
+  const s = session, data = inRoom && typeof s.avatarChoice === 'string' ? s.avatarChoice : null;
+  if (data !== previewData) {
+    if (previewUrl) URL.revokeObjectURL(previewUrl);
+    previewData = data;
+    previewUrl = avatarUrl(data);
+  }
+  const enabled = inRoom && canEditAvatar(s) && !avatarReader;
+  const pick = $('pick-avatar'), remove = $('remove-avatar');
+  $('avatar-settings').hidden = !inRoom;
+  showAvatar($('avatar-preview'), previewUrl);
+  label(pick, msg(data ? 'replaceAvatar' : 'uploadAvatar'));
+  pick.setAttribute('aria-disabled', String(!enabled));
+  remove.setAttribute('aria-disabled', String(!enabled));
+  if (!data && document.activeElement === remove) pick.focus({preventScroll: true});
+  remove.hidden = !data;
+}
+function canEditAvatar(s) {
+  return !!s?.guest && !!s.currentRoom && !s.recovering && !s.busy && (!nativeMode || s.ready);
+}
+function cancelAvatarRead() {
+  const reader = avatarReader;
+  if (!reader) return;
+  avatarReader = null;
+  reader.abort();
+  label($('avatar-notice'), '');
+}
+async function changeAvatar(image) {
+  const s = session;
+  if (!canEditAvatar(s)) { label($('avatar-notice'), msg(image ? 'avatarFailed' : 'avatarRemoveFailed')); return; }
+  const room = s.currentRoom.id, controller = s.controller;
+  const current = () => session === s && s.controller === controller && s.currentRoom?.id === room;
+  label($('avatar-notice'), msg('savingAvatar'));
+  await mutate(s => s.avatar(image),
+    () => { if (current()) label($('avatar-notice'), msg(image ? 'avatarSaved' : 'avatarRemoved')); },
+    {needsConnection: false, onFailure: () => {
+      if (current()) label($('avatar-notice'), msg(image ? 'avatarFailed' : 'avatarRemoveFailed'));
+    }});
+}
+$('pick-avatar').onclick = () => {
+  if (canEditAvatar(session) && !avatarReader) $('avatar-file').click();
+};
+$('remove-avatar').onclick = () => {
+  if (canEditAvatar(session) && !avatarReader) changeAvatar(null);
+};
+$('avatar-file').onchange = () => {
+  const input = $('avatar-file'), file = input.files[0], s = session;
+  input.value = '';
+  if (!file || !settings.open || !canEditAvatar(s)) return;
+  const mime = uploadMime(file);
+  if (!mime) { label($('avatar-notice'), msg('imageLimit')); return; }
+  cancelAvatarRead();
+  const room = s.currentRoom.id, controller = s.controller;
+  const reader = avatarReader = new FileReader();
+  label($('avatar-notice'), msg('readingImage'));
+  controls();
+  reader.onloadend = () => {
+    if (avatarReader !== reader) return;
+    avatarReader = null;
+    const image = uploadPayload(reader, mime);
+    if (session === s && s.controller === controller && s.currentRoom?.id === room) {
+      if (image) changeAvatar(image);
+      else label($('avatar-notice'), msg('imageReadError'));
+    } else label($('avatar-notice'), '');
+    controls();
+  };
+  reader.readAsDataURL(file);
+};
 const thumbnailObserver = new IntersectionObserver(entries => {
   for (const entry of entries) {
     if (entry.isIntersecting && mediaRow(entry.target) && !entry.target.thumbnailAttempted) thumbnailQueue.add(entry.target);
@@ -1404,7 +1523,7 @@ async function fetchThumbnail(node, owner, guest) {
   try {
     const payload = JSON.parse(await guest.thumbnail(node.dataset.id));
     if (owner !== session || guest !== owner.guest || epoch !== roomEpoch || network !== mediaEpoch || (!nativeMode && !navigator.onLine) || !mediaRow(node)) return;
-    node.thumbnailUrl = imageObjectUrl(payload, maxThumbnailBytes, thumbnailTypes);
+    node.thumbnailUrl = imageObjectUrl(payload, maxThumbnailBytes, jpegTypes);
     image.src = node.thumbnailUrl; image.hidden = !!node.imageUrl;
     status.hidden = true;
     if (following) messages.scrollTop = messages.scrollHeight;
@@ -1482,12 +1601,14 @@ function appendRichControls(node, m) {
   node.insertBefore(actions, node.querySelector('.message-text'));
   node.append(refs, mentioned, imageButton, image, imageStatus, thumbnailStatus);
 }
-function renderMessages(records) {
+function renderMessages(records, avatars) {
   const list = $('messages');
   const atEnd = list.scrollHeight - list.clientHeight - list.scrollTop < 8;
   visibleMessages = new Map(records.map(m => [m.id, m]));
   visibleSenders = new Map(records.filter(m => m.sender_key).map(m => [m.sender_key, String(postAuthor(m))]));
   const nodes = new Map(Array.from(list.children, node => [node.dataset.id, node]));
+  const avatarMap = avatars && typeof avatars === 'object' && !Array.isArray(avatars) ? avatars : null;
+  const usedAvatars = new Set();
   let next = list.firstElementChild;
   for (const m of records) {
     let node = nodes.get(m.id);
@@ -1501,15 +1622,27 @@ function renderMessages(records) {
       const text = document.createElement('p'); text.className = 'message-text'; text.dir = 'auto';
       const author = document.createElement('small'); author.dir = 'auto';
       const mine = document.createElement('span'); mine.className = 'mine'; label(mine, msg('mine'));
-      node.append(author, mine, b);
+      const avatar = document.createElement('span');
+      avatar.className = 'profile-avatar'; avatar.setAttribute('aria-hidden', 'true');
+      const image = configureAvatar(document.createElement('img'));
+      image.alt = ''; image.hidden = true; avatar.append(image);
+      node.append(avatar, author, mine, b);
       if (!m.mine && m.sender_key) node.append(senderActions(owner, m.sender_key));
       node.append(text);
       appendRichControls(node, m);
     }
     nodes.delete(m.id);
-    label(node.children[0], m.anonymous ? msg('anonymous') : m.author);
-    node.children[1].hidden = !m.mine;
-    node.children[2].hidden = !m.retractable;
+    const key = m.sender_key;
+    const data = avatarMap && typeof key === 'string' && avatarAuthorKey.test(key) && Object.hasOwn(avatarMap, key)
+      ? avatarMap[key] : null;
+    if (typeof data === 'string' && data && data.length <= maxAvatarBase64) {
+      usedAvatars.add(data);
+      if (!postAvatarUrls.has(data)) postAvatarUrls.set(data, avatarUrl(data));
+    }
+    showAvatar(node.children[0].firstChild, usedAvatars.has(data) ? postAvatarUrls.get(data) : null);
+    label(node.children[1], postAuthor(m));
+    node.children[2].hidden = !m.mine;
+    node.children[3].hidden = !m.retractable;
     linkText(node.querySelector('.message-text'), m.text);
     const value = m.rich ?? {}, lines = richContext(value), refs = node.querySelector('.rich-context');
     label(refs, lines.join('\n')); refs.hidden = !lines.length;
@@ -1528,6 +1661,11 @@ function renderMessages(records) {
     next = node.nextElementSibling;
   }
   for (const node of nodes.values()) { releaseMedia(node); node.remove(); }
+  for (const [data, url] of postAvatarUrls) {
+    if (usedAvatars.has(data)) continue;
+    if (url) URL.revokeObjectURL(url);
+    postAvatarUrls.delete(data);
+  }
   renderRichDraft(); renderMentions();
   $('empty').hidden = !!list.children.length;
   if (atEnd) list.scrollTop = list.scrollHeight;
@@ -1754,12 +1892,13 @@ function applySnapshot(s, snapshot) {
   // A flap that fails immediately after joining must still increase retry backoff.
   if (s.lastUpdate - s.lastAttemptAt >= 20_000) s.retryDelay = 0;
   s.currentRoom = active;
+  s.avatarChoice = active ? snapshot.avatar : null;
   if (active) renderRules(s, snapshot.moderation);
   s.canManage = snapshot.canManage;
   s.endpoint = snapshot.endpoint;
   if (Array.isArray(snapshot.rooms)) s.room = snapshot.room;
   label($('status'), snapshot.status);
-  renderMessages(snapshot.messages);
+  renderMessages(snapshot.messages, active ? snapshot.avatars : null);
   controls();
 }
 
@@ -1792,6 +1931,8 @@ async function beginAttempt(s) {
     const guest = await s.start;
     if (session !== s || s.controller !== controller) return;
     s.guest = guest;
+    s.avatar = nativeMode ? image => guest.avatar(image)
+      : image => guest.avatar(image === null ? undefined : JSON.stringify(image));
     const snapshot = s.pendingSnapshot;
     s.pendingSnapshot = null;
     if (snapshot) applySnapshot(s, snapshot);
@@ -1857,7 +1998,7 @@ setInterval(() => {
   } else if (s.restoreRoom) restoreSelection(s);
 }, 5_000);
 
-async function mutate(action, accepted, {needsConnection = true, changesRoomInvite = false} = {}) {
+async function mutate(action, accepted, {needsConnection = true, changesRoomInvite = false, onFailure} = {}) {
   const s = session;
   if (!s?.guest || s.recovering || ((nativeMode || needsConnection) && !s.ready) || s.busy) return false;
   const controller = s.controller;
@@ -1870,7 +2011,8 @@ async function mutate(action, accepted, {needsConnection = true, changesRoomInvi
     if (ok && accepted) accepted(s);
   } catch (e) {
     if (session === s && s.controller === controller) {
-      if (prefs.open) label($('pref-notice'), diagnostic(e));
+      if (onFailure) onFailure(e);
+      else if (prefs.open) label($('pref-notice'), diagnostic(e));
       else if (createDialog.open) label($('create-error'), diagnostic(e));
       else if (manage.open) label($('manage-notice'), diagnostic(e));
       else error(diagnostic(e));

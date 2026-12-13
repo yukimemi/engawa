@@ -7,6 +7,7 @@ mod model;
 mod moderation;
 mod network;
 mod presence;
+mod profile;
 mod protocol;
 mod public_lobby;
 mod rendezvous;
@@ -342,6 +343,11 @@ async fn send(State(api): State<Api>, Json(data): Json<Value>) -> Result<StatusC
     Ok(StatusCode::NO_CONTENT)
 }
 
+async fn avatar(State(api): State<Api>, Json(data): Json<Value>) -> Result<StatusCode, ApiError> {
+    ask(api, "avatar".into(), data).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn image(State(api): State<Api>, Json(data): Json<Value>) -> Result<Json<Value>, ApiError> {
     ask(api, "image".into(), data).await.map(Json)
 }
@@ -550,6 +556,11 @@ async fn worker(
                 } else if op == "thumbnail" {
                     queue_image(model.thumbnail_request(&data), ImageReply::Editor(reply), online && !commands.is_closed(), &fetches, &mut thumbnails);
                     continue;
+                } else if op == "avatar" {
+                    model.action(&op, data).map(|batch| {
+                        if online && !commands.is_closed() { enqueue_background(&mut pending, batch); }
+                        Value::Null
+                    })
                 } else if matches!(op.as_str(), "moderate" | "room-pref") || ((!online || commands.is_closed()) && matches!(op.as_str(), "rename" | "close" | "join" | "leave")) {
                     model.action(&op, data).map(|batch| {
                         if online && !commands.is_closed() { pending.extend(batch); }
@@ -737,6 +748,10 @@ async fn main() -> Result<()> {
         .route(
             "/api/send",
             post(send).layer(DefaultBodyLimit::max(MAX_IMAGE_JSON)),
+        )
+        .route(
+            "/api/avatar",
+            post(avatar).layer(DefaultBodyLimit::max(MAX_IMAGE_JSON)),
         )
         .route_layer(middleware::from_fn_with_state(api.clone(), auth))
         .route("/", get(move || std::future::ready(dashboard.clone())));

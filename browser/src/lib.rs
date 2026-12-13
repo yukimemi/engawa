@@ -12,6 +12,8 @@ mod moderation;
 mod preferences;
 #[path = "../../src/presence.rs"]
 mod presence;
+#[path = "../../src/profile.rs"]
+mod profile;
 #[path = "../../src/protocol.rs"]
 mod protocol;
 #[path = "../../src/public_lobby.rs"]
@@ -252,6 +254,7 @@ enum Action {
         trip: bool,
         rich: protocol::RichInput,
     },
+    Avatar(Option<String>),
     Retract(String),
     Enter(TopicId),
     Create(String, bool),
@@ -387,6 +390,19 @@ impl Guest {
         }
         let rich = serde_json::from_str(rich_json).map_err(js)?;
         self.send_post(text, handle, trip, rich).await
+    }
+
+    pub async fn avatar(&self, upload: Option<String>) -> Result<(), JsError> {
+        let image = upload
+            .map(|json| {
+                if json.len() > protocol::MAX_IMAGE_BYTES.div_ceil(3) * 4 + protocol::FRAME {
+                    return Err(app_error(protocol::Validation::Image.into()));
+                }
+                let upload = serde_json::from_str(&json).map_err(js)?;
+                profile::normalize(&upload).map_err(app_error)
+            })
+            .transpose()?;
+        self.command(Action::Avatar(image)).await
     }
 
     pub async fn image(&self, id: String) -> Result<String, JsError> {

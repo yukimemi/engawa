@@ -597,7 +597,9 @@ fn ephemeral_chat_never_writes_to_profile_or_sends_history() -> Result<()> {
     let original = sent(cmds).pop().unwrap();
     let author = m.joined.as_ref().unwrap().author.clone();
     assert_eq!(m.state()?["messages"][0]["author"], "Anonymous");
-    assert!(m.event(Event::Ready(id.clone()))?.is_empty());
+    // Live rooms reconcile avatars, but must never offer retained chat bodies.
+    let ready = sent(m.event(Event::Ready(id.clone()))?);
+    assert_eq!(ready, [Packet::Hello.encode()?]);
     assert!(
         m.event(Event::Room(id.clone(), Packet::Hello.encode()?))?
             .is_empty()
@@ -1990,5 +1992,6 @@ fn passive_rooms_apply_moderation_closure_and_veranda_scope() -> Result<()> {
     Ok(())
 }
 
+mod avatars;
 mod moderation;
 mod room_preferences;

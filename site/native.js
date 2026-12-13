@@ -52,6 +52,7 @@ function snapshotOf(state) {
   return {
     status, statusDetail: true, connected, ready: true,
     room, currentRoom, rooms, hiddenRooms, messages, moderation,
+    avatars: state.avatars, avatar: state.avatar,
     canManage: !!currentRoom?.owned, archive: state.history,
     veranda, language, identity: state.identity,
     nativeLobbyInvite, nativeRoomInvite, nativeOffline: false,
@@ -190,6 +191,7 @@ export async function startNative(token, update, signal) {
     close_room: id => mutate('close', {id}),
     moderate: (room, action, value) => mutate('moderate', {room, action, value}),
     room_pref: (id, action, value) => mutate('room-pref', {id, action, value}),
+    avatar: image => mutate('avatar', {room: last.currentRoom.id, image}),
     // Native posting identity is configured on the server, not overridden per request.
     send: text => mutate('send', {room: last.room, text}),
     async send_rich(text, _handle, _trip, rich) {

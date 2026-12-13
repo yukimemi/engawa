@@ -45,7 +45,15 @@ fn decode_original(key: &BlobKey, bytes: &[u8]) -> Option<(DynamicImage, Orienta
     if !key.image.matches(bytes) {
         return None;
     }
-    let format = match key.image.mime.as_str() {
+    decode_image(&key.image.mime, bytes, 4096)
+}
+
+pub(crate) fn decode_image(
+    mime: &str,
+    bytes: &[u8],
+    max_side: u32,
+) -> Option<(DynamicImage, Orientation)> {
+    let format = match mime {
         "image/png" => ImageFormat::Png,
         "image/jpeg" => ImageFormat::Jpeg,
         "image/gif" => ImageFormat::Gif,
@@ -54,8 +62,8 @@ fn decode_original(key: &BlobKey, bytes: &[u8]) -> Option<(DynamicImage, Orienta
     };
     let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
     let mut limits = Limits::default();
-    limits.max_image_width = Some(4096);
-    limits.max_image_height = Some(4096);
+    limits.max_image_width = Some(max_side);
+    limits.max_image_height = Some(max_side);
     limits.max_alloc = Some(128 * 1024 * 1024);
     reader.limits(limits.clone());
     let mut decoder = reader.into_decoder().ok()?;
@@ -65,7 +73,7 @@ fn decode_original(key: &BlobKey, bytes: &[u8]) -> Option<(DynamicImage, Orienta
     Some((DynamicImage::from_decoder(decoder).ok()?, orientation))
 }
 
-fn rgb(image: DynamicImage) -> RgbImage {
+pub(crate) fn rgb(image: DynamicImage) -> RgbImage {
     if !image.color().has_alpha() {
         return image.into_rgb8();
     }
