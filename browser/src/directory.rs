@@ -279,7 +279,6 @@ impl Directory {
                 l.holding = None;
             }
             let keep = l.pinned
-                || !l.presence.is_empty()
                 || current == Some(*id)
                 || l.seen.is_some()
                 || l.holding.is_some()
@@ -491,11 +490,25 @@ mod tests {
         assert_eq!(dir.next_presence_change(), Some(111));
         assert_eq!(counts(&dir, None, 111), [1, 0]);
         assert!(dir.advance_presence(111));
-        assert_eq!(dir.next_presence_change(), Some(120));
-        assert_eq!(counts(&dir, None, 119), [1, 0]);
-        assert!(dir.advance_presence(120));
-        assert_eq!(counts(&dir, None, 120), [0, 0]);
+        assert_eq!(dir.next_presence_change(), Some(118));
+        assert_eq!(counts(&dir, None, 117), [1, 0]);
+        assert!(dir.advance_presence(118));
+        assert_eq!(counts(&dir, None, 118), [0, 0]);
         assert_eq!(dir.next_presence_change(), None);
+    }
+
+    #[test]
+    fn skewed_notice_does_not_keep_a_discovered_room_after_its_deadline() {
+        let mut dir = Directory::new(&Scope::Public);
+        let room = Room::new("temporary", false).unwrap();
+        let topic = room_topic(&room.id).unwrap();
+        let peer = SecretKey::from_bytes(&[17; 32]).public();
+
+        assert!(dir.observe(topic, room, peer, 200, 100));
+        assert!(dir.room(topic).is_ok());
+        assert_eq!(dir.confirmed_devices(topic, 189), 0);
+        assert!(dir.expire(190, None, |_| false));
+        assert!(dir.room(topic).is_err());
     }
 
     #[test]

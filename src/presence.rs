@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use iroh::EndpointId;
 
@@ -13,17 +13,21 @@ pub(crate) struct Presence(BTreeMap<EndpointId, Observation>);
 #[derive(Default)]
 struct Observation {
     latest: Option<u64>,
-    pending: BTreeSet<u64>,
+    skewed: BTreeMap<u64, Skewed>,
+}
+
+struct Skewed {
+    expires: u64,
+    next_change: Option<u64>,
 }
 
 impl Observation {
     fn confirmed(&self, now: u64) -> bool {
         self.latest.is_some_and(|stamp| fresh(stamp, now))
             || self
-                .pending
+                .skewed
                 .range(..=now)
-                .next_back()
-                .is_some_and(|&stamp| fresh(stamp, now))
+                .any(|(_, notice)| now < notice.expires)
     }
 }
 
@@ -34,15 +38,26 @@ fn fresh(stamp: u64, now: u64) -> bool {
 impl Presence {
     pub(crate) fn observe(&mut self, signer: EndpointId, stamp: u64, now: u64) -> bool {
         if stamp > now {
-            // The wire verifier already bounds skew. Wait for the original signed time,
-            // without replacing a currently valid observation from the same signer.
-            self.0.entry(signer).or_default().pending.insert(stamp);
+            // Wait for signed time, but never beyond the old clamped presence deadline.
+            let expires = now + TTL;
+            self.0
+                .entry(signer)
+                .or_default()
+                .skewed
+                .entry(stamp)
+                .or_insert(Skewed {
+                    expires,
+                    next_change: (stamp < expires).then_some(stamp),
+                });
             return false;
         }
         if !fresh(stamp, now) {
             return false;
         }
         let observation = self.0.entry(signer).or_default();
+        if observation.skewed.contains_key(&stamp) {
+            return false;
+        }
         let changed = !observation.confirmed(now);
         observation.latest = observation
             .latest
@@ -62,20 +77,17 @@ impl Presence {
                 entry.latest = None;
                 changed = true;
             }
-            while let Some(&stamp) = entry.pending.first().filter(|&&stamp| stamp <= now) {
-                entry.pending.pop_first();
-                changed = true;
-                if fresh(stamp, now) {
-                    entry.latest = entry.latest.max(Some(stamp));
+            entry.skewed.retain(|&stamp, notice| {
+                if notice.next_change.is_some_and(|deadline| deadline <= now) {
+                    changed = true;
+                    notice.next_change = (now < notice.expires).then_some(notice.expires);
                 }
-            }
-            entry.latest.is_some() || !entry.pending.is_empty()
+                // Remember expired skewed stamps until even a replay would be too old.
+                now.saturating_sub(stamp) < TTL
+            });
+            entry.latest.is_some() || !entry.skewed.is_empty()
         });
         changed
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.0.is_empty()
     }
 
     #[allow(
@@ -86,11 +98,12 @@ impl Presence {
         self.0
             .values()
             .flat_map(|entry| {
-                entry
-                    .latest
-                    .map(|stamp| stamp + TTL)
-                    .into_iter()
-                    .chain(entry.pending.first().copied())
+                entry.latest.map(|stamp| stamp + TTL).into_iter().chain(
+                    entry
+                        .skewed
+                        .values()
+                        .filter_map(|notice| notice.next_change),
+                )
             })
             .min()
     }
@@ -126,11 +139,11 @@ mod tests {
         assert_eq!(presence.count(1139), 1);
         assert_eq!(presence.count(1140), 0);
         assert!(presence.advance(1140));
-        assert!(presence.is_empty());
+        assert_eq!(presence.next_change(), None);
     }
 
     #[test]
-    fn skewed_notices_activate_without_replay_and_expire_at_signed_deadlines() {
+    fn skewed_notices_activate_at_signed_time_but_replays_do_not_extend_the_window() {
         let mut presence = Presence::default();
         let signer = SecretKey::from_bytes(&[1; 32]).public();
 
@@ -146,11 +159,48 @@ mod tests {
 
         assert_eq!(presence.count(1004), 1);
         assert!(presence.advance(1004));
-        assert_eq!(presence.count(1092), 1);
-        assert_eq!(presence.next_change(), Some(1094));
-        assert_eq!(presence.count(1093), 1);
-        assert!(presence.advance(1094));
-        assert_eq!(presence.count(1094), 0);
-        assert!(presence.is_empty());
+        assert!(!presence.observe(signer, 1004, 1089));
+        assert_eq!(presence.next_change(), Some(1090));
+        assert!(presence.advance(1090));
+        assert_eq!(presence.count(1090), 1);
+        assert_eq!(presence.next_change(), Some(1091));
+        assert_eq!(presence.count(1091), 0);
+        assert!(presence.advance(1091));
+        assert!(!presence.observe(signer, 1004, 1092));
+        assert_eq!(presence.count(1092), 0);
+        assert_eq!(presence.next_change(), None);
+    }
+
+    #[test]
+    fn notices_at_or_beyond_the_receipt_deadline_never_activate() {
+        let mut presence = Presence::default();
+        let signer = SecretKey::from_bytes(&[1; 32]).public();
+
+        for stamp in [1090, 1100] {
+            assert!(!presence.observe(signer, stamp, 1000));
+        }
+        assert_eq!(presence.next_change(), None);
+        assert!(!presence.advance(1090));
+        assert_eq!(presence.count(1090), 0);
+        assert!(!presence.observe(signer, 1100, 1099));
+        assert!(!presence.advance(1100));
+        assert!(!presence.observe(signer, 1100, 1100));
+        assert_eq!(presence.count(1100), 0);
+    }
+
+    #[test]
+    fn the_last_second_before_the_receipt_deadline_can_still_count() {
+        let mut presence = Presence::default();
+        let signer = SecretKey::from_bytes(&[1; 32]).public();
+
+        assert!(!presence.observe(signer, 1089, 1000));
+        assert_eq!(presence.next_change(), Some(1089));
+        assert_eq!(presence.count(1088), 0);
+        assert!(presence.advance(1089));
+        assert_eq!(presence.count(1089), 1);
+        assert_eq!(presence.next_change(), Some(1090));
+        assert_eq!(presence.count(1090), 0);
+        assert!(presence.advance(1090));
+        assert_eq!(presence.next_change(), None);
     }
 }

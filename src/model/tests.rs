@@ -430,8 +430,25 @@ fn room_counts_follow_signed_live_notices_and_the_open_room() -> Result<()> {
     assert_eq!(counts(&model, 189_999)?, [3, 0]);
     assert_eq!(counts(&model, 190_000)?, [2, 0]);
     assert_eq!(counts(&model, 195_000)?, [1, 0]);
-    assert_eq!(counts(&model, 205_999)?, [1, 0]);
-    assert_eq!(counts(&model, 206_000)?, [0, 0]);
+    assert_eq!(counts(&model, 203_999)?, [1, 0]);
+    assert_eq!(counts(&model, 204_000)?, [0, 0]);
+    Ok(())
+}
+
+#[test]
+fn skewed_notice_does_not_keep_a_discovered_room_after_its_deadline() -> Result<()> {
+    let dir = tempdir()?;
+    let mut model = public_model(dir.path())?;
+    let room = model.scope.room("temporary", false)?;
+    model.receive_notice(room.clone(), 200, 100_000, Some(notice_signer()))?;
+    let (rows, _) = model.known_rooms(189_999)?;
+    assert_eq!(
+        rows.iter().find(|row| row["id"] == room.id).unwrap()["confirmed_devices"],
+        0
+    );
+    model.tick_at(190_000)?;
+    let (rows, _) = model.known_rooms(190_000)?;
+    assert!(!rows.iter().any(|row| row["id"] == room.id));
     Ok(())
 }
 

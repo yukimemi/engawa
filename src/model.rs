@@ -1454,7 +1454,6 @@ impl Model {
         self.listings.retain(|id, l| {
             l.presence.advance((time / 1000) as u64);
             l.pinned
-                || !l.presence.is_empty()
                 || current == Some(id)
                 || l.seen.is_some_and(|s| s > time - PRESENCE)
                 || self.holdings.contains_key(id)
