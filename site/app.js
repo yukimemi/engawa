@@ -180,6 +180,7 @@ function navigateForward(pos, kind) {
 for (const el of [settings, dialog, prefs, manage, createDialog]) el.addEventListener('close', syncNav);
 const messages = $('messages');
 const draft = $('draft');
+const imageFile = $('image-file'), removeImageMetadata = $('remove-image-metadata');
 let rich = {}, imageReader = null, imageSelection = 0, roomEpoch = 0;
 let visibleMessages = new Map(), visibleSenders = new Map();
 const imageTypes = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
@@ -820,7 +821,10 @@ function controls() {
   if (inRoom && (enteringChat || sizedDraft !== text)) resizeDraft();
   renderMentions();
   $('send').disabled = !inRoom || !ready || s.busy || !!imageReader || (!text.trim() && !rich.image && !rich.repost_of) || length > 1024;
-  $('pick-image').disabled = $('image-file').disabled = !inRoom || !ready || s.busy;
+  const attachmentLocked = !inRoom || !ready || s.busy;
+  $('pick-image').disabled = imageFile.disabled = attachmentLocked;
+  removeImageMetadata.disabled = attachmentLocked || !!imageReader;
+  $('clear-rich').disabled = !!s?.busy;
   for (const b of $('messages').querySelectorAll('.retract:not([hidden])')) b.disabled = !inRoom || !ready || s.busy;
   const filtersBusy = !inRoom || !s.guest || s.recovering || s.busy;
   $('generate-trip').disabled = $('forget-trip').disabled = $('trip-code').disabled = filtersBusy;
@@ -1301,11 +1305,14 @@ function renderRichDraft() {
   if (imageReader) lines.push(msg('readingImage'));
   else if (rich.image) lines.push(`${msg('attachedImage')}: ${rich.image.mime}`);
   label($('rich-draft'), lines.join('\n')); $('rich-draft').hidden = !lines.length;
+  $('image-metadata-option').hidden = !rich.image;
   $('clear-rich').hidden = !hasRich(rich) && !imageReader;
   $('rich-compose').hidden = !hasRich(rich) && !imageReader;
 }
 function clearRich() {
-  rich = {}; imageSelection++; imageReader?.abort(); imageReader = null; $('image-file').value = ''; closeMentions(true); renderRichDraft();
+  rich = {}; imageSelection++; imageReader?.abort(); imageReader = null;
+  imageFile.value = ''; removeImageMetadata.checked = true;
+  closeMentions(true); renderRichDraft();
 }
 function resetRichRoom() {
   roomEpoch++; visibleMessages.clear(); visibleSenders.clear(); clearRich();
@@ -1325,10 +1332,12 @@ function uploadPayload(reader, mime) {
     ? {mime, data: reader.result.slice(reader.result.indexOf(',') + 1)} : null;
 }
 $('clear-rich').onclick = () => { clearRich(); controls(); };
-$('pick-image').onclick = () => $('image-file').click();
-$('image-file').onchange = () => {
-  const file = $('image-file').files[0], selection = ++imageSelection;
-  $('image-file').value = '';
+$('pick-image').onclick = () => imageFile.click();
+imageFile.onchange = () => {
+  const file = imageFile.files[0];
+  imageFile.value = '';
+  if (imageFile.disabled) return;
+  const selection = ++imageSelection;
   imageReader?.abort(); imageReader = null;
   if (!file) { renderRichDraft(); controls(); return; }
   const mime = uploadMime(file);
@@ -1343,6 +1352,7 @@ $('image-file').onchange = () => {
     const image = uploadPayload(reader, mime);
     if (image) {
       rich = {...rich, image};
+      removeImageMetadata.checked = true;
       error();
     } else error(msg('imageReadError'));
     renderRichDraft(); controls();
@@ -2200,8 +2210,10 @@ $('compose').onsubmit = e => {
   e.preventDefault();
   if ($('send').disabled) return;
   const text = $('draft').value, value = rich, epoch = roomEpoch, selection = imageSelection;
-  mutate(s => hasRich(value)
-    ? s.guest.send_rich(text, postingHandle || undefined, postingTrip, JSON.stringify(value))
+  const payload = value.image && !removeImageMetadata.checked
+    ? {...value, image: {...value.image, keep_metadata: true}} : value;
+  mutate(s => hasRich(payload)
+    ? s.guest.send_rich(text, postingHandle || undefined, postingTrip, JSON.stringify(payload))
     : s.guest.send(text, postingHandle || undefined, postingTrip), () => {
     if (epoch !== roomEpoch) return;
     if ($('draft').value === text) $('draft').value = '';

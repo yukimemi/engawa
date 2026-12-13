@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::{broadcast, watch};
 
-use crate::protocol::{MAX_IMAGE_BYTES, POSTS, RichInput, UploadImage};
+use crate::protocol::{MAX_IMAGE_BYTES, POSTS, PostImage, RichInput, UploadImage};
 pub(super) use session::Profile;
 
 #[derive(Subcommand)]
@@ -48,9 +48,12 @@ pub(super) enum Chat {
         /// Mention a room posting key; repeat for multiple people.
         #[arg(long)]
         mention: Vec<String>,
-        /// Attach a PNG, JPEG, GIF or WebP image (up to 10 MiB).
+        /// Attach a PNG, JPEG, GIF or WebP image (up to 10 MiB), removing metadata.
         #[arg(long)]
         image: Option<PathBuf>,
+        /// Share this attachment unchanged, including its metadata.
+        #[arg(long, requires = "image")]
+        keep_image_metadata: bool,
         #[arg(long)]
         json: bool,
     },
@@ -262,13 +265,25 @@ impl Chat {
                 repost_of,
                 mention,
                 image,
+                keep_image_metadata,
                 json,
             } => {
+                let image = image
+                    .as_deref()
+                    .map(|path| {
+                        let UploadImage { mime, data } = read_image(path)?;
+                        Ok::<_, anyhow::Error>(PostImage {
+                            mime,
+                            data,
+                            keep_metadata: keep_image_metadata,
+                        })
+                    })
+                    .transpose()?;
                 let rich = RichInput {
                     reply_to,
                     repost_of,
                     mentions: mention,
-                    image: image.as_deref().map(read_image).transpose()?,
+                    image,
                 };
                 (Operation::Send { room, text, rich }, json)
             }

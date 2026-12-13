@@ -2,6 +2,7 @@ mod blob;
 mod cli_peer;
 mod config;
 mod history;
+mod image_metadata;
 mod lobby_wire;
 mod model;
 mod moderation;

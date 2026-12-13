@@ -49,6 +49,158 @@ fn sent(cmds: Vec<Cmd>) -> Vec<Vec<u8>> {
         .collect()
 }
 
+// Transparent two-frame PNG, GIF and WebP; the grayscale JPEG has six progressive scans.
+fn metadata_fixtures() -> Result<[(Vec<u8>, Vec<u8>); 4]> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+
+    let png = STANDARD.decode(concat!(
+        "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAACGFjVEwAAAACAAAAAPONk3AAAAAa",
+        "ZmNUTAAAAAAAAAACAAAAAgAAAAAAAAAAAAEACgAA6FTcAAAAABBJREFUeJxjYEAG/xkY/gMABQ0B",
+        "/zh9ShwAAAAaZmNUTAAAAAEAAAABAAAAAQAAAAAAAAABAAEABQAAbCeWjQAAABFmZEFUAAAAAnic",
+        "Y2D4z/AfAAQBAf9i5+mcAAAAAElFTkSuQmCC",
+    ))?;
+    let mut tagged_png = png.clone();
+    tagged_png.splice(
+        33..33,
+        hex::decode(concat!(
+            "0000000f74455874436f6d6d656e74007072697661746540ec4767",
+            "0000000e6558496649492a00080000000000000000006fca5c47",
+            "0000001c69545874584d4c3a636f6d2e61646f62652e786d7000000000003c786d702f3e590c4d19",
+            "000000187a545874436f6d6d656e740000789c2b28ca2c4b2c4905000c1802fc7a9626d1",
+        ))?,
+    );
+
+    let jpeg = STANDARD.decode(concat!(
+        "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRof",
+        "Hh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wgALCAACAAIBAREA/8QAFAAB",
+        "AAAAAAAAAAAAAAAAAAAABf/aAAgBAQAAAAEz/8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQAB",
+        "BQJ//8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQAGPwJ//8QAFBABAAAAAAAAAAAAAAAAAAAAAP",
+        "/aAAgBAQABPyF//9oACAEBAAAAEP8A/8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABPxB//9k=",
+    ))?;
+    let mut tagged_jpeg = jpeg.clone();
+    let end = jpeg.len() - 2;
+    tagged_jpeg.splice(end..end, *b"\xff\xfe\x00\x09private");
+    tagged_jpeg.splice(
+        157..157,
+        *b"\xff\xe1\x00\x25http://ns.adobe.com/xap/1.0/\0<xmp/>",
+    );
+    tagged_jpeg.splice(20..20, *b"\xff\xe1\x00\x08Exif\0\0");
+    // Include an embedded JFIF thumbnail. The retained JFIF header must match `jpeg`.
+    tagged_jpeg[5] = 19;
+    tagged_jpeg[18..20].copy_from_slice(&[1, 1]);
+    tagged_jpeg.splice(20..20, [0xde, 0xad, 0xbe]);
+
+    let gif = STANDARD.decode(concat!(
+        "R0lGODlhAgACAIEAAAAAAP8AAAAAAAAAACH/C05FVFNDQVBFMi4wAwEAAAAh+QQBCgAAACwAAAAAAgAC",
+        "AAAIBgABCAwQEAAh+QQBFAAAACwAAAEAAQABAIEAAAD/AAAA/wAAAAAIBAAFBAQAOw==",
+    ))?;
+    let mut tagged_gif = gif[..gif.len() - 1].to_vec();
+    tagged_gif.extend_from_slice(b"\x21\xfe\x07private\0\x21\xff\x0bXMP DataXMP<xmp/>");
+    tagged_gif.push(1);
+    tagged_gif.extend((0..=255).rev());
+    tagged_gif.extend_from_slice(b"\0\x3b");
+
+    let webp = STANDARD.decode(concat!(
+        "UklGRogAAABXRUJQVlA4WAoAAAASAAAAAQAAAQAAQU5JTQYAAAAAAAAAAABBTk1GKgAAAAAAAAAAAAEAA",
+        "AEAAGQAAAJWUDhMEQAAAC8BQAAQDxDzH/MfjBGI6H8IAEFOTUYqAAAAAAAAAAAAAAAAAQAAyAAAAFZQ",
+        "OEwRAAAALwBAABAPMP8R8x+MCYjofwgA",
+    ))?;
+    let mut tagged_webp = webp.clone();
+    tagged_webp[20] |= 0x0c;
+    tagged_webp.extend_from_slice(b"EXIF\x06\0\0\0Exif\0\0XMP \x07\0\0\0private\0");
+    let riff_size = (tagged_webp.len() - 8) as u32;
+    tagged_webp[4..8].copy_from_slice(&riff_size.to_le_bytes());
+
+    Ok([
+        (png, tagged_png),
+        (jpeg, tagged_jpeg),
+        (gif, tagged_gif),
+        (webp, tagged_webp),
+    ])
+}
+
+#[test]
+fn attachment_metadata_policy_applies_before_signing_and_storage() -> Result<()> {
+    use crate::protocol::UploadImage;
+
+    let dir = tempdir()?;
+    let mut model = public_model(dir.path())?;
+    for (clean, original) in metadata_fixtures()? {
+        let upload = UploadImage::from_bytes(&original)?;
+        let room = enter(&mut model, &upload.mime, true)?;
+        for keep in [None, Some(false), Some(true)] {
+            let mut image = serde_json::to_value(&upload)?;
+            if let Some(keep) = keep {
+                image["keep_metadata"] = json!(keep);
+            }
+            let data = json!({"text":"attachment","rich":{"image":image}});
+            let wire = sent(model.action("send", data)?).pop().unwrap();
+            let Packet::Item(record) = serde_json::from_slice(&wire)? else {
+                panic!("expected a signed post");
+            };
+            let expected = if keep == Some(true) {
+                &original
+            } else {
+                &clean
+            };
+            let descriptor = record.rich_data().unwrap().image.as_ref().unwrap();
+            assert!(record.verified(&room, 0, now()));
+            assert_eq!(descriptor.mime, upload.mime);
+            assert_eq!(descriptor.hash, blake3::hash(expected).to_hex().as_str());
+            assert_eq!(descriptor.size, expected.len());
+            let ImageRequest::Ready(fetched) = model.image(&record.id(&room))? else {
+                panic!("expected the stored shared image");
+            };
+            assert_eq!(&fetched.bytes()?, expected);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn malformed_attachment_metadata_removal_never_posts_or_stores_the_original() -> Result<()> {
+    use crate::protocol::{UploadImage, Validation};
+
+    let dir = tempdir()?;
+    let mut model = public_model(dir.path())?;
+    enter(&mut model, "broken attachments", true)?;
+    for (index, (_, mut tagged)) in metadata_fixtures()?.into_iter().enumerate() {
+        let mut trailing = tagged.clone();
+        trailing.push(0);
+        match index {
+            0 => tagged[33 + 26] ^= 1,              // tEXt CRC
+            1 => tagged.truncate(tagged.len() - 1), // incomplete EOI
+            2 => tagged.truncate(tagged.len() - 2), // missing XMP terminator and GIF trailer
+            3 => tagged[72] = 0xff,                 // length of the first frame's nested VP8L chunk
+            _ => unreachable!(),
+        }
+        for broken in [trailing, tagged] {
+            let upload = UploadImage::from_bytes(&broken)?;
+            let Err(error) = model.action("send", json!({"text":"broken","rich":{"image":upload}}))
+            else {
+                panic!("expected damaged image to be rejected");
+            };
+            assert!(matches!(
+                error.downcast_ref::<Validation>(),
+                Some(Validation::ImageMetadata)
+            ));
+        }
+    }
+    assert!(model.state()?["messages"].as_array().unwrap().is_empty());
+    for query in [
+        "SELECT count(*) FROM records",
+        "SELECT count(*) FROM attachments",
+    ] {
+        assert_eq!(
+            model
+                .durable
+                .query_row(query, [], |row| row.get::<_, u32>(0))?,
+            0
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn local_image_upload_is_atomic_and_live_bytes_never_persist() -> Result<()> {
     use crate::blob::{BlobKey, Kind};
@@ -214,18 +366,21 @@ fn local_image_upload_is_atomic_and_live_bytes_never_persist() -> Result<()> {
 }
 
 #[test]
-fn preview_generation_failure_does_not_reject_a_v014_attachment() -> Result<()> {
+fn keep_metadata_allows_an_attachment_without_a_preview() -> Result<()> {
     use crate::blob::Kind;
     use crate::protocol::UploadImage;
 
     let dir = tempdir()?;
     let mut model = public_model(dir.path())?;
     enter(&mut model, "undecodable image", true)?;
-    // v0.14 validates the image header rather than decompressing the whole image.
+    // Explicit preservation still uses the original header validation.
     let original = b"GIF89a\x01\x00\x01\x00";
+    let upload = UploadImage::from_bytes(original)?;
     model.action(
         "send",
-        json!({"text":"attachment","rich":{"image":UploadImage::from_bytes(original)?}}),
+        json!({"text":"attachment","rich":{"image":{
+            "mime": upload.mime, "data": upload.data, "keep_metadata": true,
+        }}}),
     )?;
     let state = model.state()?;
     let id = state["messages"][0]["id"].as_str().unwrap();

@@ -7,10 +7,12 @@ import json
 import os
 from pathlib import Path
 import secrets
+import struct
 import subprocess
 import tempfile
 import threading
 from urllib.parse import parse_qs, urlsplit
+import zlib
 
 from playwright.sync_api import expect, sync_playwright
 
@@ -53,6 +55,78 @@ def repost(page, message):
     expect(draft).to_contain_text('Repost of:')
     expect(draft).not_to_contain_text('Reply to:')
     page.locator('#send').click()
+
+
+def png_with_text(raw):
+    chunk = b'tEXtComment\0private test metadata'
+    text = struct.pack('>I', len(chunk) - 4) + chunk + struct.pack('>I', zlib.crc32(chunk))
+    # Insert the text before the final 12-byte IEND chunk.
+    return raw[:-12] + text + raw[-12:]
+
+
+def attach_with_metadata(page, name, raw):
+    page.bring_to_front()
+    expect(page.locator('#pick-image')).to_be_enabled(timeout=30000)
+    page.locator('#image-file').set_input_files({'name': name, 'mimeType': 'image/png', 'buffer': raw})
+    remove = page.locator('#remove-image-metadata')
+    expect(remove).to_be_visible()
+    expect(remove).to_be_enabled()
+    expect(remove).to_be_checked()
+    return remove
+
+
+def send_and_check_image(sender, receiver, caption, expected):
+    sender.locator('#draft').fill(caption)
+    sender.locator('#send').click()
+    receiver.bring_to_front()
+    received = receiver.locator('#messages li').filter(has=receiver.get_by_text(caption, exact=True))
+    # Read the actual display Blob without fetching its URL, which CSP blocks.
+    capture = receiver.evaluate_handle('''() => {
+      const create = URL.createObjectURL, blobs = new Map();
+      URL.createObjectURL = function (blob) {
+        const url = create.call(this, blob);
+        blobs.set(url, blob);
+        return url;
+      };
+      return { blobs, restore: () => { URL.createObjectURL = create; } };
+    }''')
+    try:
+        received.locator('.image-toggle').click()
+        rendered = received.locator('.message-image')
+        expect(rendered).to_be_visible(timeout=90000)
+        actual = bytes(rendered.evaluate('''async (img, capture) => {
+          await img.decode();
+          return Array.from(new Uint8Array(await capture.blobs.get(img.src).arrayBuffer()));
+        }''', capture))
+    finally:
+        capture.evaluate('capture => capture.restore()')
+        capture.dispose()
+    assert actual == expected, f'{caption}: retrieved image bytes differ'
+
+
+def metadata_smoke(host, guest):
+    # Use a fresh room so these posts don't share the rich-message burst limit.
+    create_room(host, 'Image metadata', history=True)
+    invite = copy_room_invite(host)
+    guest.goto('about:blank')
+    guest.goto(invite)
+    guest.locator('#join').click()
+    expect(guest.locator('#room-name')).to_have_text('#Image metadata', timeout=60000)
+
+    kept = png_with_text(image(2, 2))
+    stripped = image(3, 2)
+    replacement = png_with_text(stripped)
+    for sender, receiver, name in ((guest, host, 'Guest'), (host, guest, 'Host')):
+        remove = attach_with_metadata(sender, 'original.png', kept)
+        remove.uncheck()
+        send_and_check_image(sender, receiver, f'{name} keeps metadata', kept)
+        expect(remove).to_be_hidden()
+
+        # A new attachment after sending and a replacement before sending
+        # must both default to removal, even after the previous opt-out.
+        attach_with_metadata(sender, 'original.png', kept).uncheck()
+        attach_with_metadata(sender, 'replacement.png', replacement)
+        send_and_check_image(sender, receiver, f'{name} strips metadata', stripped)
 
 
 def smoke(binary, relay):
@@ -190,7 +264,8 @@ def smoke(binary, relay):
         assert cached_size(guest, room, post) == len(raw)
         fallback.locator('.image-toggle').click()
         expect(fallback.locator('.message-image')).to_be_visible(timeout=90000)
-    print('PASS: cross-browser replies, reposts, mentions, automatic thumbnails and explicit original transfers')
+        metadata_smoke(host, guest)
+    print('PASS: cross-browser replies, reposts, mentions, automatic thumbnails, explicit original transfers and image metadata choices')
 
 
 if __name__ == '__main__':

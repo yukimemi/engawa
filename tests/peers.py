@@ -141,14 +141,15 @@ def run(binary, root):
             assert question["author"] == "名無しさん"
             bob("send", {"text": "返事"})
             until(lambda: any(m["text"] == "返事" and not m["mine"] and m["author"] == "Anonymous" for m in alice()["messages"]), "live chat")
-            # A small raster with a large GIF comment exercises independent image
-            # transfer without requiring an image library.
+            # Keep the large GIF comment to exercise independent image transfer
+            # without requiring an image library.
             gif = base64.b64decode("R0lGODlhAQABAIAAAP///wAAACH5BAEAAAAALAAAAAABAAEAAAICRAEAOw==")
             gif = gif[:-1] + b"\x21\xfe" + (b"\xff" + b"x" * 255) * 140 + b"\x00\x3b"
             attachment = {"mime": "image/gif", "data": base64.b64encode(gif).decode()}
             reply = next(m for m in alice()["messages"] if m["text"] == "返事")
             alice("send", {"text": "attachment", "rich": {
-                "reply_to": reply["id"], "mentions": [reply["sender_key"]], "image": attachment,
+                "reply_to": reply["id"], "mentions": [reply["sender_key"]],
+                "image": {**attachment, "keep_metadata": True},
             }})
             image_message = until(lambda: next((m for m in bob()["messages"] if m["text"] == "attachment"), None), "image descriptor")
             assert image_message["mentioned"]

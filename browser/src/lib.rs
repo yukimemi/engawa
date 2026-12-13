@@ -3,6 +3,8 @@ mod blob;
 mod directory;
 #[path = "../../src/history.rs"]
 mod history;
+#[path = "../../src/image_metadata.rs"]
+mod image_metadata;
 mod invite;
 #[path = "../../src/lobby_wire.rs"]
 mod lobby_wire;

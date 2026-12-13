@@ -193,8 +193,10 @@ def run(binary, root):
         output = root / 'download.gif'
         gif = base64.b64decode('R0lGODlhAQABAIAAAP///wAAACH5BAEAAAAALAAAAAABAAEAAAICRAEAOw==')
         # A valid large GIF comment, beyond the old inline attachment limit.
-        gif = gif[:-1] + b'\x21\xfe' + (b'\xff' + b'x' * 255) * 1024 + b'\x00\x3b'
-        source.write_bytes(gif)
+        tagged = gif[:-1] + b'\x21\xfe' + (b'\xff' + b'x' * 255) * 1024 + b'\x00\x3b'
+        source.write_bytes(tagged)
+        missing_image = invoke('send', alias, 'no attachment', '--keep-image-metadata', check=False)
+        assert missing_image.returncode and '--image' in missing_image.stderr
         assert result('send', alias, 'image reply', '--reply-to', remote['id'],
                       '--mention', sender, '--image', str(source))['status'] == 'queued_locally'
         attached = until(lambda: next((m for m in editor()['messages'] if m['text'] == 'image reply'), None),
@@ -210,8 +212,15 @@ def run(binary, root):
         output.write_bytes(b'keep this')
         assert invoke('image', alias, attached['id'], '--out', str(output), check=False).returncode
         assert output.read_bytes() == b'keep this'
+        assert result('send', alias, 'keep image', '--image', str(source),
+                      '--keep-image-metadata')['status'] == 'queued_locally'
+        kept = until(lambda: next((m for m in editor()['messages'] if m['text'] == 'keep image'), None),
+                     'CLI image with metadata delivered')
+        kept_output = root / 'kept.gif'
+        invoke('image', alias, kept['id'], '--out', str(kept_output))
+        assert kept_output.read_bytes() == tagged
         editor('send', {'text': 'remote image', 'rich': {'image': {
-            'mime': 'image/gif', 'data': base64.b64encode(gif).decode('ascii'),
+            'mime': 'image/gif', 'data': base64.b64encode(tagged).decode('ascii'),
         }}})
         remote_image = until(lambda: next((m for m in result('read', alias)['messages']
                                           if m['text'] == 'remote image'), None), 'remote image descriptor')
