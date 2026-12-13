@@ -308,7 +308,7 @@ impl DispatchPolicy {
                 let Some((room, policy)) = &mut self.current else {
                     return Ok(false);
                 };
-                return permits_packet(&model.durable, room, policy, bytes);
+                return permits_packet(model, room, policy, bytes);
             }
             Cmd::SendRoom(room, bytes) => {
                 let policy = self
@@ -320,7 +320,7 @@ impl DispatchPolicy {
                 let Some(policy) = policy else {
                     return Ok(false);
                 };
-                return permits_packet(&model.durable, room, policy, bytes);
+                return permits_packet(model, room, policy, bytes);
             }
             Cmd::Update(room) => {
                 let tx = model.durable.unchecked_transaction()?;
@@ -355,26 +355,40 @@ fn validate_room(
 }
 
 fn permits_packet(
-    db: &Connection,
+    model: &Model,
     room: &str,
     policy: &mut Policy,
     bytes: &mut Vec<u8>,
 ) -> Result<bool> {
-    let tx = db.unchecked_transaction()?;
+    let tx = model.durable.unchecked_transaction()?;
     if !preferences::available(&tx, room)? {
         return Ok(false);
     }
-    let packet: Packet = serde_json::from_slice(bytes)?;
+    let mut packet: Packet = serde_json::from_slice(bytes)?;
     if matches!(&packet, Packet::Item(rec) if rec.dead()) {
         return Ok(true);
     }
     policy.sync(&tx, room)?;
+    if let Packet::Profile(update) = &packet {
+        return Ok(!policy.rules.is_blocked(&update.author)
+            && model.refresh_avatar_wire(&tx, room, update, bytes)?);
+    }
     if !policy.rules.blocked_authors().is_empty() {
-        match packet {
+        match &mut packet {
             Packet::Item(rec) => {
                 return Ok(!policy.rules.is_blocked(&rec.author));
             }
-            Packet::Offer(mut items) => {
+            Packet::ProfileOffer(items) | Packet::ProfileNeed(items) => {
+                let n = items.len();
+                items.retain(|entry| !policy.rules.is_blocked(&entry.0));
+                if items.is_empty() {
+                    return Ok(false);
+                }
+                if items.len() != n {
+                    *bytes = packet.encode()?;
+                }
+            }
+            Packet::Offer(items) => {
                 let n = items.len();
                 let mut stmt = tx.prepare_cached(
                     "SELECT packet FROM records WHERE room=?1 AND id=?2 AND dead=0",
@@ -403,7 +417,7 @@ fn permits_packet(
                 }
                 if keep != n {
                     items.truncate(keep);
-                    *bytes = Packet::Offer(items).encode()?;
+                    *bytes = packet.encode()?;
                 }
             }
             _ => {}

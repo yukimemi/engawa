@@ -189,6 +189,8 @@ pub struct Transcript {
     history: History,
     pub revision: u64,
     pub moderation: RoomRules,
+    pub profiles: crate::profile::Profiles,
+    pub profile_revision: u64,
     pub budget: Option<SharedBudget>,
     clock: i64,
     entries: BTreeMap<String, Entry>,
@@ -209,6 +211,8 @@ impl Transcript {
             history: History::default(),
             revision: 0,
             moderation: RoomRules::default(),
+            profiles: crate::profile::Profiles::default(),
+            profile_revision: 0,
             budget: None,
             clock: since,
             entries: BTreeMap::new(),
@@ -254,6 +258,53 @@ impl Transcript {
         &self.room
     }
 
+    pub fn author(&self) -> &str {
+        &self.author
+    }
+
+    pub fn apply_profile(&mut self, update: crate::profile::Update) -> bool {
+        self.profiles.apply(&self.room.id, update)
+    }
+
+    pub fn avatars(&self) -> BTreeMap<&str, &str> {
+        let authors: BTreeSet<_> = self
+            .posts
+            .iter()
+            .filter_map(|(_, id)| {
+                self.visible_message(id)
+                    .map(|(entry, _)| entry.record().author.as_str())
+            })
+            .collect();
+        self.profiles.view(|author| authors.contains(author))
+    }
+
+    pub fn profile_update(&self, revision: u64, image: Option<String>) -> crate::profile::Update {
+        crate::profile::Update::new(&self.key, &self.room.id, revision, image)
+    }
+
+    pub async fn refresh_profiles(&mut self, scope: &str) -> Result<bool> {
+        if !self.retained() {
+            return Ok(false);
+        }
+        let (revision, patch) =
+            crate::storage::profiles(scope, &self.room.id, self.profile_revision).await?;
+        let Some(patch) = patch else {
+            return Ok(false);
+        };
+        for update in serde_json::from_str::<Vec<crate::profile::Update>>(&patch)? {
+            if self
+                .profiles
+                .get(&update.author)
+                .is_none_or(|old| old.signature != update.signature)
+                && update.verified(&self.room.id)
+            {
+                self.profiles.apply(&self.room.id, update);
+            }
+        }
+        self.profile_revision = revision;
+        Ok(true)
+    }
+
     pub async fn refresh_rules(&mut self, scope: &str) -> Result<bool> {
         Ok(self.moderation.sync(scope, &self.room.id, false).await?.1)
     }
@@ -289,8 +340,9 @@ impl Transcript {
         self.room.history
     }
 
-    pub fn has_history(&self) -> bool {
-        !self.entries.is_empty() || self.floor.is_some()
+    pub fn has_holdings(&self) -> bool {
+        self.retained()
+            && (!self.entries.is_empty() || self.floor.is_some() || !self.profiles.is_empty())
     }
 
     #[cfg(test)]
@@ -571,8 +623,28 @@ impl Transcript {
                     .then(|| Packet::Offer(page).encode())
                     .transpose()
             }
+            Packet::Profile(update) => {
+                if self.moderation.rules.is_blocked(&update.author) {
+                    return Ok(None);
+                }
+                self.profiles
+                    .get(&update.author)
+                    .map(|current| Packet::Profile(current.clone()).encode())
+                    .transpose()
+            }
+            Packet::ProfileOffer(items) => self.refresh_profile_page(items, Packet::ProfileOffer),
+            Packet::ProfileNeed(items) => self.refresh_profile_page(items, Packet::ProfileNeed),
             _ => Ok(Some(wire)),
         }
+    }
+
+    fn refresh_profile_page(
+        &self,
+        mut page: Vec<crate::profile::Entry>,
+        wrap: impl FnOnce(Vec<crate::profile::Entry>) -> Packet,
+    ) -> Result<Option<Vec<u8>>> {
+        page.retain(|(author, _, _)| !self.moderation.rules.is_blocked(author));
+        (!page.is_empty()).then(|| wrap(page).encode()).transpose()
     }
 
     pub fn current_wire(&self, id: &str, now: i64) -> Result<Option<Vec<u8>>> {
@@ -608,6 +680,12 @@ impl Transcript {
         Ok(replies)
     }
 
+    pub(super) fn profile_offer(&self) -> Result<Vec<Vec<u8>>> {
+        self.profiles.offer(&self.room.id, |author| {
+            !self.moderation.rules.is_blocked(author)
+        })
+    }
+
     pub fn receive(&mut self, packet: Packet, now: i64) -> Result<Incoming> {
         let mut replies = Vec::new();
         match packet {
@@ -625,6 +703,16 @@ impl Transcript {
                 if self.last_offer.is_none_or(|last| now - last >= 2000) {
                     replies = self.inventory(now)?;
                 }
+            }
+            Packet::ProfileOffer(items) => {
+                replies = self.profiles.need(&self.room.id, items, |author| {
+                    !self.moderation.rules.is_blocked(author)
+                })?;
+            }
+            Packet::ProfileNeed(items) => {
+                replies = self.profiles.serve(&self.room.id, items, |author| {
+                    !self.moderation.rules.is_blocked(author)
+                })?;
             }
             Packet::Offer(mut keys) if self.retained() && valid_page(&keys) => {
                 keys.retain(|(id, dead)| {

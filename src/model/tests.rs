@@ -597,7 +597,9 @@ fn ephemeral_chat_never_writes_to_profile_or_sends_history() -> Result<()> {
     let original = sent(cmds).pop().unwrap();
     let author = m.joined.as_ref().unwrap().author.clone();
     assert_eq!(m.state()?["messages"][0]["author"], "Anonymous");
-    assert!(m.event(Event::Ready(id.clone()))?.is_empty());
+    // Live rooms reconcile avatars, but must never offer retained chat bodies.
+    let ready = sent(m.event(Event::Ready(id.clone()))?);
+    assert_eq!(ready, [Packet::Hello.encode()?]);
     assert!(
         m.event(Event::Room(id.clone(), Packet::Hello.encode()?))?
             .is_empty()
@@ -1788,6 +1790,48 @@ fn empty_background_rooms_are_not_holders_and_expire() -> Result<()> {
 }
 
 #[test]
+fn profile_only_background_room_is_advertised_without_presence_or_posts() -> Result<()> {
+    let dir = tempdir()?;
+    let mut model = public_model(dir.path())?;
+    let room = model.scope.room("profile-only holder", true)?;
+    let key = SigningKey::from_bytes(&[12; 32]);
+    let update = crate::profile::Update::new(&key, &room.id, 1, None);
+    let mut forged =
+        crate::profile::Update::new(&SigningKey::from_bytes(&[13; 32]), &room.id, 2, None);
+    forged.author.clone_from(&update.author);
+    let stamp = (now() / 1000) as u64;
+    model.event(Event::Lobby(room.clone(), notice_signer(), stamp))?;
+    model.event(Event::Room(
+        room.id.clone(),
+        Packet::Profile(forged).encode()?,
+    ))?;
+    let Cmd::SyncRooms(rooms) = model.background_snapshot()? else {
+        unreachable!()
+    };
+    assert!(rooms.iter().any(|(r, held)| r.id == room.id && !held));
+
+    model.event(Event::Room(
+        room.id.clone(),
+        Packet::Profile(update).encode()?,
+    ))?;
+    model.listings.get_mut(&room.id).unwrap().seen = Some(now() - PRESENCE - 1);
+    let advertised = |cmds: Vec<Cmd>| {
+        cmds.into_iter().any(|cmd| {
+            matches!(cmd, Cmd::SyncRooms(rooms) if rooms.iter().any(|(r, held)| r.id == room.id && *held))
+        })
+    };
+    assert!(advertised(model.tick()?));
+    model.durable.execute(
+        "UPDATE rooms SET touched=?1 WHERE id=?2",
+        params![now() - WEEK - 1, room.id],
+    )?;
+    drop(model);
+    let mut reopened = public_model(dir.path())?;
+    assert!(advertised(reopened.tick()?));
+    Ok(())
+}
+
+#[test]
 fn retained_history_reconciles_in_background_without_presence_or_selection() -> Result<()> {
     let sender_dir = tempdir()?;
     let reader_dir = tempdir()?;
@@ -1990,5 +2034,6 @@ fn passive_rooms_apply_moderation_closure_and_veranda_scope() -> Result<()> {
     Ok(())
 }
 
+mod avatars;
 mod moderation;
 mod room_preferences;

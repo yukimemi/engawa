@@ -149,6 +149,28 @@ extern "C" {
 
 #[wasm_bindgen(module = "/src/storage.js")]
 extern "C" {
+    #[wasm_bindgen(catch, js_name = getAvatar)]
+    async fn get_avatar() -> Result<Option<String>, JsValue>;
+    #[wasm_bindgen(catch, js_name = putAvatar)]
+    async fn put_avatar(
+        scope: &str,
+        room: &str,
+        author: &str,
+        image: Option<String>,
+    ) -> Result<(), JsValue>;
+    #[wasm_bindgen(catch, js_name = readProfiles)]
+    async fn read_profiles(scope: &str, room: &str, since: f64) -> Result<Outcome, JsValue>;
+    #[wasm_bindgen(catch, js_name = putProfile)]
+    async fn put_profile(
+        scope: &str,
+        room: &str,
+        local: &str,
+        expected: &str,
+        wire: &str,
+        capacity: u32,
+        own: bool,
+        save_choice: bool,
+    ) -> Result<f64, JsValue>;
     #[wasm_bindgen(catch, js_name = roomState)]
     async fn room_state(
         scope: &str,
@@ -226,6 +248,7 @@ pub(crate) fn storage_error(error: JsValue) -> anyhow::Error {
     };
     let message = match field("engawaCode").or_else(|| field("name")).as_deref() {
         Some("RoomBlocked") => crate::preferences::blocked_message(),
+        Some("AvatarBlocked") => Rejection::Blocked.message(),
         Some("PrefLimit") => tr(
             "The room preference limit has been reached",
             "部屋設定の保存上限に達しました",
@@ -273,6 +296,52 @@ pub(crate) fn storage_error(error: JsValue) -> anyhow::Error {
         ),
     };
     anyhow!(message)
+}
+
+pub async fn avatar_choice() -> Result<Option<String>> {
+    get_avatar().await.map_err(storage_error)
+}
+
+pub async fn save_avatar(
+    scope: &str,
+    room: &str,
+    author: &str,
+    image: Option<String>,
+) -> Result<()> {
+    put_avatar(scope, room, author, image)
+        .await
+        .map_err(storage_error)
+}
+
+pub async fn profiles(scope: &str, room: &str, since: u64) -> Result<(u64, Option<String>)> {
+    let outcome = read_profiles(scope, room, since as f64)
+        .await
+        .map_err(storage_error)?;
+    Ok((outcome.revision() as u64, outcome.patch()))
+}
+
+pub async fn merge_profile(
+    scope: &str,
+    room: &str,
+    local: &str,
+    expected: &str,
+    update: &crate::profile::Update,
+    own: bool,
+    save_choice: bool,
+) -> Result<i64> {
+    put_profile(
+        scope,
+        room,
+        local,
+        expected,
+        &serde_json::to_string(update)?,
+        crate::profile::MAX_PROFILES as u32,
+        own,
+        save_choice,
+    )
+    .await
+    .map(|revision| revision as i64)
+    .map_err(storage_error)
 }
 
 fn history(outcome: &Outcome) -> Result<History> {

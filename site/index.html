@@ -72,6 +72,11 @@
     #messages .sender-actions[open] { display: block; }
     #messages .sender-actions summary { padding: .2rem .4rem; min-height: 44px; }
     #messages .retract { padding-inline: .5rem; }
+    .profile-avatar { position: relative; display: inline-grid; place-items: center; width: 1.75rem; height: 1.75rem; margin-inline-end: .4rem; border-radius: 50%; overflow: hidden; vertical-align: middle; border: 1px solid var(--muted); }
+    .profile-avatar::before { content: ''; width: 65%; height: 80%; background: radial-gradient(circle at 50% 25%, var(--muted) 24%, transparent 26%), radial-gradient(ellipse at 50% 100%, var(--muted) 56%, transparent 58%) bottom / 100% 54% no-repeat; }
+    .profile-avatar img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+    #avatar-settings .profile-avatar { width: 3rem; height: 3rem; }
+    #avatar-settings button[aria-disabled="true"] { opacity: .55; cursor: default; }
     .rich-context { color: var(--muted); overflow-wrap: anywhere; white-space: pre-wrap; font-size: .85rem; } #messages .rich-actions { display: inline-block; margin: 0; border: 0; padding: 0; vertical-align: middle; font-size: .85rem; } #messages .rich-actions[open] { display: block; } #messages .rich-actions summary { min-height: 44px; padding: .6rem .35rem; color: var(--muted); } .rich-menu { display: flex; flex-wrap: wrap; gap: .25rem; } .rich-menu button { font-size: .85rem; padding: .15rem .5rem; } .message-image { display: block; max-width: 100%; max-height: 18rem; margin-block: .4rem; object-fit: contain; } .mentioned { color: var(--accent); font-weight: bold; font-size: .85rem; } #messages a { color: var(--accent); }
     .image-toggle { display: inline-flex; flex-direction: column; align-items: center; gap: .25rem; padding: .3rem; max-width: 100%; } .thumbnail-image { display: block; width: 10rem; max-width: 100%; height: 7.5rem; object-fit: contain; }
     #mention-suggestions { grid-column: 1 / -1; max-height: min(10rem, 25dvh); overflow: auto; overscroll-behavior: contain; border: 1px solid var(--line); border-radius: .5rem; padding: .15rem; background: var(--panel); } #mention-suggestions button { display: block; width: 100%; text-align: start; overflow-wrap: anywhere; border-color: transparent; padding: .25rem .5rem; } #mention-suggestions [aria-selected="true"] { background: color-mix(in srgb, var(--accent) 16%, var(--panel)); border-color: var(--accent); }
@@ -256,6 +261,15 @@
         </form>
       </details>
       <small id="moderation-status" role="status"></small>
+      <section id="avatar-settings" aria-labelledby="avatar-title" hidden>
+        <h2 id="avatar-title" data-ja="プロフィール画像">Profile avatar</h2>
+        <p id="avatar-help" class="muted" data-ja="プロフィール画像は端末に保存され、今いる部屋や今後参加する部屋で共有されます。PNG・JPEG・GIF・WebP、10 MiBまで、各辺4096ピクセル以下の画像を選べます。">Your avatar is saved on this device and shared in this room and rooms you join later. Choose a PNG, JPEG, GIF or WebP image up to 10 MiB and 4096 pixels per side.</p>
+        <span class="profile-avatar" aria-hidden="true"><img id="avatar-preview" alt="" hidden></span>
+        <button id="pick-avatar" type="button" aria-describedby="avatar-help" data-ja="プロフィール画像をアップロード">Upload avatar</button>
+        <input id="avatar-file" type="file" accept=".png,.jpg,.jpeg,.gif,.webp,image/png,image/jpeg,image/gif,image/webp" hidden>
+        <button id="remove-avatar" type="button" data-ja="プロフィール画像を削除" hidden>Remove avatar</button>
+        <p id="avatar-notice" role="status"></p>
+      </section>
       <p data-native-only class="muted" data-ja="投稿名・言語・保存する履歴は engawa の config.toml で設定します。">Set your posting identity, language, and retained history in the engawa config.toml file.</p>
       <details id="identity-settings" data-pages-only><summary data-ja="投稿名を変更">Posting identity</summary>
         <form id="identity-form" autocomplete="off">

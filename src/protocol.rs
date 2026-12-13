@@ -957,6 +957,9 @@ pub(crate) enum Packet {
     Hello,
     Offer(Vec<(String, bool)>),
     Need(Vec<(String, bool)>),
+    Profile(crate::profile::Update),
+    ProfileOffer(Vec<crate::profile::Entry>),
+    ProfileNeed(Vec<crate::profile::Entry>),
 }
 
 impl Packet {

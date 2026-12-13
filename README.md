@@ -71,6 +71,18 @@ Plain posts retain their original wire format. Clients without rich-message supp
 
 Engawa v0.14 clients can still read new image posts and fetch their original images: thumbnails use a separate protocol and do not change the signed post format.
 
+### Profile avatars
+
+In either browser dashboard, enter a room and open **Settings → Profile avatar**. Upload a PNG, JPEG, GIF or WebP (up to 10 MiB and 4096 pixels per side), replace the current image, or remove it. Engawa center-crops and corrects orientation, then shares only a 64 × 64 JPEG of at most 2304 bytes. The original is not shared or stored. A silhouette is shown when no avatar is available.
+
+Your choice is saved on this browser profile or native data directory. Changes are shared in the current room and applied to other rooms as you revisit them. In each room the avatar belongs to the same signing key as your posts, not to your display name or trip. Edits also affect existing posts signed by that key. Bear in mind that using the same image can link your posts across rooms.
+
+Retained rooms preserve signed avatars and removals independently of chat history; another upgraded peer can catch up from any peer still holding the latest state, even when you are offline. Live-only profiles and posting keys are held only in memory: past live-session keys cannot be recovered after restarting, so their posts cannot be updated by the new key. If nobody still holds a live room’s profile state, it cannot be recovered.
+
+A device tracks up to 512 avatar senders per room, with space reserved for its own posting key. A sender's removal still counts: discarding it would let a replayed signed image bring back the removed avatar. Once a room reaches this limit on a device, new senders' posts still arrive but show the silhouette there.
+
+The room protocol adds v1 signed profile packets to the existing history exchange; ordinary post packets, room IDs and invitations are unchanged. Upgrade the clients that should display or relay avatars; older clients ignore the new packets. The browser upgrades its history database to IndexedDB schema 5 without deleting posts or retained-room signing keys. The native client adds avatar storage and starts persisting room posting keys for retained rooms. Posts from before the upgrade whose signing key was never saved will continue to show the silhouette. No reset is needed. If a stale browser tab blocks the database upgrade, close it and reload. To run an older browser build, use a separate browser profile rather than deleting your current site data.
+
 ### Desktop configuration
 
 The CLI, desktop web dashboard, and Neovim use the same optional TOML configuration. Place `config.toml` in `$XDG_CONFIG_HOME/engawa` if that variable is an absolute path. Otherwise the default is `%APPDATA%/engawa` on Windows, `~/Library/Application Support/engawa` on macOS, or `~/.config/engawa` on Linux. Engawa never searches the current project for a config. Without a file, existing defaults apply.
@@ -318,6 +330,7 @@ Use `Content-Type: application/json` for POST requests. A successful action retu
 cargo test --bin engawa
 cargo build --bin engawa
 python tests/peers.py target/debug/engawa
+python tests/avatars.py target/debug/engawa
 ```
 
 On Windows, pass `target/debug/engawa.exe`. The integration test uses temporary profiles and ephemeral ports, without posting to the public veranda. Leave `ENGAWA_PEER` unset for normal discovery; set it to `loopback` for an isolated seed, or `<endpoint-id>@127.0.0.1:<port>` to connect to one. An empty environment value also selects a seed, but some Windows launchers drop empty values.

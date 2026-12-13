@@ -18,6 +18,8 @@ import tempfile
 from aiohttp import web, WSMsgType
 from playwright.async_api import expect, async_playwright
 
+from avatars import png
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -102,7 +104,8 @@ async def run():
         pw = await stack.enter_async_context(async_playwright()); engine = await pw.webkit.launch()
         stack.push_async_callback(engine.close)
         async def phone(language):
-            page = await engine.new_page(viewport={'width':390,'height':844},is_mobile=True,has_touch=True)
+            context = await engine.new_context(viewport={'width':390,'height':844},is_mobile=True,has_touch=True)
+            page = await context.new_page()
             await page.goto(base)
             await page.locator('#language').select_option(language)
             row = page.locator('#verandas > li[data-id=public]'); await expect(row).to_have_count(1)
@@ -119,11 +122,60 @@ async def run():
         relay.reject_next_connection = True
         await join_b.click(); await b.locator('#rooms button').filter(has_text=name).click(timeout=100000)
         await expect(b.locator('#messages')).to_contain_text('Before finding a neighbor',timeout=45000)
+        # Force the receiving browser's optional profile write to fail, then
+        # prove that the original room session can still exchange signed posts.
+        await b.evaluate('''() => {
+          const put = IDBObjectStore.prototype.put;
+          IDBObjectStore.prototype.put = function (...args) {
+            if (this.name === 'profiles') throw new DOMException('Avatar quota', 'QuotaExceededError');
+            return put.apply(this, args);
+          };
+          addEventListener('restore-profile-writes', () => { IDBObjectStore.prototype.put = put; },
+                           {once: true});
+        }''')
+        await a.locator('#open-settings').click()
+        async def upload_avatar(color):
+            await a.locator('#avatar-file').set_input_files(
+                {'name': 'avatar.png', 'mimeType': 'image/png', 'buffer': png(64, 64, color)})
+        await upload_avatar([220, 40, 40])
+        await expect(b.locator('#status')).to_contain_text('Could not save a received avatar', timeout=30000)
+        await expect(b.locator('#messages')).to_contain_text('Before finding a neighbor')
         await b.locator('#draft').fill('Found without any invitation'); await b.locator('#send').click()
         await expect(a.locator('#messages')).to_contain_text('Found without any invitation',timeout=30000)
+        await b.evaluate("dispatchEvent(new Event('restore-profile-writes'))")
+        await upload_avatar([40, 40, 220])
+        await expect(b.locator('#messages li').filter(has_text='Before finding a neighbor')
+                     .locator('.profile-avatar img')).to_be_visible(timeout=30000)
         assert relay.rejected is not None and relay.rejected in relay.subs
         assert not relay.rejected.closed, 'publication rejection disconnected discovery'
         assert len(relay.peers) >= 2, 'no independent presence announcements'
+
+        # Open the same history in a fresh tab that cannot read stored profiles.
+        # The valid avatar above guarantees that this tab needs a profile getAll.
+        unreadable = await b.context.new_page()
+        await unreadable.goto(base)
+        await unreadable.evaluate('''() => {
+          window.profileReadFailures = 0;
+          const getAll = IDBObjectStore.prototype.getAll;
+          IDBObjectStore.prototype.getAll = function (...args) {
+            if (this.name === 'profiles') {
+              window.profileReadFailures++;
+              throw new DOMException('Avatar read failed', 'UnknownError');
+            }
+            return getAll.apply(this, args);
+          };
+        }''')
+        await unreadable.locator('#verandas > li[data-id=public] [data-action=open]').click()
+        await unreadable.locator('#rooms button').filter(has_text=name).click(timeout=100000)
+        original = unreadable.locator('#messages li').filter(has_text='Before finding a neighbor')
+        await expect(original).to_be_visible()
+        assert await unreadable.evaluate('() => window.profileReadFailures > 0')
+        await expect(original.locator('.profile-avatar img')).to_be_hidden()
+        await unreadable.locator('#draft').fill('Chat survives avatar read failure')
+        await unreadable.locator('#send').click()
+        await expect(a.locator('#messages')).to_contain_text('Chat survives avatar read failure', timeout=30000)
+        await expect(unreadable.locator('#draft')).to_have_value('')
+        await unreadable.close()
         profile = Path(stack.enter_context(tempfile.TemporaryDirectory()))
         config = profile/'config.toml'; config.write_text('language = "ja"\nauto_update = false\n',encoding='utf-8')
         target = Path(env.get('CARGO_TARGET_DIR', ROOT/'target'))

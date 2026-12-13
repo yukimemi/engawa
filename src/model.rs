@@ -1,4 +1,5 @@
 mod attachments;
+mod avatars;
 mod peer;
 mod policy;
 mod preferences;
@@ -6,7 +7,7 @@ pub(crate) use attachments::ImageRequest;
 pub(crate) use policy::DispatchPolicy;
 use policy::{Admission, Policy};
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -159,6 +160,7 @@ struct LiveRoom {
     id: String,
     // At capacity retain a replay cutoff instead of unbounded withdrawal receipts.
     floor: Option<(i64, String)>,
+    profiles: crate::profile::Profiles,
 }
 
 struct Joined {
@@ -171,12 +173,18 @@ struct Joined {
     policy: Policy,
     offer_after: Option<String>,
     last_offer: Option<i64>,
+    last_profile_hello: Option<i64>,
+    last_profile_offer: Option<i64>,
 }
 
 impl Joined {
-    fn new(room: Room, time: i64, session: &[u8; 32]) -> Self {
+    fn from_session(room: Room, time: i64, session: &[u8; 32]) -> Self {
         let key =
             SigningKey::from_bytes(blake3::keyed_hash(session, room.id.as_bytes()).as_bytes());
+        Self::new(room, time, key)
+    }
+
+    fn new(room: Room, time: i64, key: SigningKey) -> Self {
         let author = hex::encode(key.verifying_key().to_bytes());
         Self {
             key,
@@ -188,6 +196,20 @@ impl Joined {
             policy: Policy::default(),
             offer_after: None,
             last_offer: None,
+            last_profile_hello: None,
+            last_profile_offer: None,
+        }
+    }
+
+    fn profile_hello_due(&mut self, time: i64) -> bool {
+        if self
+            .last_profile_hello
+            .is_some_and(|last| last <= time - avatars::HELLO_INTERVAL)
+        {
+            self.last_profile_hello = Some(time);
+            true
+        } else {
+            false
         }
     }
 }
@@ -273,6 +295,7 @@ impl Model {
             CREATE TABLE IF NOT EXISTS rooms(id TEXT PRIMARY KEY, name TEXT NOT NULL, touched INTEGER NOT NULL);")?;
         lifecycle::setup(&db)?;
         preferences::setup(&db)?;
+        avatars::setup(&db)?;
         let time = now();
         policy::setup(&mut db, true, time)?;
         policy::expire(&db, time)?;
@@ -296,7 +319,12 @@ impl Model {
             }
             tx.commit()?;
         }
-        db.execute("DELETE FROM rooms WHERE touched<=?1 AND NOT EXISTS (SELECT 1 FROM records WHERE records.room=rooms.id)", [time - WEEK])?;
+        db.execute(
+            "DELETE FROM rooms WHERE touched<=?1
+             AND NOT EXISTS (SELECT 1 FROM records WHERE records.room=rooms.id)
+             AND NOT EXISTS (SELECT 1 FROM room_profiles WHERE room_profiles.room=rooms.id)",
+            [time - WEEK],
+        )?;
         let mut volatile = Connection::open_in_memory()?;
         setup(&volatile)?;
         policy::setup(&mut volatile, false, time)?;
@@ -337,8 +365,8 @@ impl Model {
             "too many configured favorite rooms"
         );
         lifecycle::restore(&scope, &db, &mut listings)?;
-        // Restore existing private legacy default rooms only when unexpired history or
-        // withdrawal receipts remain on disk, even if the legacy `rooms` row was removed.
+        // Restore private legacy defaults when signed state remains on disk,
+        // even if the legacy `rooms` row was removed.
         for room in scope.legacy_default_rooms() {
             if listings.len() >= ROOMS {
                 break;
@@ -346,8 +374,11 @@ impl Model {
             if room.history
                 && !listings.contains_key(&room.id)
                 && db
-                    .prepare_cached("SELECT 1 FROM records WHERE room=?1 LIMIT 1")?
-                    .exists([&room.id])?
+                    .prepare_cached(
+                        "SELECT EXISTS(SELECT 1 FROM records WHERE room=?1)
+                         OR EXISTS(SELECT 1 FROM room_profiles WHERE room=?1)",
+                    )?
+                    .query_row([&room.id], |r| r.get::<_, bool>(0))?
             {
                 listings.insert(
                     room.id.clone(),
@@ -460,12 +491,14 @@ impl Model {
             .as_ref()
             .filter(|j| j.room.history)
             .map_or(WEEK, |_| self.history.age_ms());
+        let mut authors = BTreeSet::new();
         let messages: Vec<_> = self
             .joined
             .iter()
             .flat_map(|j| j.visible.iter().filter(move |m| !j.policy.rules.hidden(&m.sender_key, &m.text)))
             .filter(|m| m.stamp > time - age)
             .map(|m| {
+                authors.insert(m.sender_key.as_str());
                 let mut value = json!({"id": m.id, "text": m.text, "mine": m.mine, "sender_key": m.sender_key,
                     "retractable": m.mine && m.stamp > time - WEEK,
                     "author": m.author.as_deref().unwrap_or(self.language.text("Anonymous", "名無しさん"))});
@@ -478,11 +511,14 @@ impl Model {
             .identity
             .as_ref()
             .map(|(name, key)| json!({"name": name, "trip": key.is_some()}));
-        Ok(
-            json!({"language": self.language, "rooms": rooms, "hidden_rooms": hidden_rooms, "room": current, "current_room":current_room, "moderation": self.joined.as_ref().map(|j| &j.policy.rules), "messages": messages, "status": self.status,
+        let (avatars, avatar) = self.avatar_view(&authors)?;
+        let mut state = json!({"language": self.language, "rooms": rooms, "hidden_rooms": hidden_rooms, "room": current, "current_room":current_room, "moderation": self.joined.as_ref().map(|j| &j.policy.rules), "messages": messages, "status": self.status,
             "history": self.history, "rich_messages": true, "identity": identity,
-            "veranda": self.veranda_name, "invite": invite, "lobby_invite": lobby_invite}),
-        )
+            "veranda": self.veranda_name, "invite": invite, "lobby_invite": lobby_invite, "avatars": avatars});
+        if let Some(avatar) = avatar {
+            state["avatar"] = avatar.into();
+        }
+        Ok(state)
     }
 
     fn invites(&self) -> (Value, Value) {
@@ -566,6 +602,7 @@ impl Model {
         self.live_rooms.push_back(LiveRoom {
             id: id.to_owned(),
             floor: self.forgotten_floor.clone(),
+            profiles: crate::profile::Profiles::default(),
         });
         Ok(())
     }
@@ -609,23 +646,43 @@ impl Model {
                 ));
             }
         }
-        let mut joined = Joined::new(room, time, &self.session);
-        policy::sync(&self.durable, &mut joined, &mut self.watchers)?;
-        let room = &joined.room;
-        if room.history {
+        let (joined, avatar) = if room.history {
+            let tx = self
+                .durable
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            ensure!(
+                preferences::available(&tx, &room.id)?,
+                self.language
+                    .text("This room is unavailable.", "この部屋は利用できません。")
+            );
+            let key = avatars::room_key(&tx, &room.id)?;
+            let mut joined = Joined::new(room, time, key);
+            policy::sync(&tx, &mut joined, &mut self.watchers)?;
+            let room = &joined.room;
             if room.owner.is_some() {
-                self.durable
-                    .execute("UPDATE managed_rooms SET visited=1 WHERE id=?1", [&room.id])?;
+                tx.execute("UPDATE managed_rooms SET visited=1 WHERE id=?1", [&room.id])?;
             } else {
-                self.durable.execute("INSERT INTO rooms(id,name,touched) VALUES(?1,?2,?3) ON CONFLICT(id) DO UPDATE SET touched=excluded.touched", params![room.id, room.name, time])?;
+                tx.execute("INSERT INTO rooms(id,name,touched) VALUES(?1,?2,?3) ON CONFLICT(id) DO UPDATE SET touched=excluded.touched", params![room.id, room.name, time])?;
             }
-            Self::refresh(&self.durable, &mut joined, time, self.history)?;
+            Self::refresh(&tx, &mut joined, time, self.history)?;
+            let avatar = avatars::enter_retained(&tx, &joined)?;
+            tx.commit()?;
+            (joined, avatar)
         } else {
-            self.visit_live(&room.id)?;
+            let mut joined = Joined::from_session(room, time, &self.session);
+            policy::sync(&self.durable, &mut joined, &mut self.watchers)?;
             Self::refresh(&self.volatile, &mut joined, time, History::default())?;
-        }
+            self.visit_live(&joined.room.id)?;
+            let avatar = self
+                .live_rooms
+                .back_mut()
+                .expect("visited live room")
+                .enter_avatar(&self.durable, &joined)?;
+            (joined, avatar)
+        };
         let room = &joined.room;
         let mut cmds = vec![Cmd::Join(room.clone())];
+        cmds.extend(avatar.map(Cmd::Send));
         self.background.remove(&room.id);
         if evicted_background {
             cmds.push(self.background_snapshot()?);
@@ -651,7 +708,7 @@ impl Model {
     }
 
     pub fn action(&mut self, op: &str, mut data: Value) -> Result<Vec<Cmd>> {
-        if matches!(op, "send" | "leave") && data.get("room").is_some() {
+        if matches!(op, "send" | "leave" | "avatar") && data.get("room").is_some() {
             let room = field(self.language, &data, "room")?;
             ensure!(
                 self.joined.as_ref().is_some_and(|j| j.room.id == room),
@@ -713,6 +770,12 @@ impl Model {
                     _ => RichInput::default(),
                 };
                 self.send_rich(field(self.language, &data, "text")?, rich, time)
+            }
+            "avatar" => {
+                let image = data
+                    .get_mut("image")
+                    .context(self.language.text("Invalid input.", "入力が不正です。"))?;
+                self.set_avatar(serde_json::from_value(image.take())?)
             }
             "retract" => {
                 self.sync_room_block()?;
@@ -879,7 +942,7 @@ impl Model {
                 return Ok(admission);
             }
         }
-        // Retain the per-post withdrawal receipt, not the session's message-signing key.
+        // Keep per-post receipts so older clients using this database can still withdraw.
         let receipt = (j.room.history && !rec.dead() && rec.author == j.author).then(|| {
             let proof = digest("engawa/v1/withdraw", &[id.as_bytes()]);
             hex::encode(j.key.sign(proof.as_bytes()).to_bytes())
@@ -916,18 +979,8 @@ impl Model {
                 )?;
             }
         }
-        // Persist directory metadata with the first retained item, so a room learned
-        // in the background can be restored without having ever been viewed.
         if j.room.history && retained {
-            if j.room.owner.is_some() {
-                tx.execute(
-                    "UPDATE managed_rooms SET visited=1 WHERE id=?1 AND visited=0",
-                    [room],
-                )?;
-            } else {
-                tx.execute("INSERT INTO rooms(id,name,touched) VALUES(?1,?2,?3) ON CONFLICT(id) DO UPDATE SET touched=MAX(touched,excluded.touched)",
-                    params![room, j.room.name, rec.stamp])?;
-            }
+            Self::retain_room_metadata(tx, &j.room, rec.stamp)?;
         }
         if let Some(tx) = live_tx.take() {
             tx.commit()?;
@@ -1106,18 +1159,36 @@ impl Model {
             .or_else(|| self.background.get(id))
     }
 
+    // Keep the directory entry when a background subscription learns signed state.
+    fn retain_room_metadata(db: &Connection, room: &Room, time: i64) -> Result<()> {
+        if room.owner.is_some() {
+            db.execute(
+                "UPDATE managed_rooms SET visited=1 WHERE id=?1 AND visited=0",
+                [&room.id],
+            )?;
+        } else {
+            db.execute(
+                "INSERT INTO rooms(id,name,touched) VALUES(?1,?2,?3)
+                 ON CONFLICT(id) DO UPDATE SET touched=MAX(touched,excluded.touched)",
+                params![room.id, room.name, time],
+            )?;
+        }
+        Ok(())
+    }
+
     fn background_snapshot(&self) -> Result<Cmd> {
         let time = now();
         let mut stmt = self.durable.prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM records WHERE room=?1 AND stamp>?2 AND (dead=0 OR stamp>?3))",
+            "SELECT EXISTS(SELECT 1 FROM records WHERE room=?1 AND stamp>?2 AND (dead=0 OR stamp>?3))
+             OR EXISTS(SELECT 1 FROM room_profiles WHERE room=?1)",
         )?;
         let mut rooms = Vec::with_capacity(self.background.len());
         for j in self.background.values() {
-            let has_history = stmt.query_row(
+            let holding = stmt.query_row(
                 params![j.room.id, time - self.history.age_ms(), time - WEEK],
                 |r| r.get::<_, bool>(0),
             )?;
-            rooms.push((j.room.clone(), has_history));
+            rooms.push((j.room.clone(), holding));
         }
         Ok(Cmd::SyncRooms(rooms))
     }
@@ -1166,7 +1237,7 @@ impl Model {
                     changed = true;
                 }
             } else {
-                let mut room = Joined::new(room.clone(), time, &self.session);
+                let mut room = Joined::from_session(room.clone(), time, &self.session);
                 room.offer_after = self.offer_progress.remove(&id);
                 self.background.insert(id, room);
                 changed = true;
@@ -1308,21 +1379,34 @@ impl Model {
             }
             Event::Ready(id) => {
                 let foreground = self.joined.as_ref().is_some_and(|j| j.room.id == id);
-                if self.room_context(&id).is_some_and(|j| j.room.history)
+                let joined = if foreground {
+                    self.joined.as_mut()
+                } else {
+                    self.background.get_mut(&id)
+                };
+                if let Some(j) = joined
                     && preferences::available(&self.durable, &id)?
                 {
-                    if let Some(j) = self.background.get_mut(&id) {
+                    if !foreground {
                         j.subscribed = true;
                     }
+                    j.last_profile_hello = Some(time);
                     let mut cmds = self.offers_room(&id, time, true)?;
+                    cmds.extend(self.profile_offer(&id, time)?);
                     cmds.push(room_send(&id, foreground, Packet::Hello.encode()?));
                     return Ok(cmds);
                 }
             }
             Event::Idle(id) => {
+                if let Some(j) = self.joined.as_mut().filter(|j| j.room.id == id) {
+                    j.last_profile_hello = None;
+                    j.last_profile_offer = None;
+                }
                 if let Some(j) = self.background.get_mut(&id) {
                     j.subscribed = false;
                     j.last_offer = None;
+                    j.last_profile_hello = None;
+                    j.last_profile_offer = None;
                 }
             }
             Event::Room(id, bytes) => {
@@ -1355,7 +1439,18 @@ impl Model {
                             self.apply_room(&id, r, &bytes)?;
                         }
                     }
-                    Packet::Hello if j.room.history => return self.offers_room(&id, time, true),
+                    Packet::Hello => {
+                        let mut cmds = self.offers_room(&id, time, true)?;
+                        cmds.extend(self.profile_offer(&id, time)?);
+                        return Ok(cmds);
+                    }
+                    Packet::Profile(update) => self.receive_avatar(&id, update, &bytes)?,
+                    Packet::ProfileOffer(items) if crate::profile::valid_page(&items) => {
+                        return self.profile_packets(&id, avatars::Transfer::Need(items));
+                    }
+                    Packet::ProfileNeed(items) if crate::profile::valid_page(&items) => {
+                        return self.profile_packets(&id, avatars::Transfer::Serve(items));
+                    }
                     Packet::Offer(items) if j.room.history && items.len() <= PAGE => {
                         let mut stmt = self
                             .durable
@@ -1462,6 +1557,7 @@ impl Model {
         self.offer_progress
             .retain(|id, _| self.listings.contains_key(id));
         updates.extend(self.refresh_background(time, None, true)?);
+        let mut profile_hellos = Vec::new();
         if let Some(j) = self.joined.as_mut() {
             if j.room.history && profile_changed {
                 Self::refresh(&self.durable, j, time, self.history)?;
@@ -1475,13 +1571,19 @@ impl Model {
             // Reconcile again after dropped packets without continuously replaying chat bodies.
             let restart =
                 j.last_offer.is_some_and(|s| s <= time - 60_000) && j.offer_after.is_none();
+            if j.profile_hello_due(time) {
+                profile_hellos.push((j.room.id.clone(), true));
+            }
             updates.extend(self.offers(time, restart)?);
         }
         let backgrounds: Vec<_> = self
             .background
-            .iter()
+            .iter_mut()
             .filter(|(_, j)| j.subscribed)
             .map(|(id, j)| {
+                if j.profile_hello_due(time) {
+                    profile_hellos.push((id.clone(), false));
+                }
                 (
                     id.clone(),
                     j.last_offer.is_some_and(|s| s <= time - 60_000) && j.offer_after.is_none(),
@@ -1494,6 +1596,13 @@ impl Model {
                 Ok(batch) => updates.extend(batch),
                 Err(e) => eprintln!("engawa: background history synchronization failed: {e:#}"),
             }
+        }
+        for (room, foreground) in profile_hellos {
+            match self.profile_offer(&room, time) {
+                Ok(batch) => updates.extend(batch),
+                Err(e) => eprintln!("engawa: avatar synchronization failed: {e:#}"),
+            }
+            updates.push(room_send(&room, foreground, Packet::Hello.encode()?));
         }
         Ok(updates)
     }
