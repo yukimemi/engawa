@@ -461,6 +461,30 @@ fn withdrawal_precedes_post_and_survives_restart_and_replay() -> Result<()> {
 }
 
 #[test]
+fn stale_dashboard_room_cannot_send_or_leave_another_room() -> Result<()> {
+    let dir = tempdir()?;
+    let mut model = public_model(dir.path())?;
+    let previous = enter(&mut model, "First room", false)?;
+    let current = enter(&mut model, "Current room", false)?;
+
+    assert!(
+        model
+            .action("send", json!({"room": previous, "text": "Stale draft"}))
+            .is_err()
+    );
+    assert!(model.action("leave", json!({"room": previous})).is_err());
+    let state = model.state()?;
+    assert_eq!(state["room"], current);
+    assert_eq!(state["messages"], json!([]));
+
+    model.action("send", json!({"room": current, "text": "Current draft"}))?;
+    assert_eq!(model.state()?["messages"][0]["text"], "Current draft");
+    model.action("leave", json!({"room": current}))?;
+    assert_eq!(model.state()?["room"], Value::Null);
+    Ok(())
+}
+
+#[test]
 fn ephemeral_chat_never_writes_to_profile_or_sends_history() -> Result<()> {
     let dir = tempdir()?;
     let mut m = public_model(dir.path())?;

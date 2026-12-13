@@ -14,6 +14,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from playwright.sync_api import expect, sync_playwright
 
+from browser_actions import copy_room_invite, create_room, open_sender_actions
 from browser_invite import Static, stop_node
 from rich_messages import image
 
@@ -29,6 +30,29 @@ def cached_size(page, room, post, store='blobs'):
         tx.onabort = () => { db.close(); reject(tx.error); };
       };
     })''', [room, post, store])
+
+
+def rich_action(message, action):
+    menu = message.locator('.rich-actions')
+    menu.locator('summary').click()
+    menu.locator(f'[data-action={action}]').click()
+
+
+def sender_key(message):
+    menu = open_sender_actions(message)
+    key = menu.locator('code').inner_text()
+    menu.locator('summary').click()
+    return key
+
+
+def repost(page, message):
+    rich_action(message, 'reply_to')
+    draft = page.locator('#rich-draft')
+    expect(draft).to_contain_text('Reply to:')
+    rich_action(message, 'repost_of')
+    expect(draft).to_contain_text('Repost of:')
+    expect(draft).not_to_contain_text('Reply to:')
+    page.locator('#send').click()
 
 
 def smoke(binary, relay):
@@ -57,35 +81,32 @@ def smoke(binary, relay):
         host.set_default_timeout(30000)
         guest.set_default_timeout(30000)
         host.goto(session['url'] + '/#token=' + session['token'])
-        host.locator('#open-create').click()
-        host.locator('#name').fill('Rich messages')
-        host.locator('#policy').select_option('on')
-        host.locator('#create button').click()
+        create_room(host, 'Rich messages', history=True)
         host.locator('#draft').fill('See https://example.com <script>')
-        host.locator('#compose button[type=submit]').click()
-        host.locator('#room-options').click()
-        host.locator('#invite-link').locator('xpath=ancestor::details[1]').locator('summary').click()
-        expect(host.locator('#invite-link')).not_to_have_value('', timeout=60000)
-        invite = host.locator('#invite-link').input_value()
-        host.locator('#close-room-options').click()
+        host.locator('#send').click()
+        invite = copy_room_invite(host)
         room = parse_qs(urlsplit(invite).fragment)['room'][0]
         guest.goto(invite)
         guest.locator('#join').click()
         original = guest.locator('#messages li').filter(has=guest.get_by_text('See https://example.com <script>', exact=True))
         expect(original.locator('p a')).to_have_attribute('href', 'https://example.com/', timeout=60000)
         expect(original.locator('p a')).to_have_attribute('rel', 'noopener noreferrer')
-        original.locator('.rich-actions > summary').click()
-        original.locator('.rich-actions button').nth(0).click()
-        expect(guest.locator('#rich-draft')).to_be_visible()
+        rich_action(original, 'reply_to')
+        expect(guest.locator('#rich-draft')).to_contain_text('Reply to:')
         guest.locator('#draft').fill('A reply')
         guest.locator('#send').click()
         reply = host.locator('#messages li').filter(has=host.get_by_text('A reply', exact=True))
         expect(reply.locator('.rich-context:not([role=status])')).to_contain_text('See https://example.com')
-        reply.locator('.rich-actions button').nth(1).click()
+        rich_action(reply, 'reply_to')
+        host.locator('#draft').fill('A reply from the desktop')
+        host.locator('#send').click()
+        desktop_reply = guest.locator('#messages li').filter(has=guest.get_by_text('A reply from the desktop', exact=True))
+        expect(desktop_reply.locator('.rich-context').filter(has_text='Reply to:')).to_contain_text('A reply')
+        rich_action(reply, 'mentions')
         host.locator('#draft').fill('A mention')
-        host.locator('#compose button[type=submit]').click()
+        host.locator('#send').click()
         expect(guest.locator('#messages li').filter(has=guest.get_by_text('A mention', exact=True)).locator('.mentioned')).to_be_visible()
-        guest_key = reply.get_attribute('data-sender')
+        guest_key = sender_key(reply)
         host.locator('#draft').fill('@' + guest_key[:12])
         expect(host.locator(f'#mention-suggestions [data-key="{guest_key}"]')).to_be_visible()
         host.locator('#draft').press('Escape')
@@ -96,13 +117,13 @@ def smoke(binary, relay):
         expect(host.locator('#rich-draft')).to_be_visible()
         host.locator('#draft').press('End')
         host.locator('#draft').press_sequentially('Desktop mention')
-        host.locator('#compose button[type=submit]').click()
+        host.locator('#send').click()
         expect(guest.locator('#messages li').filter(has_text='Desktop mention').locator('.mentioned')).to_be_visible()
-        # Select a participant directly from the mobile composer, without opening a post menu.
+        host_key = sender_key(original)
+        # Select a participant directly from the mobile composer.
         guest.locator('#draft').fill('@')
         options = guest.locator('#mention-suggestions:not([hidden]) [role=option]')
         expect(options.first).to_be_visible()
-        host_key = host.locator('#messages li').filter(has=host.get_by_text('See https://example.com <script>', exact=True)).get_attribute('data-sender')
         guest.locator('#draft').fill('@' + host_key[:12])
         option = guest.locator(f'#mention-suggestions [data-key="{host_key}"]')
         expect(option).to_be_visible()
@@ -112,18 +133,15 @@ def smoke(binary, relay):
         guest.locator('#draft').press_sequentially('Mobile mention')
         guest.locator('#send').click()
         expect(host.locator('#messages li').filter(has_text='Mobile mention').locator('.mentioned')).to_be_visible()
-        original.locator('.rich-actions > summary').click()
-        original.locator('.rich-actions button').nth(0).click()
-        original.locator('.rich-actions > summary').click()
-        original.locator('.rich-actions button').nth(2).click()
-        expect(guest.locator('#rich-draft')).not_to_contain_text('Reply to')
-        guest.locator('#send').click()
-        expect(host.locator('#messages li .rich-context').filter(has_text='See https://example.com')).to_have_count(2)
+        repost(guest, original)
+        expect(host.locator('#messages li .rich-context').filter(has_text='Repost of:')).to_contain_text('See https://example.com')
+        repost(host, reply)
+        expect(guest.locator('#messages li .rich-context').filter(has_text='Repost of:').filter(has_text='A reply')).to_have_count(1)
         raw = image()
         assert len(raw) > 1024 * 1024
         host.locator('#image-file').set_input_files({'name': 'fixture.png', 'mimeType': 'image/png', 'buffer': raw})
         host.locator('#draft').fill('Image test')
-        host.locator('#compose button[type=submit]').click()
+        host.locator('#send').click()
         received = guest.locator('#messages li').filter(has=guest.get_by_text('Image test', exact=True))
         expect(received.locator('.image-toggle')).to_be_visible()
         expect(received.locator('.message-image')).to_be_hidden()
@@ -172,7 +190,7 @@ def smoke(binary, relay):
         assert cached_size(guest, room, post) == len(raw)
         fallback.locator('.image-toggle').click()
         expect(fallback.locator('.message-image')).to_be_visible(timeout=90000)
-    print('PASS: desktop and mobile browser rich messages, direct mention completion, automatic thumbnails and explicit original transfers')
+    print('PASS: cross-browser replies, reposts, mentions, automatic thumbnails and explicit original transfers')
 
 
 if __name__ == '__main__':

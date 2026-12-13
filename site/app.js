@@ -2,7 +2,12 @@ import {publicVeranda, listVerandas, getVeranda, saveJoined, saveOwned, renameVe
 
 import {language, languageKey, savedLanguage, saveLanguage, initializeLabels, renderLanguage, msg, parts, label, UiError, diagnostic} from './language.js';
 
+const nativeMode = document.querySelector('meta[name="engawa-native"]');
 initializeLabels();
+if (nativeMode) {
+  renderLanguage(nativeMode.content);
+  document.documentElement.classList.add('native');
+}
 const $ = id => document.getElementById(id);
 const utf8 = new TextEncoder();
 const invalid = msg('invalidInvite');
@@ -31,9 +36,10 @@ const maxRetryDelay = 30_000, watchdogWindow = 55_000;
 
 // History model. The base entry is the current view (lobby, picker or invitation review).
 // Every transient screen above it owns exactly one in-document entry, in the order of
-// levels(): room, then one sheet (settings or picker), then child dialogs. The UI is the
-// source of truth; history follows it. Entries carry only a document key, view revision,
-// position and kind, and their URL is always cleanBase(), never an invitation or key.
+// levels(): room (Pages only), then one sheet (settings or picker), then child dialogs.
+// Native room selection belongs to the shared node, not to this tab's history.
+// The UI is the source of truth; history follows it. Entries carry only a document key,
+// view revision, position and kind. Their URL is always cleanBase(), never an invitation or key.
 const trail = [];
 let navSkip = 0, navLock = false, leaving = false, roomExit = null;
 const navWaiters = [];
@@ -46,7 +52,7 @@ function levels() {
   const s = session, room = s?.currentRoom;
   if (roomExit && !(roomExit.session === s && room?.id === roomExit.id)) roomExit = null;
   const out = [];
-  if ((s?.guest || s?.recovering) && room && !roomExit) out.push('room');
+  if (!nativeMode && (s?.guest || s?.recovering) && room && !roomExit) out.push('room');
   if (settings.open) out.push('settings');
   if (dialog.open) out.push('picker');
   if (prefs.open) out.push('prefs');
@@ -122,7 +128,8 @@ function leaveRoom() {
     retrySession(s, true);
     return Promise.resolve(true);
   }
-  return mutate(s => s.guest.leave_room(), s => { s.mode = 'lobby'; roomExit = {session: s, id}; }, false);
+  return mutate(s => s.guest.leave_room(), s => { s.mode = 'lobby'; roomExit = {session: s, id}; },
+    {needsConnection: false, changesRoomInvite: true});
 }
 
 async function leaveByHistory() {
@@ -157,8 +164,12 @@ function navigateForward(pos, kind) {
     if (kind === 'picker' && !dialog.open && !settings.open && !prefs.open && !manage.open && !createDialog.open) {
       trail.push('picker'); openPicker(); return;
     }
-    if (kind === 'settings' && trail.length === 1 && trail[0] === 'room' && !settings.open && !dialog.open && !prefs.open) {
-      trail.push('settings'); openSettings($('open-settings')); return;
+    if (kind === 'settings' && !settings.open && !dialog.open && !prefs.open) {
+      const inRoom = nativeMode ? trail.length === 0 && session?.currentRoom
+        : trail.length === 1 && trail[0] === 'room';
+      if (inRoom) {
+        trail.push('settings'); openSettings($('open-settings')); return;
+      }
     }
   }
   // Anything else cannot be restored (a room, a child dialog, a stale view): step back again.
@@ -328,7 +339,7 @@ function openSettings(trigger, identity = false) {
   } else $('close-settings').focus();
 }
 $('open-settings').onclick = () => openSettings($('open-settings'));
-$('posting-identity').onclick = () => openSettings($('posting-identity'), true);
+$('posting-identity').onclick = () => openSettings($('posting-identity'), !nativeMode);
 $('close-settings').onclick = () => closeSettings();
 settings.oncancel = e => { e.preventDefault(); closeSettings(); };
 function openCreateDialog() {
@@ -495,12 +506,13 @@ function changePortableTrip(forget) {
     if (s.currentRoom?.id !== id) return;
     clearTripCode();
     label($('portable-status'), msg(forget ? 'portableForgotten' : 'portableSaved'));
-  }, false);
+  }, {needsConnection: false});
 }
 $('import-trip').onclick = () => changePortableTrip(false);
 $('forget-trip').onclick = () => changePortableTrip(true);
 
 window.addEventListener('storage', e => {
+  if (nativeMode) return;
   if (e.key === languageKey || e.key === null) changeLanguage(savedLanguage());
   if (invite && (e.key === identityKey || e.key === null)) loadIdentity();
   if (e.key === 'engawa-room-pref-change' || e.key === null) refreshInviteRoom();
@@ -510,7 +522,7 @@ window.addEventListener('storage', e => {
   }
 });
 
-const archiveChanges = typeof BroadcastChannel === 'function' ? new BroadcastChannel('engawa.device-history') : null;
+const archiveChanges = !nativeMode && typeof BroadcastChannel === 'function' ? new BroadcastChannel('engawa.device-history') : null;
 async function refreshArchive() {
   const s = session;
   if (s?.start) {
@@ -651,7 +663,7 @@ function roomPref(action) {
       if (action === 'alias' && $('pref-alias').value === value) aliasEdited = false;
       label($('pref-notice'), msg('prefSaved'));
     }
-  }, false);
+  }, {needsConnection: false, changesRoomInvite: action === 'block' && session.currentRoom?.id === r.id});
 }
 $('pref-alias-form').onsubmit = e => { e.preventDefault(); roomPref('alias'); };
 for (const action of ['mute', 'block', 'show']) $('pref-' + action).onclick = () => roomPref(action);
@@ -712,6 +724,7 @@ function controls() {
   label($('connection-indicator'), msg(s?.roomConnected ? 'chatConnected' : 'chatNoPeers'));
   $('room-prompt').hidden = !split || inRoom;
   label($('veranda-name'), invite ? display : msg('choose'));
+  if (nativeMode) label($('native-veranda'), display);
   $('connection').hidden = !invite?.external || !!s;
   const roomLabel = room ? '#' + (room.alias || room.name) : msg('room');
   label($('room-name'), roomLabel);
@@ -727,8 +740,9 @@ function controls() {
   if (settings.open && focused === $('current-room-prefs') && $('current-room-prefs').hidden) $('close-settings').focus();
   $('rename-room').disabled = !!s?.busy || !$('rename-name').value.trim();
   $('close-room').disabled = !!s?.busy;
-  $('share-room').hidden = !inRoom || s.recovering || !s.guest || !s.relay;
-  if (!$('room-link').hidden && $('room-link').value !== directLink()) {
+  const roomLink = directLink();
+  $('share-room').hidden = !roomLink;
+  if (!$('room-link').hidden && $('room-link').value !== roomLink) {
     $('room-link').hidden = true;
     $('room-link').value = '';
   }
@@ -738,9 +752,13 @@ function controls() {
   $('save-veranda').hidden = !(ready && invite.id !== publicVeranda.id && (invite.external || invite.forgotten) && !invite.hostSeed);
   $('save-veranda').disabled = !!s?.saving || !!s?.saved;
   $('saving-note').hidden = $('save-veranda').hidden;
-  const route = shareRoute();
-  $('share-veranda').hidden = !route;
-  if (!route || (!$('manual-share').hidden && $('share-link').value !== inviteLink(route))) {
+  const link = lobbyLink();
+  $('share-veranda').hidden = !link;
+  if (nativeMode) {
+    $('native-share-warning').hidden = !s?.source.label || !(link || roomLink);
+    $('native-public-note').hidden = !s?.hasDirectory || !!s.source.label;
+  }
+  if (!link || (!$('manual-share').hidden && $('share-link').value !== link)) {
     $('manual-share').hidden = true;
     $('share-link').value = '';
   }
@@ -758,13 +776,13 @@ function controls() {
   }
   label($('join'), msg(invite?.direct ? 'joinRoom' : 'joinRooms'));
   $('open-lobby').hidden = !invite?.direct || retryMode === 'lobby';
-  $('retry').hidden = s ? (!s.guest && !s.recovering) || s.connected && !s.recovering : !retryMode;
+  $('retry').hidden = s ? (!s.guest && !s.recovering) || (nativeMode ? !s.nativeOffline : s.connected && !s.recovering) : !retryMode;
   $('retry').disabled = retryMode === 'direct' && !!directUnavailable;
   label($('retry'), msg(inRoom ? 'retryConnection' : (s?.mode || retryMode) === 'lobby' ? 'retryVeranda' : 'retryRoom'));
   const live = inRoom && room?.history === false;
   label($('back-to-lobby'), msg(split ? (live ? 'leaveDeselect' : 'deselect') : (live ? 'leaveRoom' : 'backRooms')));
   $('live-exit-note').hidden = !live;
-  $('back-to-lobby').disabled = !!s?.busy;
+  $('back-to-lobby').disabled = !!s?.busy || !!nativeMode && !ready;
   $('directory').hidden = !directory;
   const browsing = ready && lobby && (split || !s.room) && !s.busy;
   $('open-create').disabled = !browsing;
@@ -895,7 +913,7 @@ function setView(source, root = false) {
   closeSheets();
   hidePicker();
   invite = source;
-  if (invite) loadIdentity();
+  if (invite && !nativeMode) loadIdentity();
   if (invite?.external) {
     const {veranda, name, history} = invite.data;
     label($('invite-target'), invite.direct ? `${veranda ?? publicVeranda.label} / #${name}` : msg('roomsTarget', veranda ?? publicVeranda.label));
@@ -931,6 +949,24 @@ function checkedInvite(module, data) {
 }
 
 async function prepare() {
+  if (nativeMode) {
+    const fragment = new URLSearchParams(location.hash.slice(1));
+    const supplied = fragment.get('token');
+    history.replaceState(history.state, '', cleanBase());
+    if (session) return;
+    let token = supplied;
+    try {
+      if (supplied && /^[a-f0-9]{32}$/.test(supplied)) sessionStorage.setItem('engawa.token', supplied);
+      if (supplied === null) token = sessionStorage.getItem('engawa.token');
+    } catch { /* Opening the terminal URL still works without session storage. */ }
+    if (!token || !/^[a-f0-9]{32}$/.test(token)) {
+      label($('status'), msg('nativeMissingToken'));
+      return;
+    }
+    setView({nativeToken: token});
+    connect('lobby');
+    return;
+  }
   const url = new URL(location.href), request = ++routeRequest;
   pendingRoute = url.href;
   const root = !url.hash && !url.search && !url.username && !url.password;
@@ -1171,7 +1207,7 @@ function moderate(s, roomId, action, value) {
     label($('moderation-status'), msg('rulesSaved'));
     if (!dialog.open && document.activeElement === document.body)
       (settings.open ? $('room-moderation').querySelector('summary') : messages).focus({preventScroll: true});
-  }, false);
+  }, {needsConnection: false});
 }
 
 $('filter-word').oninput = controls;
@@ -1349,7 +1385,8 @@ const thumbnailObserver = new IntersectionObserver(entries => {
 messages.addEventListener('scroll', pumpThumbnails);
 function pumpThumbnails() {
   const s = session;
-  if (!s?.guest || s.recovering || !s.currentRoom || s.busy || document.hidden || !navigator.onLine) return;
+  if (!s?.guest || s.recovering || !s.currentRoom || s.busy || document.hidden ||
+      (nativeMode ? !s.ready : !navigator.onLine)) return;
   for (const node of thumbnailQueue) {
     if (thumbnailActive >= 2) break;
     if (!mediaRow(node) || node.thumbnailAttempted) { thumbnailQueue.delete(node); continue; }
@@ -1366,7 +1403,7 @@ async function fetchThumbnail(node, owner, guest) {
   if (following) messages.scrollTop = messages.scrollHeight;
   try {
     const payload = JSON.parse(await guest.thumbnail(node.dataset.id));
-    if (owner !== session || guest !== owner.guest || epoch !== roomEpoch || network !== mediaEpoch || !navigator.onLine || !mediaRow(node)) return;
+    if (owner !== session || guest !== owner.guest || epoch !== roomEpoch || network !== mediaEpoch || (!nativeMode && !navigator.onLine) || !mediaRow(node)) return;
     node.thumbnailUrl = imageObjectUrl(payload, maxThumbnailBytes, thumbnailTypes);
     image.src = node.thumbnailUrl; image.hidden = !!node.imageUrl;
     status.hidden = true;
@@ -1519,7 +1556,7 @@ function renderRooms(list, records) {
       row.append(settings);
       b.onclick = () => {
         if (owner === session && row.isConnected && !b.disabled && r.id !== session.room && confirmRoomChange()) {
-          mutate(s => s.guest.enter(r.id));
+          mutate(s => s.guest.enter(r.id), undefined, {changesRoomInvite: true});
         }
       };
     }
@@ -1558,6 +1595,10 @@ function holdHostLock(peer) {
 async function startSession(s, source, controller, update) {
   const {module, lobby, direct, hostSeed} = source;
   const signal = controller.signal;
+  if (nativeMode) {
+    const {startNative} = await import('./native.js');
+    return startNative(source.nativeToken, update, signal);
+  }
   if (source.builtin) return module.join_public(update, signal);
   if (!hostSeed) return s.mode === 'lobby' ? module.join_lobby(lobby, update, signal) : module.join(direct, update, signal);
   s.release ??= await holdHostLock(source.route.peer);
@@ -1567,7 +1608,7 @@ async function startSession(s, source, controller, update) {
 
 function connectingStatus(s) {
   const source = s.source;
-  label($('status'), msg(source.builtin ? 'publicConnecting' : source.hostSeed ? 'hostConnecting' : s.mode === 'lobby' ? 'verandaConnecting' : 'roomConnecting'));
+  label($('status'), msg(nativeMode ? 'nativeConnecting' : source.builtin ? 'publicConnecting' : source.hostSeed ? 'hostConnecting' : s.mode === 'lobby' ? 'verandaConnecting' : 'roomConnecting'));
 }
 
 function connect(mode, release) {
@@ -1662,7 +1703,18 @@ function applySnapshot(s, snapshot) {
   s.connected = snapshot.connected;
   s.roomConnected = snapshot.roomConnected;
   s.statusDetail = snapshot.statusDetail;
-  s.ready = s.source.builtin ? snapshot.ready : snapshot.connected;
+  s.ready = nativeMode || s.source.builtin ? snapshot.ready : snapshot.connected;
+  if (nativeMode) {
+    s.source.label = snapshot.veranda;
+    s.nativeOffline = snapshot.nativeOffline;
+    s.nativeLobbyInvite = snapshot.nativeLobbyInvite;
+    s.nativeRoomInvite = snapshot.nativeRoomInvite;
+    if (!snapshot.nativeOffline) {
+      label($('posting-as'), snapshot.identity?.name
+        ? (snapshot.identity.trip ? msg('withTrip', snapshot.identity.name) : snapshot.identity.name)
+        : msg('anonymous'));
+    }
+  }
   s.publicInvite = snapshot.publicInvite;
   s.archive = snapshot.archive;
   s.relay = snapshot.relay;
@@ -1731,7 +1783,7 @@ async function beginAttempt(s) {
     }
     s.start = startSession(s, source, controller, data => {
       if (session !== s || s.controller !== controller) return;
-      const snapshot = JSON.parse(data);
+      const snapshot = nativeMode ? data : JSON.parse(data);
       if (s.guest) applySnapshot(s, snapshot);
       else s.pendingSnapshot = snapshot;
     });
@@ -1752,7 +1804,7 @@ async function beginAttempt(s) {
     } else {
       retryMode = s.mode;
       stop();
-      label($('status'), msg(source.builtin ? 'publicFailed' : source.hostSeed ? 'hostFailed' : s.mode === 'lobby' ? 'verandaFailed' : 'roomFailed'));
+      label($('status'), msg(nativeMode ? 'nativeFailed' : source.builtin ? 'publicFailed' : source.hostSeed ? 'hostFailed' : s.mode === 'lobby' ? 'verandaFailed' : 'roomFailed'));
       error(diagnostic(e));
       controls();
     }
@@ -1762,7 +1814,17 @@ async function beginAttempt(s) {
 function resumeSession() {
   refreshInviteRoom();
   const s = session;
-  if (!s || document.hidden || !navigator.onLine) return;
+  if (!s || document.hidden) return;
+  if (nativeMode) {
+    if (s.guest) {
+      // Another tab may have changed the local node's selected room.
+      s.ready = false;
+      s.guest.resume();
+      controls();
+    }
+    return;
+  }
+  if (!navigator.onLine) return;
   const now = Date.now();
   if (s.guest) {
     if (now >= s.resumeAt && now - s.resumeAt < 1_000) return;
@@ -1779,7 +1841,7 @@ setInterval(() => {
   const now = Date.now(), elapsed = now - watchdogAt;
   watchdogAt = now;
   const s = session;
-  if (!s || document.hidden || !navigator.onLine) return;
+  if (!s || nativeMode || document.hidden || !navigator.onLine) return;
   if (elapsed > 15_000 || elapsed < 0) {
     resumeSession();
     return;
@@ -1793,10 +1855,11 @@ setInterval(() => {
   } else if (s.restoreRoom) restoreSelection(s);
 }, 5_000);
 
-async function mutate(action, accepted, needsConnection = true) {
+async function mutate(action, accepted, {needsConnection = true, changesRoomInvite = false} = {}) {
   const s = session;
-  if (!s?.guest || s.recovering || (needsConnection && !s.ready) || s.busy) return false;
+  if (!s?.guest || s.recovering || ((nativeMode || needsConnection) && !s.ready) || s.busy) return false;
   const controller = s.controller;
+  if (nativeMode && changesRoomInvite) s.nativeRoomInvite = '';
   s.busy = true; error(); controls();
   let ok = false;
   try {
@@ -1848,9 +1911,11 @@ $('save-veranda').onclick = async () => {
     if (session === s) { s.saving = false; controls(); }
   }
 };
-function shareRoute() {
-  if (!session?.guest || session.recovering || !session.ready) return null;
-  return invite.builtin ? session.publicInvite : invite.route;
+function lobbyLink() {
+  if (!session?.guest || session.recovering || !session.ready) return '';
+  if (nativeMode) return session.nativeLobbyInvite ?? '';
+  const route = invite.builtin ? session.publicInvite : invite.route;
+  return route ? inviteLink(route) : '';
 }
 
 function inviteLink(route) {
@@ -1859,7 +1924,9 @@ function inviteLink(route) {
 
 function directLink() {
   const s = session, room = s?.currentRoom;
-  if (!s?.guest || !room || !s.relay) return '';
+  if (!s?.guest || !room || s.recovering) return '';
+  if (nativeMode) return s.ready ? s.nativeRoomInvite ?? '' : '';
+  if (!s.relay) return '';
   const route = invite.builtin ? s.publicInvite : invite.route;
   if (!route) return '';
   const fields = {v: room.owner ? route.v + 2 : route.v, room: room.id, name: room.name,
@@ -1908,22 +1975,22 @@ $('rename-form').onsubmit = event => {
   const room = managedRoom(), name = $('rename-name').value.trim();
   if (room && name) {
     label($('manage-notice'), '');
-    mutate(s => s.guest.rename_room(room.id, name), () => $('rename-form').reset(), false);
+    mutate(s => s.guest.rename_room(room.id, name), () => $('rename-form').reset(),
+      {needsConnection: false, changesRoomInvite: true});
   }
 };
 $('close-room').onclick = () => {
   const room = managedRoom();
   if (room && window.confirm(msg('closeConfirm', room.name)) && managedRoom()?.id === room.id) {
     label($('manage-notice'), '');
-    mutate(s => s.guest.close_room(room.id), undefined, false);
+    mutate(s => s.guest.close_room(room.id), undefined, {needsConnection: false, changesRoomInvite: true});
   }
 };
 
 $('share-veranda').onclick = async () => {
   const s = session;
-  const route = shareRoute();
-  if (!route) return;
-  const link = inviteLink(route);
+  const link = lobbyLink();
+  if (!link) return;
   $('share-link').value = link;
   $('manual-share').hidden = false;
   try {
@@ -1937,7 +2004,8 @@ $('share-veranda').onclick = async () => {
 };
 $('join').onclick = () => connect(invite?.direct ? 'direct' : 'lobby');
 $('retry').onclick = () => {
-  if (session) retrySession(session, true);
+  if (nativeMode && session?.guest) session.guest.resume();
+  else if (session) retrySession(session, true);
   else connect(retryMode);
 };
 $('open-lobby').onclick = () => connect('lobby');
@@ -1961,7 +2029,7 @@ $('create').onsubmit = e => {
     $('create').reset();
     if (createDialog.open) createDialog.close();
     $('room-name').focus();
-  });
+  }, {changesRoomInvite: true});
 };
 for (const list of [$('rooms'), $('hidden-rooms')]) {
   list.onkeydown = e => {
@@ -2025,6 +2093,7 @@ window.addEventListener('hashchange', () => {
 window.addEventListener('pageshow', resumeSession);
 window.addEventListener('online', () => { resumeSession(); pumpThumbnails(); });
 window.addEventListener('offline', () => {
+  if (nativeMode) return;
   mediaEpoch++;
   // Let the active endpoint observe the loss, but never start a new endpoint while offline.
   session?.guest?.resume();

@@ -20,6 +20,8 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 
 from playwright.sync_api import expect, sync_playwright
 
+from browser_actions import assert_not_room_owner, copy_room_invite, create_room, open_sender_actions, rename_room
+
 
 class Static(SimpleHTTPRequestHandler):
     def log_message(self, *_):
@@ -54,14 +56,6 @@ def check_retention(writer, reader, lobby_url, phone_label, *, private=False):
         page.locator('#join').click()
         expect(page.locator('#directory')).to_be_visible(timeout=60000)
 
-    def create_room(page, name, history):
-        if not page.locator('#name').is_visible():
-            page.locator('#open-create').click()
-        page.locator('#name').fill(name)
-        page.locator('#history').select_option('on' if history else 'off')
-        page.locator('#create button[type=submit]').click()
-        expect(page.locator('#room-name')).to_contain_text(name)
-
     def enter(page, name):
         page.locator('#rooms button').filter(has_text=name).click()
         expect(page.locator('#room-name')).to_contain_text(name)
@@ -74,7 +68,7 @@ def check_retention(writer, reader, lobby_url, phone_label, *, private=False):
     retained_name = 'retention-history' if private else '質問'
     live_name = 'retention-live' if private else 'もくもく'
     if private:
-        create_room(writer, retained_name, True)
+        create_room(writer, retained_name, history=True)
     else:
         enter(writer, retained_name)
     post(writer, 'A wrote this alone')
@@ -111,7 +105,7 @@ def check_retention(writer, reader, lobby_url, phone_label, *, private=False):
     writer.locator('#back-to-lobby').click()
 
     if private:
-        create_room(reader, live_name, False)
+        create_room(reader, live_name, history=False)
     else:
         enter(reader, live_name)
     post(reader, 'Live only, never restored')
@@ -145,43 +139,29 @@ def check_lobby(engine, host, guest, room_url, lobby_url, desktop_room, phone_la
         check_retention(guest, other, lobby_url, phone_label, private=private)
         # Create the room on a phone: its advertised endpoint is not the inviting PC.
         phone_room = 'from-phone-' + secrets.token_hex(5)
-        if not guest.locator('#name').is_visible():
-            guest.locator('#open-create').click()
-        guest.locator('#name').fill(phone_room)
-        guest.locator('#history').select_option('on')
-        guest.locator('#create button[type=submit]').click()
-        guest.locator('#open-settings').click()
-        expect(guest.locator('#room-management')).to_be_visible()
-        guest.locator('#share-room').click()
-        phone_invite = guest.locator('#room-link').input_value()
-        guest.locator('#close-settings').click()
+        create_room(guest, phone_room, history=True)
+        phone_invite = copy_room_invite(guest)
         phone_fields = parse_qs(urlsplit(phone_invite).fragment)
         assert phone_fields['v'] in (['3'], ['4'])
         assert set(json.loads(phone_fields['owner'][0])) == {'key', 'revision', 'closed', 'signature'}
-        other.locator('#rooms button').filter(has_text=phone_room).click(timeout=60000)
-        expect(host.locator('#title')).to_contain_text(desktop_room)
+        other.locator('#rooms button[data-room-id]').filter(has_text=phone_room).click(timeout=60000)
+        expect(host.locator('#room-name')).to_have_text('#' + desktop_room)
         other.locator('#draft').fill('a different mobile peer joined')
         other.locator('#send').click()
         expect(guest.locator('#messages')).to_contain_text('a different mobile peer joined', timeout=30000)
         expect(host.locator('#messages')).not_to_contain_text('a different mobile peer joined')
-        host.locator('#rooms button').filter(has_text=phone_room).click(timeout=60000)
-        expect(host.locator('#title')).to_contain_text(phone_room)
+        host.locator('#rooms button[data-room-id]').filter(has_text=phone_room).click(timeout=60000)
+        expect(host.locator('#room-name')).to_have_text('#' + phone_room)
         expect(host.locator('#messages')).to_contain_text('a different mobile peer joined', timeout=60000)
         host.locator('#draft').fill('desktop joined the phone-created room')
-        host.locator('#compose button[type=submit]').click()
+        host.locator('#send').click()
         expect(other.locator('#messages')).to_contain_text('desktop joined the phone-created room', timeout=30000)
-        host.locator('#room-options').click()
-        expect(host.locator('#room-options-dialog')).to_be_visible()
-        expect(host.locator('#management')).to_be_hidden()
-        host.locator('#close-room-options').click()
-        expect(other.locator('#room-management')).to_be_hidden()
-        guest.locator('#open-settings').click()
-        guest.locator('#room-management').click()
+        for page in (host, other):
+            assert_not_room_owner(page)
         renamed = phone_room + '-renamed'
-        guest.locator('#rename-name').fill(renamed)
-        guest.locator('#rename-room').click()
+        rename_room(guest, renamed)
         expect(other.locator('#room-name')).to_have_text('#' + renamed, timeout=60000)
-        expect(host.locator('#title')).to_contain_text(renamed, timeout=60000)
+        expect(host.locator('#room-name')).to_have_text('#' + renamed, timeout=60000)
         expect(other.locator('#messages')).to_contain_text('desktop joined the phone-created room')
         guest.once('dialog', lambda d: d.dismiss())
         guest.locator('#close-room').click()
@@ -241,26 +221,33 @@ def check_private_invite(engine, invite, lobby_url, key, name):
         probe.close()
 
 
+def open_room_filters(page):
+    page.locator('#open-settings').click()
+    panel = page.locator('#room-moderation')
+    if panel.get_attribute('open') is None:
+        panel.locator('summary').click()
+    return panel.locator('#moderation-rules')
+
+
 def desktop_filters(host, guest):
     message = 'Same handle, another device'
     original = host.locator('#messages li').filter(has_text=message)
-    rules = host.locator('#room-rules')
-    original.locator('.sender-filter').click()
-    host.locator('#mute').click()
+    open_sender_actions(original).locator('[data-action=mute]').click()
     expect(original).to_have_count(0)
     expect(guest.locator('#messages')).to_contain_text(message)
     expect(host.locator('#messages')).to_contain_text('Hello from the desktop')
-    rules.get_by_role('button').click()
+    rules = open_room_filters(host)
+    rules.locator('[data-kind=muted] [data-action=allow]').click()
     expect(original).to_be_visible()
     host.locator('#filter-word').fill('another device')
-    host.locator('#add-word button').click()
+    host.locator('#add-word').click()
     expect(original).to_have_count(0)
-    rules.get_by_role('button').click()
+    rules.locator('[data-action=remove_word]').click()
     expect(original).to_be_visible()
-    host.locator('#close-room-options').click()
-    original.locator('.sender-filter').click()
+    host.locator('#close-settings').click()
+    sender = open_sender_actions(original)
     host.once('dialog', lambda dialog: dialog.accept())
-    host.locator('#block').click()
+    sender.locator('[data-action=block]').click()
     expect(original).to_have_count(0)
     guest.locator('#draft').fill('Not stored by the blocking profile')
     guest.locator('#send').click()
@@ -269,24 +256,20 @@ def desktop_filters(host, guest):
     # allowing this key proves that a block did not discard the withdrawal.
     guest.locator('#messages li').filter(has_text=message).locator('.retract').click()
     expect(guest.locator('#messages li').filter(has_text=message)).to_have_count(0)
-    rules.get_by_role('button').click()
+    rules = open_room_filters(host)
+    rules.locator('[data-kind=blocked] [data-action=allow]').click()
     expect(rules.locator('li')).to_have_count(0)
+    host.locator('#close-settings').click()
     expect(original).to_have_count(0)
-    host.locator('#close-room-options').click()
 
 
 def phone_filters(host, guest):
     body = 'Before the phone joined'
     row = guest.locator('#messages li').filter(has_text=body)
-    row.locator('.sender-actions > summary').click()
-    row.locator('[data-action=mute]').click()
+    open_sender_actions(row).locator('[data-action=mute]').click()
     expect(row).to_have_count(0)
     expect(host.locator('#messages')).to_contain_text(body)
-    guest.locator('#open-settings').click()
-    panel = guest.locator('#room-moderation')
-    if not panel.evaluate('(el) => el.open'):
-        panel.locator('summary').click()
-    rules = panel.locator('#moderation-rules')
+    rules = open_room_filters(guest)
     rules.locator('[data-action=allow]').click()
     expect(row).to_be_visible()
     guest.locator('#filter-word').fill('phone joined')
@@ -295,11 +278,11 @@ def phone_filters(host, guest):
     rules.locator('[data-action=remove_word]').click()
     expect(row).to_be_visible()
     guest.locator('#close-settings').click()
-    row.locator('.sender-actions > summary').click()
+    sender = open_sender_actions(row)
     guest.once('dialog', lambda dialog: dialog.accept())
-    row.locator('[data-action=block]').click()
+    sender.locator('[data-action=block]').click()
     expect(row).to_have_count(0)
-    guest.locator('#open-settings').click()
+    rules = open_room_filters(guest)
     # No untrusted user data or another profile's rules should change with language.
     guest.locator('#language').select_option('en')
     expect(rules.locator('[data-kind=blocked]')).to_have_count(1)
@@ -389,14 +372,26 @@ def smoke(binary, relay, base=None, private=False, *, portable=False, check_pref
         guest.set_default_timeout(60000)
         requests = []
         guest.on('request', lambda req: requests.append(req.url))
+        host.add_init_script('AbortSignal.any = undefined; AbortSignal.timeout = undefined;')
         host.goto(session['url'] + '/#token=' + session['token'])
+        expect(host.locator('#directory')).to_be_visible(timeout=30000)
+        assert host.url == session['url'] + '/', 'dashboard did not clear the session fragment'
+        expect(host.locator('html')).to_have_attribute('lang', 'ja')
+        expect(host.locator('#show-picker')).to_be_hidden()
+        expect(host.locator('#language-setting')).to_be_hidden()
+        assert session['token'] not in host.content()
         if private:
-            expect(host.locator('#welcome-create')).to_be_visible(timeout=30000)
+            host.set_viewport_size({'width': 390, 'height': 700})
+            expect(host.locator('#directory')).to_be_visible()
+            expect(host.locator('#room-prompt')).to_be_hidden()
+            host.set_viewport_size({'width': 1100, 'height': 800})
+            expect(host.locator('#prompt-create')).to_be_visible(timeout=30000)
             expect(host.locator('#rooms li')).to_have_count(0)
+            assert key not in host.content()
         else:
             expect(host.locator('#rooms li')).to_have_count(3, timeout=30000)
-        host.locator('#lobby-invite-details > summary').click()
-        field = host.locator('#lobby-invite-url')
+        host.locator('#share-veranda').click()
+        field = host.locator('#share-link')
         expect(field).to_have_value(invite_pattern, timeout=60000)
         lobby_url = field.input_value()
         fields = parse_qs(urlsplit(lobby_url).fragment)
@@ -406,12 +401,14 @@ def smoke(binary, relay, base=None, private=False, *, portable=False, check_pref
             assert fields['key'] == [key] and fields['veranda'] == [veranda]
         assert set(fields) == expected and fields['kind'] == ['lobby'] and fields['v'] == ['2' if private else '1']
         assert lobby_url.startswith(base + '#') and session['token'] not in lobby_url
-        host.locator('#open-create').click()
         name = 'phone-' + secrets.token_hex(6)
-        host.locator('#name').fill(name)
-        host.locator('#policy').select_option('on')
-        host.locator('#create button').click()
-        expect(host.locator('#title')).to_have_text('#' + name)
+        create_room(host, name, history=True)
+        host.locator('#open-settings').click()
+        expect(host.locator('#room-management')).to_be_visible()
+        for control in ('#show-picker', '#language-setting', '#identity-settings', '#session-menu'):
+            expect(host.locator(control)).to_be_hidden()
+        host.locator('#close-settings').click()
+        expect(host.locator('#posting-as')).to_contain_text('ゆき')
         host.set_viewport_size({'width': 1100, 'height': 800})
         expect(host.locator('#directory')).to_be_visible()
         host.locator('#draft').fill('Before the phone joined')
@@ -422,12 +419,8 @@ def smoke(binary, relay, base=None, private=False, *, portable=False, check_pref
         expect(host.locator('#draft')).to_have_value('Before the phone joined')
         host.set_viewport_size({'width': 1100, 'height': 800})
         expect(host.locator('#directory')).to_be_visible()
-        host.locator('#compose button[type=submit]').click()
-        host.locator('#room-options').click()
-        host.locator('#invite-link').locator('xpath=ancestor::details[1]').locator('summary').click()
-        expect(host.locator('#invite-link')).to_have_value(invite_pattern, timeout=60000)
-        invite = host.locator('#invite-link').input_value()
-        host.locator('#close-room-options').click()
+        host.locator('#send').click()
+        invite = copy_room_invite(host, invite_pattern)
         assert invite.startswith(base + '#') and session['token'] not in invite
         fields = parse_qs(urlsplit(invite).fragment)
         assert fields['v'] == ['4' if private else '3']
@@ -481,7 +474,7 @@ def smoke(binary, relay, base=None, private=False, *, portable=False, check_pref
             print('PASS: phone imports the native trip, reloads, posts without taking ownership, and restores its original trip')
             return
         host.locator('#draft').fill('Hello from the desktop')
-        host.locator('#compose button[type=submit]').click()
+        host.locator('#send').click()
         expect(guest.locator('#messages')).to_contain_text('Hello from the desktop', timeout=20000)
         guest.locator('#messages li').filter(has_text='こんにちは from the phone').locator('.retract').click()
         expect(remote).to_have_count(0, timeout=20000)
@@ -489,13 +482,12 @@ def smoke(binary, relay, base=None, private=False, *, portable=False, check_pref
         desktop_filters(host, guest)
         phone_filters(host, guest)
         renamed = name + '-native-rename'
-        host.locator('#room-options').click()
-        host.locator('#management > summary').click()
-        host.locator('#new-name').fill(renamed)
-        host.locator('#rename button').click()
-        host.locator('#close-room-options').click()
+        rename_room(host, renamed)
+        expect(host.locator('#room-name')).to_have_text('#' + renamed)
+        host.locator('#manage-done').click()
+        host.locator('#close-settings').click()
         expect(guest.locator('#room-name')).to_have_text('#' + renamed, timeout=60000)
-        expect(guest.locator('#room-management')).to_be_hidden()
+        assert_not_room_owner(guest)
         expect(guest.locator('#messages')).to_contain_text('Before the phone joined')
         # Restart from the original direct link; the known revision, not the URL label, wins.
         guest.goto('about:blank')

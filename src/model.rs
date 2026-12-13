@@ -467,9 +467,13 @@ impl Model {
             })
             .collect();
         let (invite, lobby_invite) = self.invites();
+        let identity = self
+            .identity
+            .as_ref()
+            .map(|(name, key)| json!({"name": name, "trip": key.is_some()}));
         Ok(
             json!({"language": self.language, "rooms": rooms, "hidden_rooms": hidden_rooms, "room": current, "current_room":current_room, "moderation": self.joined.as_ref().map(|j| &j.policy.rules), "messages": messages, "status": self.status,
-            "history": self.history, "rich_messages": true,
+            "history": self.history, "rich_messages": true, "identity": identity,
             "veranda": self.veranda_name, "invite": invite, "lobby_invite": lobby_invite}),
         )
     }
@@ -639,6 +643,16 @@ impl Model {
     }
 
     pub fn action(&mut self, op: &str, mut data: Value) -> Result<Vec<Cmd>> {
+        if matches!(op, "send" | "leave") && data.get("room").is_some() {
+            let room = field(self.language, &data, "room")?;
+            ensure!(
+                self.joined.as_ref().is_some_and(|j| j.room.id == room),
+                self.language.text(
+                    "The active room changed. Try again from the current room.",
+                    "開いている部屋が変わりました。現在の部屋からやり直してください。",
+                )
+            );
+        }
         let time = now();
         match op {
             "room-pref" => self.room_pref(

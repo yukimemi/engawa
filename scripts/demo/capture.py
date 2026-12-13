@@ -45,7 +45,7 @@ addEventListener('DOMContentLoaded', () => {
 """
 
 
-# Capture-only polish: the header status line is a long local peer address.
+# Capture-only polish: the detailed status contains a long local peer address.
 HIDE_STATUS = """
 addEventListener('DOMContentLoaded', () => document.head.append(
   Object.assign(document.createElement('style'), {textContent: '#status { visibility: hidden }'})));
@@ -151,6 +151,7 @@ class Stage:
         self.cursor = self.home
 
     async def glide(self, locator):
+        await locator.scroll_into_view_if_needed()
         box = await locator.bounding_box()
         await self.glide_to(box["x"] + min(box["width"] / 2, 120), box["y"] + box["height"] / 2)
 
@@ -181,7 +182,11 @@ async def scenario(stage, mika, rust, coffee):
     await stage.glide(rust)
     await asyncio.sleep(0.5)
     await rust.click()
+    await expect(page.locator("#room-name")).to_have_text("#Rust")
     await expect(page.locator("#messages li")).to_have_count(3)
+    menu = page.locator("#messages .rich-actions").first
+    await expect(menu.locator("summary")).to_be_visible()
+    await expect(menu.locator(".rich-menu")).to_be_hidden()
     await asyncio.sleep(0.7)
     await stage.scroll(to_bottom=True)
     await asyncio.sleep(2.0)
@@ -191,7 +196,7 @@ async def scenario(stage, mika, rust, coffee):
     mine = "Count me in. Happy to review the loader PR later."
     await draft.press_sequentially(mine, delay=TYPE_DELAY_MS)
     await asyncio.sleep(0.4)
-    send = page.locator("#compose button[type=submit]")
+    send = page.locator("#send")
     await stage.glide(send)
     await send.click()
     await expect(page.locator("#messages li").last).to_contain_text(mine)
@@ -203,10 +208,12 @@ async def scenario(stage, mika, rust, coffee):
     await asyncio.sleep(2.2)
     await stage.scroll(to_bottom=False)
     await asyncio.sleep(0.3)
-    leave = page.locator("#leave")
-    await stage.glide(leave)
-    await leave.click()
-    await expect(page.locator("#welcome")).to_be_visible()
+    back = page.locator("#back-to-lobby")
+    await stage.glide(back)
+    await back.click()
+    await expect(page.locator("#chat")).to_be_hidden()
+    await expect(page.locator("#directory")).to_be_visible()
+    await expect(page.locator("#room-prompt")).to_be_visible()
     await stage.glide_to(*stage.home)
     await asyncio.sleep(0.8)
 
@@ -225,10 +232,11 @@ async def capture(aoi, mika, videos, secrets):
         page = await context.new_page()
         opened = time.monotonic()
         await page.goto(f"{aoi.url}/#token={aoi.token}")
-        rooms = page.locator("#rooms li > button:first-child")
+        rooms = page.locator("#rooms button[data-room-id]")
         rust, coffee = rooms.filter(has_text="#Rust"), rooms.filter(has_text="#Coffee break")
-        await expect(rust).to_be_visible(timeout=30000)
-        await expect(coffee).to_be_visible(timeout=30000)
+        await expect(page.locator("#room-prompt")).to_be_visible(timeout=30000)
+        await expect(rust).to_be_enabled(timeout=30000)
+        await expect(coffee).to_be_enabled(timeout=30000)
         if "token" in page.url:
             raise SystemExit("the dashboard kept its session credential in the address")
         stage = Stage(page)

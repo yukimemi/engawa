@@ -32,7 +32,7 @@ def main(test_relay=None):
             raise SystemExit(build.returncode)
     if wasm is None:
         raise SystemExit("Cargo did not emit a browser guest .wasm")
-    shutil.copytree(GUEST / "site", dest, dirs_exist_ok=True)
+    shutil.copytree(ROOT / "site", dest, dirs_exist_ok=True)
     shutil.copytree(ROOT / "assets", dest / "assets", dirs_exist_ok=True)
     subprocess.run([os.environ.get("WASM_BINDGEN", "wasm-bindgen"), "--target", "web", "--no-typescript",
                     "--out-name", "engawa_browser", "--out-dir", str(dest / "pkg"), str(wasm)], check=True)

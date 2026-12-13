@@ -1,4 +1,7 @@
 const copy = {
+  nativeMissingToken: ["Reopen the dashboard by running engawa web in your terminal.", "ターミナルから engawa web を実行して開き直してください。"],
+  nativeConnecting: ["Connecting to the local Engawa node…", "この端末の engawa に接続中…"],
+  nativeFailed: ["Could not connect to the local Engawa node.", "この端末の engawa に接続できませんでした。"],
   invalidInvite: ["This invitation is invalid. Ask the person who invited you for a new link.", "招待リンクが正しくありません。招待した人から新しいリンクを受け取ってください。"],
   storageError: ["Could not read or save this browser’s veranda list. Allow site data and try again.", "このブラウザーの縁側一覧を読み書きできませんでした。サイトデータの保存を許可して、もう一度お試しください。"],
   lockError: ["This browser cannot host safely. Open the veranda in a browser that supports Web Locks.", "このブラウザーでは安全にホストできません。Web Locks に対応したブラウザーで開いてください。"],
