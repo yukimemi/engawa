@@ -17,6 +17,7 @@ def run():
              for c, name in [('b', 'First'), ('c', 'Second')]]
     current = rooms[0]
     pending = []
+    posts = []
     hold_state = False
 
     def reply_state(route):
@@ -51,6 +52,9 @@ def run():
                 current = None
             hold_state = True
             route.fulfill(status=200)
+        elif path == '/api/send':
+            posts.append((current['id'], request.post_data_json))
+            route.fulfill(status=200)
         else:
             base = root if path.startswith('/assets/') else root / 'site'
             route.fulfill(path=base / path.lstrip('/'))
@@ -64,12 +68,16 @@ def run():
 
     with sync_playwright() as pw:
         browser = pw.webkit.launch()
-        page = browser.new_page(viewport={'width': 1280, 'height': 800})
-        page.set_default_timeout(4000)
-        page.route('http://localhost/**', serve)
-        page.add_init_script("Object.defineProperty(AbortSignal, 'any', {value: undefined})")
+        context = browser.new_context(viewport={'width': 1280, 'height': 800})
+        context.set_default_timeout(4000)
+        context.route('http://localhost/**', serve)
+        context.add_init_script("Object.defineProperty(AbortSignal, 'any', {value: undefined})")
+        url = f'http://localhost/#token={token}'
+        other = context.new_page()
+        other.goto(url)
+        page = context.new_page()
         page.on('dialog', lambda dialog: dialog.accept())
-        page.goto(f'http://localhost/#token={token}')
+        page.goto(url)
         loc = page.locator
         expect(loc('#rooms li')).to_have_count(2)
         expect(loc('#room-name')).to_have_text('#First')
@@ -83,8 +91,11 @@ def run():
         assert_invite(current)
         loc('#close-settings').click()
 
+        def is_state(request):
+            return urlsplit(request.url).path == '/api/state'
+
         def refreshing_state(request):
-            return hold_state and urlsplit(request.url).path == '/api/state'
+            return hold_state and is_state(request)
 
         with page.expect_request(refreshing_state):
             rename_room(page, 'Renamed')
@@ -107,12 +118,61 @@ def run():
         expect(loc('#room-name')).to_have_text('#Second')
         loc('#open-settings').click()
         assert_invite(current)
+        loc('#close-settings').click()
 
+        draft, send = loc('#draft'), loc('#send')
+        draft.fill('Only for the second room')
+        expect(send).to_be_enabled()
+        held = []
+        page.route('**/api/state', lambda route: held.append(route))
+
+        def resume_tab():
+            # Deliver the visibility notification deterministically in headless WebKit.
+            page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+
+        with page.expect_request(is_state):
+            resume_tab()
+        expect(send).to_be_disabled()
+        expect(draft).to_have_value('Only for the second room')
+        reply_state(held.pop())
+        expect(send).to_be_enabled()
+        expect(draft).to_have_value('Only for the second room')
+
+        # Leave a pre-resume poll in flight while the other tab changes the room.
+        stale = page.wait_for_event('request', predicate=is_state)
+        first = rooms[0]['id']
+        with other.expect_request(refreshing_state):
+            other.locator(f'#rooms button[data-room-id="{first}"]').click()
+        release_state()
+        expect(other.locator('#room-name')).to_have_text('#Renamed')
+
+        with page.expect_event('requestfailed', predicate=lambda request: request == stale):
+            with page.expect_request(is_state):
+                resume_tab()
+        expect(loc('#room-name')).to_have_text('#Second')
+        expect(draft).to_have_value('Only for the second room')
+        expect(send).to_be_disabled()
+        draft.press('Control+Enter')
+        reply_state(held[-1])
+        page.unroute('**/api/state')
+        expect(loc('#room-name')).to_have_text('#Renamed')
+        expect(draft).to_have_value('')
+        assert not posts
+
+        draft.fill('For the newly selected room')
+        expect(send).to_be_enabled()
+        with page.expect_response('**/api/send'):
+            send.click()
+        assert posts == [(first, {'text': 'For the newly selected room'})]
+        expect(draft).to_have_value('')
+
+        loc('#open-settings').click()
+        assert_invite(current)
         loc('#room-management').click()
         with page.expect_request(refreshing_state):
             loc('#close-room').click()
         loc('#manage-done').click()
-        expect(loc('#room-name')).to_have_text('#Second')
+        expect(loc('#room-name')).to_have_text('#Renamed')
         expect(loc('#share-room')).to_be_hidden()
         expect(loc('#room-link')).to_have_value('')
         release_state()

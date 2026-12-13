@@ -1805,7 +1805,17 @@ async function beginAttempt(s) {
 function resumeSession() {
   refreshInviteRoom();
   const s = session;
-  if (!s || document.hidden || !navigator.onLine) return;
+  if (!s || document.hidden) return;
+  if (nativeMode) {
+    if (s.guest) {
+      // Another tab may have changed the local node's selected room.
+      s.ready = false;
+      s.guest.resume();
+      controls();
+    }
+    return;
+  }
+  if (!navigator.onLine) return;
   const now = Date.now();
   if (s.guest) {
     if (now >= s.resumeAt && now - s.resumeAt < 1_000) return;

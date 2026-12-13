@@ -175,7 +175,9 @@ export async function startNative(token, update, signal) {
   }
 
   function resume() {
-    if (!reading && !writing) schedule(0);
+    // A response requested before the tab resumed cannot make it ready again.
+    if (reading) reading();
+    else if (!writing) schedule(0);
   }
 
   resume();
