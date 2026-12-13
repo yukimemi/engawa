@@ -167,8 +167,11 @@ impl Profile {
         let first = timeout(deadline, wire::response(&mut stream))
             .await
             .context("CLI peer did not reply; do not automatically repeat a send")?
-            .with_context(|| match op {
+            .with_context(|| match &op {
                 Operation::Watch { .. } => "watch disconnected; restart watch for a fresh snapshot",
+                Operation::Send { rich, .. } if rich.image.is_some() => {
+                    "CLI peer did not reply to the image send; restart `engawa peer` after upgrading and check whether the message was posted before retrying"
+                }
                 _ => "CLI peer did not reply; do not automatically repeat a send",
             })?;
         if let Some(path) = out {

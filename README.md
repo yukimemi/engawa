@@ -69,7 +69,7 @@ engawa send '#engawa-dev' 'Screenshot' --image screenshot.png
 engawa image '#engawa-dev' <message-id> --out screenshot.png
 ```
 
-Use `--keep-image-metadata` with `--image` to disable metadata removal for that attachment.
+Use `--keep-image-metadata` with `--image` to disable metadata removal for that attachment. After upgrading, restart any running `engawa peer` before sending an attachment. An older running peer rejects image sends from the updated CLI rather than sharing the unmodified file.
 
 Plain posts retain their original wire format. Clients without rich-message support cannot receive the new posts; upgrade them to see references and attachments. Do not downgrade a profile after it has saved rich posts: older clients cannot decode those records. Use an independent data directory if you need an older client.
 

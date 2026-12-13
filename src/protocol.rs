@@ -498,7 +498,9 @@ fn decode_upload(mime: &str, data: &str) -> Result<Vec<u8>> {
 pub(crate) struct PostImage {
     pub mime: String,
     pub data: String,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    // Always serialize the policy: older CLI peers must reject the unfamiliar
+    // field rather than silently share an unsanitized attachment.
+    #[serde(default)]
     pub keep_metadata: bool,
 }
 
