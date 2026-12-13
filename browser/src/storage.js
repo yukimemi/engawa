@@ -489,7 +489,7 @@ export function loadRoom(room, now) {
   });
 }
 
-// Read-only probe for existing retained history, withdrawal receipts, or floors.
+// Read-only probe for existing retained posts, withdrawals, floors, or profiles.
 // Never creates a room signing key or mutates storage.
 export function existingRooms(rooms, now) {
   const ids = Array.from(rooms);
@@ -510,8 +510,11 @@ export function existingRooms(rooms, now) {
           on(rank.getKey(IDBKeyRange.bound([room, 1, receiptCutoff, []], [room, 1, []], true, true)), receipt => {
             if (receipt !== undefined) { found.push(room); return done(); }
             on(floors.get(room), floor => {
-              if (floor && floor.stamp > receiptCutoff) found.push(room);
-              done();
+              if (floor && floor.stamp > receiptCutoff) { found.push(room); return done(); }
+              on(keys.get(profileClock(room)), revision => {
+                if (revision > 0) found.push(room);
+                done();
+              });
             });
           });
         });

@@ -340,8 +340,9 @@ impl Transcript {
         self.room.history
     }
 
-    pub fn has_history(&self) -> bool {
-        !self.entries.is_empty() || self.floor.is_some()
+    pub fn has_holdings(&self) -> bool {
+        self.retained()
+            && (!self.entries.is_empty() || self.floor.is_some() || !self.profiles.is_empty())
     }
 
     #[cfg(test)]

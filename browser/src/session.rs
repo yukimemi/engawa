@@ -81,6 +81,121 @@ impl Subscription {
     }
 }
 
+struct LiveIdentity {
+    // Hosting may reuse an endpoint key across sessions. Live posting keys must
+    // have the same lifetime as the revision counter, not the endpoint key.
+    key: SecretKey,
+    revision: u64,
+}
+
+impl LiveIdentity {
+    fn new() -> Self {
+        Self {
+            key: SecretKey::generate(),
+            revision: 0,
+        }
+    }
+
+    fn transcript(&self, room: Room, now: i64) -> Transcript {
+        let secret = blake3::keyed_hash(&self.key.to_bytes(), room.id.as_bytes());
+        Transcript::new(room, now, SigningKey::from_bytes(secret.as_bytes()))
+    }
+
+    fn prepare(
+        &self,
+        t: &Transcript,
+        image: Option<String>,
+        explicit: bool,
+    ) -> Result<Option<Update>> {
+        let previous = t.profiles.get(t.author());
+        let unchanged = match previous {
+            Some(old) => old.image == image,
+            // After eviction this key may still have an avatar on other peers.
+            // Publish the saved removal without waiting to hear the old avatar.
+            None => image.is_none() && self.revision == 0,
+        };
+        if !explicit && unchanged {
+            return Ok(None);
+        }
+        let revision =
+            next_avatar_revision(self.revision.max(previous.map_or(0, |old| old.revision)))?;
+        Ok(Some(t.profile_update(revision, image)))
+    }
+
+    fn publish(&mut self, t: &mut Transcript, update: Update) {
+        self.revision = update.revision;
+        t.apply_profile(update);
+    }
+}
+
+#[cfg(test)]
+mod avatar_regressions {
+    use super::*;
+
+    #[test]
+    fn live_avatar_replacement_and_removal_outlive_transcript_eviction() -> Result<()> {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        use image::{Rgb, RgbImage, codecs::jpeg::JpegEncoder};
+
+        fn image(color: [u8; 3]) -> Option<String> {
+            let mut bytes = Vec::new();
+            JpegEncoder::new(&mut bytes)
+                .encode_image(&RgbImage::from_pixel(64, 64, Rgb(color)))
+                .unwrap();
+            Some(STANDARD.encode(bytes))
+        }
+
+        let room = Room::new("live cache eviction", false)?;
+        let mut live = LiveIdentity::new();
+        let mut receiver = Transcript::new(room.clone(), 0, SigningKey::from_bytes(&[7; 32]));
+        let mut evicted = live.transcript(room.clone(), 0);
+        let mut newest = None;
+        for color in [[240, 0, 0], [0, 240, 0]] {
+            let update = live.prepare(&evicted, image(color), true)?.unwrap();
+            live.publish(&mut evicted, update.clone());
+            assert!(update.verified(&room.id));
+            assert!(receiver.apply_profile(update.clone()));
+            newest = Some(update);
+        }
+        drop(evicted);
+        let mut fresh = live.transcript(room.clone(), 0);
+        let replacement = live.prepare(&fresh, image([0, 0, 240]), false)?.unwrap();
+        assert_eq!(fresh.author(), newest.as_ref().unwrap().author);
+        assert!(replacement.verified(&room.id));
+        live.publish(&mut fresh, replacement.clone());
+        assert!(receiver.apply_profile(replacement.clone()));
+
+        // Clearing the saved preference while the transcript is absent must
+        // send a removal even before a peer has told us what it still holds.
+        let fresh = live.transcript(room.clone(), 0);
+        let removal = live.prepare(&fresh, None, false)?.unwrap();
+        assert!(removal.verified(&room.id));
+        assert!(receiver.apply_profile(removal));
+        assert!(!receiver.apply_profile(replacement));
+        assert!(!receiver.apply_profile(newest.unwrap()));
+        assert!(
+            receiver
+                .profiles
+                .get(fresh.author())
+                .unwrap()
+                .image
+                .is_none()
+        );
+        assert_ne!(
+            LiveIdentity::new().transcript(room, 0).author(),
+            fresh.author()
+        );
+        Ok(())
+    }
+}
+
+fn next_avatar_revision(revision: u64) -> Result<u64> {
+    revision.checked_add(1).context(tr(
+        "The avatar revision limit has been reached",
+        "アバターの更新上限に達しました",
+    ))
+}
+
 struct Joined {
     scope: String,
     sub: Subscription,
@@ -245,12 +360,33 @@ impl Joined {
     }
 
     // None applies the already saved preference; Some is an explicit edit.
-    async fn set_avatar(&mut self, choice: Option<Option<String>>) -> Result<Option<Vec<u8>>> {
+    async fn set_avatar(
+        &mut self,
+        choice: Option<Option<String>>,
+        live: &mut LiveIdentity,
+    ) -> Result<Option<Vec<u8>>> {
         self.refresh_if_stale().await?;
         let t = &mut self.transcript;
         if t.moderation.rules.is_blocked(t.author()) {
             ensure!(choice.is_none(), storage::Rejection::Blocked.message());
             return Ok(None);
+        }
+        if !t.retained() {
+            let explicit = choice.is_some();
+            let image = match choice {
+                Some(image) => image,
+                None => storage::avatar_choice().await?,
+            };
+            let Some(update) = live.prepare(t, image, explicit)? else {
+                return Ok(None);
+            };
+            let wire = Packet::Profile(update.clone()).encode()?;
+            if explicit {
+                storage::save_avatar(&self.scope, &t.room().id, t.author(), update.image.clone())
+                    .await?;
+            }
+            live.publish(t, update);
+            return Ok(Some(wire));
         }
         loop {
             let image = match &choice {
@@ -261,28 +397,9 @@ impl Joined {
             if choice.is_none() && previous.and_then(|old| old.image.as_ref()) == image.as_ref() {
                 return Ok(None);
             }
-            let revision = previous
-                .map_or(0, |old| old.revision)
-                .checked_add(1)
-                .context(tr(
-                    "The avatar revision limit has been reached",
-                    "アバターの更新上限に達しました",
-                ))?;
+            let revision = next_avatar_revision(previous.map_or(0, |old| old.revision))?;
             let update = t.profile_update(revision, image);
             let wire = Packet::Profile(update.clone()).encode()?;
-            if !t.retained() {
-                if choice.is_some() {
-                    storage::save_avatar(
-                        &self.scope,
-                        &t.room().id,
-                        t.author(),
-                        update.image.clone(),
-                    )
-                    .await?;
-                }
-                t.apply_profile(update);
-                return Ok(Some(wire));
-            }
 
             let revision = storage::merge_profile(
                 &self.scope,
@@ -491,6 +608,7 @@ enum Notice {
     MetadataSaved,
     HistorySaved,
     HistoryFailed,
+    ProfileSaveFailed,
 }
 
 impl Notice {
@@ -512,6 +630,10 @@ impl Notice {
             Self::HistoryFailed => tr(
                 "Left the room because history could not be saved. Check site data permissions and free space.",
                 "履歴を保存できず、部屋を退出しました。サイトデータ設定と空き容量を確認してください",
+            ),
+            Self::ProfileSaveFailed => tr(
+                "Could not save a received avatar. Check site data permissions and free space.",
+                "受信したアバターを保存できませんでした。サイトデータ設定と空き容量を確認してください。",
             ),
         }
     }
@@ -536,6 +658,7 @@ pub struct Session {
     last_correction: Option<time::Instant>,
     direct: bool,
     live_budget: Option<crate::transcript::SharedBudget>,
+    live_avatars: LiveIdentity,
     lobby: Option<LobbyState>,
     room: Option<Joined>,
     notice: Option<Notice>,
@@ -705,6 +828,7 @@ impl Session {
             last_correction: None,
             direct: direct.is_some(),
             live_budget: None,
+            live_avatars: LiveIdentity::new(),
             lobby: None,
             room: None,
             notice: None,
@@ -1131,8 +1255,7 @@ impl Session {
             t.update_room(&room);
             t
         } else {
-            let secret = blake3::keyed_hash(&self.key.to_bytes(), room.id.as_bytes());
-            Transcript::new(room, now(), SigningKey::from_bytes(secret.as_bytes()))
+            self.live_avatars.transcript(room, now())
         };
         if !transcript.retained() {
             transcript.budget = Some(
@@ -1265,7 +1388,7 @@ impl Session {
             .room
             .as_mut()
             .with_context(|| tr("Join a room first", "入室していません"))?;
-        let wire = room.set_avatar(choice).await?;
+        let wire = room.set_avatar(choice, &mut self.live_avatars).await?;
         if let Some(wire) = wire {
             if room.sub.rx.is_joined() {
                 // Already saved. The next inventory retries delivery after disconnection.
@@ -1300,7 +1423,7 @@ impl Session {
         };
         joined.refresh_if_stale().await?;
         joined.transcript.expire(now());
-        if !joined.transcript.has_history() {
+        if !joined.transcript.has_holdings() {
             return Ok(());
         }
         let room = joined.transcript.room();
@@ -1387,7 +1510,7 @@ impl Session {
             last_profile_offer: None,
         };
         joined.refresh_if_stale().await?;
-        self.remember_history(&joined).await?;
+        self.remember_holdings(&joined).await?;
         if !self
             .management
             .entries
@@ -1403,10 +1526,9 @@ impl Session {
         Ok(())
     }
 
-    // Once synchronization actually saves history, retain the verified directory
-    // metadata across restarts just as for an explicitly visited retained room.
-    async fn remember_history(&mut self, joined: &Joined) -> Result<bool> {
-        if !joined.transcript.retained() || !joined.transcript.has_history() {
+    // Keep directory metadata across restarts even when only profiles remain.
+    async fn remember_holdings(&mut self, joined: &Joined) -> Result<bool> {
+        if !joined.transcript.has_holdings() {
             return Ok(false);
         }
         let topic = joined.sub.topic;
@@ -1510,7 +1632,7 @@ impl Session {
         if let Ok(event) = event
             && let Ok((_, true)) = self.process_room_event(&mut joined, event, false).await
         {
-            let remembered = self.remember_history(&joined).await;
+            let remembered = self.remember_holdings(&joined).await;
             if remembered.is_ok()
                 && !self
                     .management
@@ -2108,7 +2230,33 @@ impl Session {
                     return Ok((false, true));
                 };
                 let packet = match packet {
-                    Packet::Profile(update) => return Ok((r.receive_profile(update).await?, true)),
+                    Packet::Profile(update) => {
+                        return match r.receive_profile(update).await {
+                            Ok(changed) => {
+                                if foreground
+                                    && changed
+                                    && matches!(self.notice, Some(Notice::ProfileSaveFailed))
+                                {
+                                    self.notice = None;
+                                }
+                                Ok((changed, true))
+                            }
+                            Err(_) if self.prefs.blocked_now(&r.transcript.room().id).await? => {
+                                self.refresh_prefs().await?;
+                                if foreground {
+                                    self.notice = Some(Notice::Blocked);
+                                }
+                                Ok((true, false))
+                            }
+                            // The failed transaction changed nothing. Keep the room open and
+                            // let the next inventory request the still-missing update again.
+                            Err(_) if foreground => {
+                                self.notice = Some(Notice::ProfileSaveFailed);
+                                Ok((true, true))
+                            }
+                            Err(err) => Err(err),
+                        };
+                    }
                     other => other,
                 };
                 let reloaded = if matches!(

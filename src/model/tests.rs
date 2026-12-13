@@ -1800,7 +1800,7 @@ fn profile_only_background_room_is_advertised_without_presence_or_posts() -> Res
         crate::profile::Update::new(&SigningKey::from_bytes(&[13; 32]), &room.id, 2, None);
     forged.author.clone_from(&update.author);
     let stamp = (now() / 1000) as u64;
-    model.event(Event::Lobby(room.clone(), stamp))?;
+    model.event(Event::Lobby(room.clone(), notice_signer(), stamp))?;
     model.event(Event::Room(
         room.id.clone(),
         Packet::Profile(forged).encode()?,

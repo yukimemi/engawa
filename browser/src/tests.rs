@@ -25,6 +25,22 @@ fn incoming(ledger: &mut Transcript, packet: Packet, time: i64) -> Vec<Packet> {
 }
 
 #[test]
+fn retained_avatar_removal_is_a_holding_without_posts() {
+    let time = 2 * WEEK;
+    for retained in [false, true] {
+        let room = Room::new("only a removal", retained).unwrap();
+        let mut guest = new_transcript(room.clone(), time);
+        assert!(!guest.has_holdings());
+        let sender = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+        let removal = crate::profile::Update::new(&sender, &room.id, 2, None);
+        assert!(guest.apply_profile(removal));
+        guest.expire(time + 2 * WEEK);
+        assert!(messages(&guest).is_empty());
+        assert_eq!(guest.has_holdings(), retained);
+    }
+}
+
+#[test]
 fn browser_avatar_sync_replaces_profiles_and_relays_removals_without_the_owner() {
     use base64::{Engine, engine::general_purpose::STANDARD};
     use image::{ImageFormat, Rgb, RgbImage};

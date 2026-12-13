@@ -18,6 +18,8 @@ import tempfile
 from aiohttp import web, WSMsgType
 from playwright.async_api import expect, async_playwright
 
+from avatars import png
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -119,8 +121,30 @@ async def run():
         relay.reject_next_connection = True
         await join_b.click(); await b.locator('#rooms button').filter(has_text=name).click(timeout=100000)
         await expect(b.locator('#messages')).to_contain_text('Before finding a neighbor',timeout=45000)
+        # Force the receiving browser's optional profile write to fail, then
+        # prove that the original room session can still exchange signed posts.
+        await b.evaluate('''() => {
+          const put = IDBObjectStore.prototype.put;
+          IDBObjectStore.prototype.put = function (...args) {
+            if (this.name === 'profiles') throw new DOMException('Avatar quota', 'QuotaExceededError');
+            return put.apply(this, args);
+          };
+          addEventListener('restore-profile-writes', () => { IDBObjectStore.prototype.put = put; },
+                           {once: true});
+        }''')
+        await a.locator('#open-settings').click()
+        async def upload_avatar(color):
+            await a.locator('#avatar-file').set_input_files(
+                {'name': 'avatar.png', 'mimeType': 'image/png', 'buffer': png(64, 64, color)})
+        await upload_avatar([220, 40, 40])
+        await expect(b.locator('#status')).to_contain_text('Could not save a received avatar', timeout=30000)
+        await expect(b.locator('#messages')).to_contain_text('Before finding a neighbor')
         await b.locator('#draft').fill('Found without any invitation'); await b.locator('#send').click()
         await expect(a.locator('#messages')).to_contain_text('Found without any invitation',timeout=30000)
+        await b.evaluate("dispatchEvent(new Event('restore-profile-writes'))")
+        await upload_avatar([40, 40, 220])
+        await expect(b.locator('#messages li').filter(has_text='Before finding a neighbor')
+                     .locator('.profile-avatar img')).to_be_visible(timeout=30000)
         assert relay.rejected is not None and relay.rejected in relay.subs
         assert not relay.rejected.closed, 'publication rejection disconnected discovery'
         assert len(relay.peers) >= 2, 'no independent presence announcements'

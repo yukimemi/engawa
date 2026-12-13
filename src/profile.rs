@@ -142,6 +142,10 @@ impl Profiles {
         self.0.len()
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     pub fn get(&self, author: &str) -> Option<&Update> {
         self.0.get(author)
     }
@@ -158,6 +162,9 @@ impl Profiles {
 
     pub fn offer(&self, room: &str, allowed: impl Fn(&str) -> bool) -> Result<Vec<Vec<u8>>> {
         let mut replies = Vec::new();
+        if self.is_empty() {
+            return Ok(replies);
+        }
         let mut page = Vec::with_capacity(PAGE);
         for update in self.0.values().filter(|update| allowed(&update.author)) {
             let (revision, digest) = update.rank(room);
