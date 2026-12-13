@@ -36,9 +36,10 @@ const maxRetryDelay = 30_000, watchdogWindow = 55_000;
 
 // History model. The base entry is the current view (lobby, picker or invitation review).
 // Every transient screen above it owns exactly one in-document entry, in the order of
-// levels(): room, then one sheet (settings or picker), then child dialogs. The UI is the
-// source of truth; history follows it. Entries carry only a document key, view revision,
-// position and kind, and their URL is always cleanBase(), never an invitation or key.
+// levels(): room (Pages only), then one sheet (settings or picker), then child dialogs.
+// Native room selection belongs to the shared node, not to this tab's history.
+// The UI is the source of truth; history follows it. Entries carry only a document key,
+// view revision, position and kind. Their URL is always cleanBase(), never an invitation or key.
 const trail = [];
 let navSkip = 0, navLock = false, leaving = false, roomExit = null;
 const navWaiters = [];
@@ -51,7 +52,7 @@ function levels() {
   const s = session, room = s?.currentRoom;
   if (roomExit && !(roomExit.session === s && room?.id === roomExit.id)) roomExit = null;
   const out = [];
-  if ((s?.guest || s?.recovering) && room && !roomExit) out.push('room');
+  if (!nativeMode && (s?.guest || s?.recovering) && room && !roomExit) out.push('room');
   if (settings.open) out.push('settings');
   if (dialog.open) out.push('picker');
   if (prefs.open) out.push('prefs');
@@ -163,8 +164,12 @@ function navigateForward(pos, kind) {
     if (kind === 'picker' && !dialog.open && !settings.open && !prefs.open && !manage.open && !createDialog.open) {
       trail.push('picker'); openPicker(); return;
     }
-    if (kind === 'settings' && trail.length === 1 && trail[0] === 'room' && !settings.open && !dialog.open && !prefs.open) {
-      trail.push('settings'); openSettings($('open-settings')); return;
+    if (kind === 'settings' && !settings.open && !dialog.open && !prefs.open) {
+      const inRoom = nativeMode ? trail.length === 0 && session?.currentRoom
+        : trail.length === 1 && trail[0] === 'room';
+      if (inRoom) {
+        trail.push('settings'); openSettings($('open-settings')); return;
+      }
     }
   }
   // Anything else cannot be restored (a room, a child dialog, a stale view): step back again.

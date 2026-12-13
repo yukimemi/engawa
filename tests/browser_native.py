@@ -41,14 +41,15 @@ def run():
                 pending.append(route)
             else:
                 reply_state(route)
-        elif path in ('/api/rename', '/api/join', '/api/close'):
+        elif path in ('/api/rename', '/api/join', '/api/close', '/api/leave'):
             data = request.post_data_json
             if path == '/api/rename':
                 current['name'] = data['name']
             elif path == '/api/join':
                 current = next(room for room in rooms if room['id'] == data['id'])
             else:
-                rooms.remove(current)
+                if path == '/api/close':
+                    rooms.remove(current)
                 current = None
             hold_state = True
             route.fulfill(status=200)
@@ -77,9 +78,30 @@ def run():
         other.goto(url)
         page = context.new_page()
         page.on('dialog', lambda dialog: dialog.accept())
+        page.goto('about:blank')
         page.goto(url)
         loc = page.locator
         expect(loc('#rooms li')).to_have_count(2)
+        expect(loc('#room-name')).to_have_text('#First')
+
+        other_draft = other.locator('#draft')
+        expect(other.locator('#room-name')).to_have_text('#First')
+        other_draft.fill('Keep this draft when the other tab goes back')
+        loc('#open-settings').click()
+        page.go_back()
+        expect(loc('#settings-dialog')).to_be_hidden()
+        expect(loc('#room-name')).to_have_text('#First')
+        page.go_forward()
+        expect(loc('#settings-dialog')).to_be_visible()
+        page.go_back()
+        expect(loc('#settings-dialog')).to_be_hidden()
+        page.go_back()
+        expect(page).to_have_url('about:blank')
+        other.wait_for_event('response', predicate=lambda response: response.url.endswith('/api/state'))
+        assert current is rooms[0]
+        expect(other.locator('#room-name')).to_have_text('#First')
+        expect(other_draft).to_have_value('Keep this draft when the other tab goes back')
+        page.go_forward()
         expect(loc('#room-name')).to_have_text('#First')
 
         def assert_invite(room):
@@ -163,7 +185,7 @@ def run():
         expect(send).to_be_enabled()
         with page.expect_response('**/api/send'):
             send.click()
-        assert posts == [(first, {'text': 'For the newly selected room'})]
+        assert posts == [(first, {'room': first, 'text': 'For the newly selected room'})]
         expect(draft).to_have_value('')
 
         loc('#open-settings').click()
@@ -177,6 +199,20 @@ def run():
         expect(loc('#room-link')).to_have_value('')
         release_state()
         expect(loc('#room-prompt')).to_be_visible()
+        expect(loc('#rooms li')).to_have_count(1)
+
+        with page.expect_request(refreshing_state):
+            loc(f'#rooms button[data-room-id="{second}"]').click()
+        release_state()
+        expect(loc('#room-name')).to_have_text('#Second')
+        expect(other.locator('#room-name')).to_have_text('#Second')
+        with page.expect_request('**/api/leave') as leave:
+            with page.expect_request(refreshing_state):
+                loc('#back-to-lobby').click()
+        assert leave.value.post_data_json == {'room': second}
+        release_state()
+        expect(loc('#room-prompt')).to_be_visible()
+        expect(other.locator('#room-prompt')).to_be_visible()
         expect(loc('#rooms li')).to_have_count(1)
         browser.close()
 
