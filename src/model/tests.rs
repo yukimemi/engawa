@@ -14,6 +14,10 @@ fn public_model(dir: &Path) -> Result<Model> {
     )
 }
 
+fn notice_signer() -> EndpointId {
+    iroh::SecretKey::from_bytes(&[17; 32]).public()
+}
+
 fn named(trip: bool) -> Identity {
     Identity {
         name: "ゆき".into(),
@@ -27,7 +31,11 @@ fn enter(m: &mut Model, name: &str, history: bool) -> Result<String> {
     let legacy = m
         .scope
         .room(name.trim().trim_start_matches('#').trim(), history)?;
-    m.event(Event::Lobby(legacy.clone(), (now() / 1000) as u64))?;
+    m.event(Event::Lobby(
+        legacy.clone(),
+        notice_signer(),
+        (now() / 1000) as u64,
+    ))?;
     m.action("join", json!({"id": legacy.id}))?;
     Ok(m.joined.as_ref().unwrap().room.id.clone())
 }
@@ -378,6 +386,101 @@ fn invite_urls_never_embed_credentials_or_direct_peer_addresses() -> Result<()> 
 }
 
 #[test]
+fn room_counts_follow_signed_live_notices_and_the_open_room() -> Result<()> {
+    let dir = tempdir()?;
+    let mut model = public_model(dir.path())?;
+    let (room, owner) = model.scope.create_room("retained", true)?;
+    let other = model.scope.default_rooms().remove(0);
+    let first = notice_signer();
+    let second = iroh::SecretKey::from_bytes(&[18; 32]).public();
+    let holder = iroh::SecretKey::from_bytes(&[19; 32]).public();
+    let counts = |model: &Model, time| -> Result<[u64; 2]> {
+        let (rows, _) = model.known_rooms(time)?;
+        Ok([&room, &other].map(|room| {
+            rows.iter().find(|r| r["id"] == room.id).unwrap()["confirmed_devices"]
+                .as_u64()
+                .unwrap()
+        }))
+    };
+
+    model.receive_notice(room.clone(), 100, 100_000, None)?;
+    assert_eq!(counts(&model, 100_000)?, [0, 0]);
+    model.receive_notice(room.clone(), 100, 110_000, Some(first))?;
+    assert_eq!(counts(&model, 110_000)?, [1, 0]);
+    let renamed = model.scope.revise_room(&room, &owner, "renamed", false)?;
+    model.event(Event::Metadata(renamed))?;
+    assert_eq!(model.listings[&room.id].room.name, "renamed");
+    assert_eq!(counts(&model, 110_000)?, [1, 0]);
+    for (signer, stamp, received) in [
+        (first, 100, 111_000),
+        (first, 99, 112_000),
+        (holder, 116, 114_000),
+        (second, 105, 115_000),
+        (holder, 116, 115_000),
+    ] {
+        model.receive_notice(room.clone(), stamp, received, Some(signer))?;
+    }
+    assert_eq!(counts(&model, 115_999)?, [2, 0]);
+    assert_eq!(counts(&model, 116_000)?, [3, 0]);
+    model.action("join", json!({"id":room.id}))?;
+    assert_eq!(counts(&model, 189_999)?, [4, 0]);
+    model.action("join", json!({"id":other.id}))?;
+    assert_eq!(counts(&model, 189_999)?, [3, 1]);
+    model.action("leave", Value::Null)?;
+    assert_eq!(counts(&model, 189_999)?, [3, 0]);
+    assert_eq!(counts(&model, 190_000)?, [2, 0]);
+    assert_eq!(counts(&model, 195_000)?, [1, 0]);
+    assert_eq!(counts(&model, 203_999)?, [1, 0]);
+    assert_eq!(counts(&model, 204_000)?, [0, 0]);
+    Ok(())
+}
+
+#[test]
+fn skewed_notice_does_not_keep_a_discovered_room_after_its_deadline() -> Result<()> {
+    let dir = tempdir()?;
+    let mut model = public_model(dir.path())?;
+    let room = model.scope.room("temporary", false)?;
+    model.receive_notice(room.clone(), 200, 100_000, Some(notice_signer()))?;
+    let (rows, _) = model.known_rooms(189_999)?;
+    assert_eq!(
+        rows.iter().find(|row| row["id"] == room.id).unwrap()["confirmed_devices"],
+        0
+    );
+    model.tick_at(190_000)?;
+    let (rows, _) = model.known_rooms(190_000)?;
+    assert!(!rows.iter().any(|row| row["id"] == room.id));
+    Ok(())
+}
+
+#[test]
+fn room_counts_exclude_live_notices_received_while_blocked() -> Result<()> {
+    let dir = tempdir()?;
+    let mut model = public_model(dir.path())?;
+    let second = iroh::SecretKey::from_bytes(&[18; 32]).public();
+    for room in [
+        model.scope.create_room("retained", true)?.0,
+        model.scope.room("live only", false)?,
+    ] {
+        let count_at = |model: &Model, time| -> Result<u64> {
+            let (rows, _) = model.known_rooms(time)?;
+            let row = rows.iter().find(|r| r["id"] == room.id).unwrap();
+            Ok(row["confirmed_devices"].as_u64().unwrap())
+        };
+        model.receive_notice(room.clone(), 100, 100_000, Some(notice_signer()))?;
+        model.room_pref(&room.id, "block", None)?;
+        model.receive_notice(room.clone(), 110, 110_000, Some(second))?;
+        model.receive_notice(room.clone(), 110, 110_000, Some(notice_signer()))?;
+        model.room_pref(&room.id, "show", None)?;
+        assert_eq!(count_at(&model, 110_000)?, 1);
+        assert_eq!(count_at(&model, 190_000)?, 0);
+
+        model.receive_notice(room.clone(), 190, 190_000, Some(second))?;
+        assert_eq!(count_at(&model, 190_000)?, 1);
+    }
+    Ok(())
+}
+
+#[test]
 fn history_policy_is_part_of_immutable_advertised_identity() -> Result<()> {
     let dir = tempdir()?;
     let mut m = public_model(dir.path())?;
@@ -386,9 +489,9 @@ fn history_policy_is_part_of_immutable_advertised_identity() -> Result<()> {
     let ephemeral = Room::new("本棚", false)?;
     assert_ne!(r.id, ephemeral.id);
     let seconds = (now() / 1000) as u64;
-    m.event(Event::Lobby(r.clone(), seconds - 100))?;
+    m.event(Event::Lobby(r.clone(), notice_signer(), seconds - 100))?;
     assert!(!m.listings.contains_key(&r.id));
-    m.event(Event::Lobby(r.clone(), seconds))?;
+    m.event(Event::Lobby(r.clone(), notice_signer(), seconds))?;
     assert!(m.listings[&r.id].room.history);
     assert_eq!(enter(&mut m, " #本棚 ", true)?, r.id);
     assert_eq!(enter(&mut m, "本棚", false)?, ephemeral.id);
@@ -699,15 +802,15 @@ fn private_favorites_defaults_and_adverts_use_scoped_room_ids() -> Result<()> {
         assert!(!model.listings.contains_key(&Room::new(name, history)?.id));
     }
     let stamp = (now() / 1000) as u64;
-    model.event(Event::Lobby(public.clone(), stamp))?;
+    model.event(Event::Lobby(public.clone(), notice_signer(), stamp))?;
     assert!(model.action("join", json!({"id": public.id})).is_err());
     model.action("join", json!({"id": favorite.id}))?;
     assert_eq!(model.state()?["room"], favorite.id);
     let stranger = Scope::from_key_hex(&"2b".repeat(32))?.room("庭", false)?;
-    model.event(Event::Lobby(stranger.clone(), stamp))?;
+    model.event(Event::Lobby(stranger.clone(), notice_signer(), stamp))?;
     assert!(model.action("join", json!({"id": stranger.id})).is_err());
     let local = scope.room("庭", false)?;
-    model.event(Event::Lobby(local.clone(), stamp))?;
+    model.event(Event::Lobby(local.clone(), notice_signer(), stamp))?;
     model.action("join", json!({"id": local.id}))?;
     assert_eq!(model.state()?["room"], local.id);
     Ok(())
@@ -917,22 +1020,22 @@ fn private_legacy_default_advert_is_temporary_and_signed_namesake_is_independent
     let seconds = (now() / 1000) as u64;
     model.event(Event::Lobby(
         legacy.clone(),
+        notice_signer(),
         seconds - (PRESENCE / 1000) as u64 - 5,
     ))?;
     assert_eq!(model.state()?["rooms"], json!([]));
 
     // Fresh presence from an older peer occupying legacy `雑談` shows it temporarily.
-    model.event(Event::Lobby(legacy.clone(), seconds))?;
+    model.event(Event::Lobby(legacy.clone(), notice_signer(), seconds))?;
     let rooms = model.state()?["rooms"].as_array().unwrap().clone();
     assert_eq!(rooms.len(), 1);
     assert_eq!(rooms[0]["id"], legacy.id);
-    assert_eq!(rooms[0]["active"], true);
+    assert_eq!(rooms[0]["confirmed_devices"], 1);
     assert_eq!(rooms[0]["managed"], false);
     assert!(!model.listings[&legacy.id].pinned);
 
     // Once presence expires, it disappears without persisting.
-    model.listings.get_mut(&legacy.id).unwrap().seen = Some(now() - PRESENCE - 1000);
-    model.tick()?;
+    model.tick_at(seconds as i64 * 1000 + PRESENCE)?;
     assert_eq!(model.state()?["rooms"], json!([]));
 
     // Reopening also remains empty because the advert never wrote to disk.
@@ -1442,7 +1545,11 @@ fn signed_lifecycle_survives_restart_without_claiming_names_or_erasing_history()
         .unwrap();
     assert_eq!(own["managed"], true);
     assert_eq!(own["owned"], true);
-    guest.event(Event::Lobby(original.clone(), (now() / 1000) as u64))?;
+    guest.event(Event::Lobby(
+        original.clone(),
+        notice_signer(),
+        (now() / 1000) as u64,
+    ))?;
     guest.action("join", json!({"id":id}))?;
     assert!(!guest.listings[id].owned);
     assert!(
@@ -1473,7 +1580,11 @@ fn signed_lifecycle_survives_restart_without_claiming_names_or_erasing_history()
     assert_eq!(guest.state()?["messages"][0]["id"], post);
     drop(guest);
     let mut guest = public_model(b.path())?;
-    let corrections = guest.event(Event::Lobby(original.clone(), (now() / 1000) as u64))?;
+    let corrections = guest.event(Event::Lobby(
+        original.clone(),
+        notice_signer(),
+        (now() / 1000) as u64,
+    ))?;
     assert!(matches!(corrections.as_slice(), [Cmd::Metadata(r)] if r.name == rename.name));
     guest.action("join", json!({"id":id}))?;
     assert_eq!(guest.joined.as_ref().unwrap().room.name, rename.name);
@@ -1493,7 +1604,11 @@ fn signed_lifecycle_survives_restart_without_claiming_names_or_erasing_history()
         let mut model = public_model(dir)?;
         assert!(!model.listings.contains_key(id));
         for stale in [&original, &rename] {
-            let corrections = model.event(Event::Lobby(stale.clone(), (now() / 1000) as u64))?;
+            let corrections = model.event(Event::Lobby(
+                stale.clone(),
+                notice_signer(),
+                (now() / 1000) as u64,
+            ))?;
             assert!(matches!(corrections.as_slice(), [Cmd::Metadata(r)] if r.closed()));
         }
         assert!(model.action("join", json!({"id":id})).is_err());
@@ -1583,7 +1698,11 @@ fn private_managed_ids_keys_and_direct_invitations_are_scoped() -> Result<()> {
         assert!(!bytes.windows(marker.len()).any(|s| s == marker));
     }
     let mut public = public_model(dir.path())?;
-    public.event(Event::Lobby(original.clone(), (now() / 1000) as u64))?;
+    public.event(Event::Lobby(
+        original.clone(),
+        notice_signer(),
+        (now() / 1000) as u64,
+    ))?;
     public.event(Event::Metadata(original))?;
     assert!(!public.listings.contains_key(&id));
     assert!(public.action("close", json!({"id":id})).is_err());
@@ -1632,7 +1751,11 @@ fn empty_background_rooms_are_not_holders_and_expire() -> Result<()> {
     let retained = model.scope.room("retained room", true)?;
     let time = now();
     for room in [&empty, &retained] {
-        model.event(Event::Lobby(room.clone(), (time / 1000) as u64))?;
+        model.event(Event::Lobby(
+            room.clone(),
+            notice_signer(),
+            (time / 1000) as u64,
+        ))?;
     }
     let record = Record::new(
         &SigningKey::from_bytes(&[12; 32]),
@@ -1657,10 +1780,7 @@ fn empty_background_rooms_are_not_holders_and_expire() -> Result<()> {
             .iter()
             .any(|(room, held)| room.id == retained.id && *held)
     );
-    for listing in model.listings.values_mut() {
-        listing.seen = Some(time - PRESENCE - 1);
-    }
-    model.tick()?;
+    model.tick_at(time + PRESENCE)?;
     assert!(!model.listings.contains_key(&empty.id));
     assert!(!model.background.contains_key(&empty.id));
     assert!(model.listings.contains_key(&retained.id));
@@ -1695,7 +1815,7 @@ fn retained_history_reconciles_in_background_without_presence_or_selection() -> 
         .find(|entry| entry["id"] == room.id)
         .unwrap()
         .clone();
-    assert_eq!(listed["active"], false);
+    assert_eq!(listed["confirmed_devices"], 0);
     assert_eq!(reader.state()?["room"], other);
     let watch = reader
         .peer_command(
@@ -1845,7 +1965,7 @@ fn passive_rooms_apply_moderation_closure_and_veranda_scope() -> Result<()> {
     let live = scope.room("private live", false)?;
     private.event(Event::Holding(live.clone(), stamp))?;
     assert!(private.listings.is_empty());
-    private.event(Event::Lobby(live.clone(), stamp))?;
+    private.event(Event::Lobby(live.clone(), notice_signer(), stamp))?;
     private.refresh_background(now(), None, true)?;
     assert!(private.background.is_empty());
     let rec = Record::new(

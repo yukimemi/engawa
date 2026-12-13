@@ -202,13 +202,15 @@ Serve the contents of `target/invite-site/` with `application/wasm` for `.wasm`.
 
 For an end-to-end check, build the native binary and site, install Python Playwright and WebKit, then run `python tests/browser_invite.py target/debug/engawa --private` (`.exe` on Windows). It uses temporary profiles, an actual HTTPS iroh relay, and a phone-sized WebKit browser without posting to the public veranda.
 
+Use `--presence` instead of `--private` to check the observed device counts on both dashboards, including automatic expiry after leaving a room.
+
 Run `python tests/browser_picker.py` for the phone-only path: two isolated WebKit profiles create, share, join and reopen a private veranda over a real relay with no native host. Pass `--site https://yukimemi.github.io/engawa/` to test the deployed site instead of the local build.
 
 ## What survives when everyone leaves?
 
-On the public veranda, the three built-in rooms (`雑談`, `もくもく`, `質問`) always appear in the room list. Private verandas start empty and list only rooms you create, discover, retain, configure as favorites/preferences, or join by invitation. Peers can discover other rooms through signed announcements. An activity indicator means a peer was seen recently, not that an exact number of people are online.
+On the public veranda, the three built-in rooms (`雑談`, `もくもく`, `質問`) always appear in the room list. Private verandas start empty and list only rooms you create, discover, retain, configure as favorites/preferences, or join by invitation. Peers can discover other rooms through signed announcements. The room list counts devices observed in each room over P2P, not people or a complete total. This device counts only in the room it has open. Other devices may remain counted after leaving or disconnecting until their signed notices expire (about 90 seconds).
 
-History synchronization follows the selected veranda rather than the displayed room. Retained rooms can be discovered and reconciled without opening each one; the activity indicator still refers to recent room presence. Switching verandas ends synchronization of the previous veranda. Live-only rooms are not synchronized in the background, and a legacy direct invitation remains room-scoped until the lobby is explicitly opened.
+History synchronization follows the selected veranda rather than the displayed room. Retained rooms can be discovered and reconciled without opening each one; devices that only share history are not counted. Switching verandas ends synchronization of the previous veranda. Live-only rooms are not synchronized in the background, and a legacy direct invitation remains room-scoped until the lobby is explicitly opened.
 
 - **Live only:** Switching rooms on the same veranda keeps already received messages in this session's memory (up to 16 recent live rooms, 200 posts per room). You don't receive posts while away from the room. Leaving the veranda, closing the session or reloading the page discards these copies. No live-only history is written to disk or replayed to other peers.
 - **With history:** A peer shares the latest 200 posts it received in that room within seven days, **across all authors**, plus eligible signed withdrawals. A fresh peer cannot fetch anything if nobody with that history is online. By default the local window is also seven days and 200 posts. To keep more **on this device only**, set the following in `config.toml` (or use the standalone browser's device history settings):

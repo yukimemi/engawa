@@ -20,7 +20,11 @@ fn nonowner_room_preferences_follow_the_id_and_never_change_wire_metadata() -> R
     let second = owner.joined.as_ref().unwrap().room.clone();
     assert_ne!(first.id, second.id);
     for room in [&first, &second] {
-        local.event(Event::Lobby(room.clone(), (now() / 1000) as u64))?;
+        local.event(Event::Lobby(
+            room.clone(),
+            notice_signer(),
+            (now() / 1000) as u64,
+        ))?;
     }
     local.action("join", json!({"id":first.id}))?;
     for invalid in ["#reserved", " bad", "bad\nlabel", &"a".repeat(97)] {
@@ -38,7 +42,7 @@ fn nonowner_room_preferences_follow_the_id_and_never_change_wire_metadata() -> R
     assert!(listed(&state, "rooms", &second.id).unwrap()["alias"].is_null());
     assert_eq!(state["current_room"]["alias"], "my shelf");
     assert_eq!(state["current_room"]["name"], "same");
-    assert_eq!(state["current_room"]["active"], false);
+    assert_eq!(state["current_room"]["confirmed_devices"], 0);
     assert_eq!(state["invite"]["name"], "same");
     assert!(!state["invite"].to_string().contains("my shelf"));
     assert!(listed(&owner.state()?, "rooms", &first.id).unwrap()["alias"].is_null());
@@ -65,7 +69,11 @@ fn nonowner_room_preferences_follow_the_id_and_never_change_wire_metadata() -> R
     pref(&mut local, &first.id, "alias", Some(""))?;
     assert!(local.state()?["current_room"]["alias"].is_null());
     let mut stale_reader = public_model(local_dir.path())?;
-    stale_reader.event(Event::Lobby(renamed.clone(), (now() / 1000) as u64))?;
+    stale_reader.event(Event::Lobby(
+        renamed.clone(),
+        notice_signer(),
+        (now() / 1000) as u64,
+    ))?;
     stale_reader.action("join", json!({"id":first.id}))?;
     pref(&mut local, &first.id, "block", None)?;
     let close = owner.action("close", json!({"id":first.id}))?;
@@ -77,7 +85,11 @@ fn nonowner_room_preferences_follow_the_id_and_never_change_wire_metadata() -> R
     assert!(stale_state["room"].is_null());
     assert!(listed(&stale_state, "rooms", &first.id).is_none());
     assert!(listed(&stale_state, "hidden_rooms", &first.id).is_none());
-    local.event(Event::Lobby(first.clone(), (now() / 1000) as u64))?;
+    local.event(Event::Lobby(
+        first.clone(),
+        notice_signer(),
+        (now() / 1000) as u64,
+    ))?;
     drop(local);
     let mut local = public_model(local_dir.path())?;
     let state = local.state()?;

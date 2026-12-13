@@ -751,6 +751,7 @@ impl Session {
             r.snapshot_stale = r.refresh_if_stale().await.is_err();
         }
         self.refresh_prefs().await?;
+        let observed_at = seconds();
         let room = self.room.as_ref();
         let room_connected = room.is_some_and(|r| r.sub.rx.is_joined());
         let public = self.public_routes.is_some();
@@ -798,7 +799,13 @@ impl Session {
                 || (public && (relay.is_none() || self.discovery_available == Some(false)))
                 || self.notice.is_some()
                 || room.is_some_and(|r| r.snapshot_stale),
-            current_room: room.map(|r| self.prefs.view(r.sub.topic, r.transcript.room(), true)),
+            current_room: room.map(|r| {
+                let remote = self.lobby.as_ref().map_or(0, |p| {
+                    p.directory.confirmed_devices(r.sub.topic, observed_at)
+                });
+                self.prefs
+                    .view(r.sub.topic, r.transcript.room(), remote + 1)
+            }),
             can_manage: self
                 .current()
                 .and_then(|id| self.management.entries.get(&id))
@@ -820,6 +827,7 @@ impl Session {
                     directory: Some(&p.directory),
                     prefs: &self.prefs,
                     current: self.current(),
+                    now: observed_at,
                     hidden: false,
                 },
             }),
@@ -827,6 +835,7 @@ impl Session {
                 directory: self.lobby.as_ref().map(|p| &p.directory),
                 prefs: &self.prefs,
                 current: self.current(),
+                now: observed_at,
                 hidden: true,
             },
             closed_rooms: self
@@ -1972,6 +1981,15 @@ impl Session {
         }
     }
 
+    fn expire_directory(&mut self) -> bool {
+        let current = self.current();
+        self.lobby.as_mut().is_some_and(|p| {
+            p.directory.expire(seconds(), current, |room| {
+                p.cache.iter().any(|t| t.room().id == room.id)
+            })
+        })
+    }
+
     async fn refresh(&mut self, force_hello: bool) -> Result<bool> {
         let mut changed = self.refresh_prefs().await?;
         if self.lobby.is_some() {
@@ -1979,11 +1997,8 @@ impl Session {
                 changed |= self.apply_metadata(topic);
             }
         }
-        let current = self.current();
+        changed |= self.expire_directory();
         if let Some(p) = &mut self.lobby {
-            changed |= p.directory.expire(seconds(), current, |room| {
-                p.cache.iter().any(|t| t.room().id == room.id)
-            });
             for cached in &mut p.cache {
                 cached.expire(now());
             }
@@ -2076,7 +2091,29 @@ impl Session {
         let mut relays = relay_events.stream();
         let mut fetches = FuturesUnordered::<ImageFetch>::new();
         let mut previews = FuturesUnordered::<ImageFetch>::new();
+        let mut presence_timer = None;
         loop {
+            let next_change = self
+                .lobby
+                .as_ref()
+                .and_then(|p| p.directory.next_presence_change());
+            if presence_timer.as_ref().map(|(deadline, _)| *deadline) != next_change {
+                presence_timer = next_change.map(|deadline| {
+                    let millis = (deadline * 1000).saturating_sub(now().max(0) as u64);
+                    let sleep = Box::pin(async move {
+                        if millis != 0 {
+                            time::sleep(Duration::from_millis(millis)).await;
+                        }
+                    });
+                    (deadline, sleep)
+                });
+            }
+            let advance_presence = async {
+                match &mut presence_timer {
+                    Some((_, sleep)) => sleep.await,
+                    None => pending().await,
+                }
+            };
             // There is no forwarding task for a room: replacing its subscription drops
             // the old receiver (and any buffered events) before the next poll.
             let changed = tokio::select! {
@@ -2180,6 +2217,11 @@ impl Session {
                         let result = self.room_event(event).await;
                         self.room_result(result).await? || changed
                     } else { changed }
+                }
+                _ = advance_presence => {
+                    presence_timer = None;
+                    self.lobby.as_mut().expect("presence deadline")
+                        .directory.advance_presence(seconds())
                 }
                 _ = tick.tick() => {
                     let result = self.refresh(false).await;

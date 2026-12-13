@@ -67,7 +67,7 @@ pub(crate) struct Fetch {
 
 #[derive(Debug)]
 pub enum Event {
-    Lobby(Room, u64),
+    Lobby(Room, EndpointId, u64),
     Holding(Room, u64),
     Metadata(Room),
     Room(String, Vec<u8>),
@@ -544,7 +544,7 @@ pub async fn run(
                             r.tx.join_peers(vec![peer]).await?;
                         }
                         let event = if kind == NoticeKind::Live {
-                            Event::Lobby(meta, stamp)
+                            Event::Lobby(meta, peer, stamp)
                         } else {
                             Event::Holding(meta, stamp)
                         };

@@ -327,7 +327,55 @@ def portable_identity(host, guest, invite, code, native_label, local_label):
     expect(host.locator('#messages li').filter(has_text='Using the desktop trip').locator('small')).to_have_text(native_label)
 
 
-def smoke(binary, relay, base=None, private=False, *, portable=False, check_preferences=False):
+def check_device_counts(host, guest, lobby_url):
+    def room(page, name):
+        return page.locator('#rooms button[data-room-id]').filter(has=page.get_by_text('#' + name, exact=True))
+
+    def count(page, name):
+        return room(page, name).locator('small')
+
+    def en(devices):
+        suffix = 'device' if devices == 1 else 'devices'
+        return f'History · Connection confirmed: {devices} {suffix}'
+
+    first, second = 'First room', 'Second room'
+    create_room(host, first, history=True)
+    expect(count(host, first)).to_have_text('履歴あり · 接続確認：1端末')
+    expect(host.locator('#directory-hint')).to_contain_text('P2Pで観測')
+    # The guest's Live announcements reach the desktop ahead of their signed time.
+    guest.add_init_script('const now = Date.now.bind(Date); Date.now = () => now() + 2000;')
+    guest.goto(lobby_url)
+    guest.locator('#language').select_option('en')
+    guest.locator('#join').click()
+    expect(count(guest, first)).to_be_visible()
+    expect(count(guest, first)).to_have_text(en(1))
+    expect(guest.locator('#directory-hint')).to_contain_text('not people or a complete total')
+
+    room(guest, first).click()
+    expect(guest.locator('#room-name')).to_have_text('#' + first)
+    expect(count(host, first)).to_have_text('履歴あり · 接続確認：2端末')
+    create_room(host, second, history=True)
+    expect(count(host, first)).to_have_text('履歴あり · 接続確認：1端末')
+    expect(count(host, second)).to_have_text('履歴あり · 接続確認：1端末')
+    guest.locator('#back-to-lobby').click()
+    expect(count(guest, first)).to_be_visible()
+    expect(count(guest, first)).to_have_text(en(1))
+    expect(count(guest, second)).to_have_text(en(1))
+    room(guest, second).click()
+    expect(guest.locator('#room-name')).to_have_text('#' + second)
+    expect(count(host, second)).to_have_text('履歴あり · 接続確認：2端末')
+    guest.locator('#back-to-lobby').click()
+    expect(count(guest, second)).to_be_visible()
+    expect(count(guest, second)).to_have_text(en(1))
+
+    # Both displays age the other endpoint's final Live notice without user input.
+    expect(count(host, first)).to_have_text('履歴あり · 接続確認：0端末', timeout=100000)
+    expect(count(guest, first)).to_have_text(en(0), timeout=100000)
+    print('PASS: native and phone room counts update on join, switch, leave, and expiry')
+
+
+def smoke(binary, relay, base=None, private=False, *, portable=False, check_preferences=False,
+          presence=False):
     with ExitStack() as stack:
         if not base:
             site = Path(__file__).resolve().parents[1] / 'target/invite-site'
@@ -401,6 +449,9 @@ def smoke(binary, relay, base=None, private=False, *, portable=False, check_pref
             assert fields['key'] == [key] and fields['veranda'] == [veranda]
         assert set(fields) == expected and fields['kind'] == ['lobby'] and fields['v'] == ['2' if private else '1']
         assert lobby_url.startswith(base + '#') and session['token'] not in lobby_url
+        if presence:
+            check_device_counts(host, guest, lobby_url)
+            return
         name = 'phone-' + secrets.token_hex(6)
         create_room(host, name, history=True)
         host.locator('#open-settings').click()
@@ -510,6 +561,8 @@ if __name__ == '__main__':
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--room-preferences', action='store_true', help='Check private room preferences on a desktop and two phone tabs')
     mode.add_argument('--portable-trip', action='store_true', help='Verify cross-device trip import in a new private veranda')
+    mode.add_argument('--presence', action='store_true', help='Check observed device counts on a desktop and phone')
     args = parser.parse_args()
-    smoke(args.binary, args.relay, args.site, args.private or args.room_preferences or args.portable_trip,
-          portable=args.portable_trip, check_preferences=args.room_preferences)
+    smoke(args.binary, args.relay, args.site,
+          args.private or args.room_preferences or args.portable_trip or args.presence,
+          portable=args.portable_trip, check_preferences=args.room_preferences, presence=args.presence)

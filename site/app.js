@@ -1564,7 +1564,9 @@ function renderRooms(list, records) {
     const b = row.firstElementChild;
     row.dataset.visibility = r.visibility;
     label(b.children[0], '#' + (r.alias || r.name));
-    label(b.children[1], parts(msg(r.history ? 'shortHistory' : 'shortLive'), r.visibility === 'normal' ? msg(r.active ? 'active' : 'inactive') : visibilityLabel(r.visibility)));
+    const devices = r.confirmed_devices;
+    label(b.children[1], parts(msg(r.history ? 'shortHistory' : 'shortLive'),
+      r.visibility === 'normal' ? msg(devices === 1 ? 'confirmedDevice' : 'confirmedDevices', devices) : visibilityLabel(r.visibility)));
     b.title = String(msg(r.history ? 'history' : 'live'));
     const settings = row.querySelector('.room-settings');
     const settingsName = String(msg('roomRowSettings', r.alias || r.name));

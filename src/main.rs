@@ -6,6 +6,7 @@ mod lobby_wire;
 mod model;
 mod moderation;
 mod network;
+mod presence;
 mod protocol;
 mod public_lobby;
 mod rendezvous;

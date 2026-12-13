@@ -175,9 +175,14 @@ impl Model {
             } else {
                 &mut hidden
             };
+            let confirmed_devices = if visibility == "normal" {
+                l.presence.count((time / 1000) as u64) + usize::from(Some(&l.room.id) == current)
+            } else {
+                0
+            };
             list.push(json!({"id":l.room.id, "name":name,
                 "history":l.room.history, "managed":l.room.owner.is_some(), "owned":l.owned,
-                "active":visibility == "normal" && (Some(&l.room.id)==current || l.seen.is_some_and(|s| s>time-PRESENCE)),
+                "confirmed_devices":confirmed_devices,
                 "alias":pref.as_ref().and_then(|p| p.alias.as_ref()), "visibility":visibility}));
         }
         for (id, p) in prefs {
@@ -188,7 +193,7 @@ impl Model {
             };
             list.push(
                 json!({"id":id,"name":p.name,"alias":p.alias,"visibility":p.visibility,
-                "history":p.history,"managed":p.managed,"owned":p.owned,"active":false}),
+                "history":p.history,"managed":p.managed,"owned":p.owned,"confirmed_devices":0}),
             );
         }
         Ok((rooms, hidden))
@@ -297,6 +302,7 @@ impl Model {
                     favorite: false,
                     owned,
                     seen: None,
+                    presence: Presence::default(),
                 },
             );
         }

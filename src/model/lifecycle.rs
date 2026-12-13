@@ -58,6 +58,7 @@ pub(super) fn restore(
                     favorite: false,
                     owned: row.get(1)?,
                     seen: None,
+                    presence: Presence::default(),
                 },
             );
         }
@@ -219,6 +220,7 @@ impl Model {
                         owned,
                         favorite: false,
                         seen,
+                        presence: Presence::default(),
                     },
                 );
             }
