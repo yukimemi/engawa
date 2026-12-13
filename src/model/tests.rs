@@ -1790,6 +1790,48 @@ fn empty_background_rooms_are_not_holders_and_expire() -> Result<()> {
 }
 
 #[test]
+fn profile_only_background_room_is_advertised_without_presence_or_posts() -> Result<()> {
+    let dir = tempdir()?;
+    let mut model = public_model(dir.path())?;
+    let room = model.scope.room("profile-only holder", true)?;
+    let key = SigningKey::from_bytes(&[12; 32]);
+    let update = crate::profile::Update::new(&key, &room.id, 1, None);
+    let mut forged =
+        crate::profile::Update::new(&SigningKey::from_bytes(&[13; 32]), &room.id, 2, None);
+    forged.author.clone_from(&update.author);
+    let stamp = (now() / 1000) as u64;
+    model.event(Event::Lobby(room.clone(), stamp))?;
+    model.event(Event::Room(
+        room.id.clone(),
+        Packet::Profile(forged).encode()?,
+    ))?;
+    let Cmd::SyncRooms(rooms) = model.background_snapshot()? else {
+        unreachable!()
+    };
+    assert!(rooms.iter().any(|(r, held)| r.id == room.id && !held));
+
+    model.event(Event::Room(
+        room.id.clone(),
+        Packet::Profile(update).encode()?,
+    ))?;
+    model.listings.get_mut(&room.id).unwrap().seen = Some(now() - PRESENCE - 1);
+    let advertised = |cmds: Vec<Cmd>| {
+        cmds.into_iter().any(|cmd| {
+            matches!(cmd, Cmd::SyncRooms(rooms) if rooms.iter().any(|(r, held)| r.id == room.id && *held))
+        })
+    };
+    assert!(advertised(model.tick()?));
+    model.durable.execute(
+        "UPDATE rooms SET touched=?1 WHERE id=?2",
+        params![now() - WEEK - 1, room.id],
+    )?;
+    drop(model);
+    let mut reopened = public_model(dir.path())?;
+    assert!(advertised(reopened.tick()?));
+    Ok(())
+}
+
+#[test]
 fn retained_history_reconciles_in_background_without_presence_or_selection() -> Result<()> {
     let sender_dir = tempdir()?;
     let reader_dir = tempdir()?;

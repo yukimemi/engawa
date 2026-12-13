@@ -344,10 +344,14 @@ impl Model {
             return Ok(());
         }
         let retained = j.room.history;
-        if retained {
-            store(&tx, room, &update, bytes, false)?;
+        let stored = retained && store(&tx, room, &update, bytes, false)?;
+        if stored {
+            Self::retain_room_metadata(&tx, &j.room, now())?;
         }
         tx.commit()?;
+        if stored && let Some(listing) = self.listings.get_mut(room) {
+            listing.pinned = true;
+        }
         if !retained {
             self.live_rooms
                 .iter_mut()

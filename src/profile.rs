@@ -360,12 +360,27 @@ mod tests {
         assert!(!profiles.apply(room, Update::new(&owner, room, 1, Some(avatar()?))));
         let pages = profiles.offer(room, |_| true)?;
         assert_eq!(pages.len(), MAX_PROFILES.div_ceil(PAGE));
-        for page in pages {
-            assert!(page.len() <= FRAME);
-            let Packet::ProfileOffer(items) = serde_json::from_slice(&page)? else {
+        let scope = Scope::from_key_hex(&"01".repeat(32))?;
+        let topic = scope.room(room, true)?.id.parse()?;
+        let peer = iroh::SecretKey::generate().public();
+        let empty = Profiles::default();
+        for (i, offer) in pages.into_iter().enumerate() {
+            let Packet::ProfileOffer(items) = serde_json::from_slice(&offer)? else {
                 unreachable!()
             };
             assert!(valid_page(&items));
+            assert_eq!(items.len(), (MAX_PROFILES - i * PAGE).min(PAGE));
+            let needs = empty.need(room, items.clone(), |_| true)?;
+            assert_eq!(needs.len(), 1);
+            let Packet::ProfileNeed(requested) = serde_json::from_slice(&needs[0])? else {
+                unreachable!()
+            };
+            assert_eq!(requested, items);
+            for (seq, payload) in std::iter::once(offer).chain(needs).enumerate() {
+                assert!(payload.len() <= FRAME);
+                let wire = scope.seal_room(topic, payload, peer, (i * 2 + seq) as u64)?;
+                assert!(wire.len() <= MAX_ROOM_FRAME);
+            }
         }
         Ok(())
     }

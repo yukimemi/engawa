@@ -679,6 +679,12 @@ impl Transcript {
         Ok(replies)
     }
 
+    pub(super) fn profile_offer(&self) -> Result<Vec<Vec<u8>>> {
+        self.profiles.offer(&self.room.id, |author| {
+            !self.moderation.rules.is_blocked(author)
+        })
+    }
+
     pub fn receive(&mut self, packet: Packet, now: i64) -> Result<Incoming> {
         let mut replies = Vec::new();
         match packet {
@@ -696,6 +702,16 @@ impl Transcript {
                 if self.last_offer.is_none_or(|last| now - last >= 2000) {
                     replies = self.inventory(now)?;
                 }
+            }
+            Packet::ProfileOffer(items) => {
+                replies = self.profiles.need(&self.room.id, items, |author| {
+                    !self.moderation.rules.is_blocked(author)
+                })?;
+            }
+            Packet::ProfileNeed(items) => {
+                replies = self.profiles.serve(&self.room.id, items, |author| {
+                    !self.moderation.rules.is_blocked(author)
+                })?;
             }
             Packet::Offer(mut keys) if self.retained() && valid_page(&keys) => {
                 keys.retain(|(id, dead)| {

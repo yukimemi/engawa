@@ -24,6 +24,96 @@ fn incoming(ledger: &mut Transcript, packet: Packet, time: i64) -> Vec<Packet> {
     }
 }
 
+#[test]
+fn browser_avatar_sync_replaces_profiles_and_relays_removals_without_the_owner() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use image::{ImageFormat, Rgb, RgbImage};
+    use protocol::UploadImage;
+
+    fn avatar(color: [u8; 3]) -> String {
+        let mut png = std::io::Cursor::new(Vec::new());
+        RgbImage::from_pixel(80, 64, Rgb(color))
+            .write_to(&mut png, ImageFormat::Png)
+            .unwrap();
+        profile::normalize(&UploadImage {
+            mime: "image/png".into(),
+            data: STANDARD.encode(png.into_inner()),
+        })
+        .unwrap()
+    }
+
+    fn request(holder: &Transcript, reader: &mut Transcript, time: i64) -> Vec<Packet> {
+        holder
+            .profile_offer()
+            .unwrap()
+            .into_iter()
+            .flat_map(|wire| incoming(reader, serde_json::from_slice(&wire).unwrap(), time))
+            .collect()
+    }
+
+    fn reconcile(holder: &mut Transcript, reader: &mut Transcript, time: i64) {
+        let needs = request(holder, reader, time);
+        assert_eq!(needs.len(), 1);
+        let mut updates = incoming(holder, needs.into_iter().next().unwrap(), time);
+        assert_eq!(updates.len(), 1);
+        let Packet::Profile(update) = updates.pop().unwrap() else {
+            panic!("expected a profile update");
+        };
+        assert!(update.verified(&reader.room().id));
+        assert!(reader.apply_profile(update));
+    }
+
+    let first = avatar([220, 40, 40]);
+    let replacement = avatar([40, 220, 40]);
+    let time = 3 * WEEK;
+    for retained in [true, false] {
+        let room = Room::new("browser avatars", retained).unwrap();
+        let mut author = new_transcript(room.clone(), time);
+        let mut holder = new_transcript(room.clone(), time);
+        let mut late = new_transcript(room, time);
+        let key = author.author().to_owned();
+        let post = author.post("before the avatar", time, None, None).unwrap();
+        incoming(
+            &mut holder,
+            serde_json::from_slice(&post.encode().unwrap()).unwrap(),
+            time,
+        );
+        incoming(&mut late, post, time);
+        assert_eq!(messages(&holder)[0]["sender_key"], key);
+        assert!(holder.avatars().is_empty());
+
+        let original = author.profile_update(1, Some(first.clone()));
+        assert!(author.apply_profile(original.clone()));
+        reconcile(&mut author, &mut holder, time);
+        assert_eq!(holder.avatars().get(key.as_str()), Some(&first.as_str()));
+
+        let newer = author.profile_update(2, Some(replacement.clone()));
+        assert!(author.apply_profile(newer.clone()));
+        reconcile(&mut author, &mut holder, time);
+        assert_eq!(
+            holder.avatars().get(key.as_str()),
+            Some(&replacement.as_str())
+        );
+
+        assert!(author.apply_profile(author.profile_update(3, None)));
+        reconcile(&mut author, &mut holder, time);
+        reconcile(&mut holder, &mut late, time);
+        assert!(!holder.apply_profile(newer));
+        assert!(!late.apply_profile(original));
+        assert!(holder.avatars().is_empty());
+        assert!(late.avatars().is_empty());
+        assert!(request(&holder, &mut late, time).is_empty());
+
+        assert!(author.apply_profile(author.profile_update(4, Some(first.clone()))));
+        let needs = request(&author, &mut late, time);
+        assert_eq!(needs.len(), 1);
+        author.moderation.rules.apply("block", &key).unwrap();
+        assert!(incoming(&mut author, needs.into_iter().next().unwrap(), time).is_empty());
+        holder.moderation.rules.apply("block", &key).unwrap();
+        assert!(holder.profile_offer().unwrap().is_empty());
+    }
+}
+
 fn messages(ledger: &Transcript) -> Vec<Value> {
     let state = serde_json::to_value(transcript::Messages(Some(ledger))).unwrap();
     state.as_array().unwrap().clone()

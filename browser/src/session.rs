@@ -321,10 +321,7 @@ impl Joined {
 
     fn profile_offer(&mut self) -> Result<Vec<Vec<u8>>> {
         self.last_profile_offer = Some(time::Instant::now());
-        let t = &self.transcript;
-        t.profiles.offer(&t.room().id, |author| {
-            !t.moderation.rules.is_blocked(author)
-        })
+        self.transcript.profile_offer()
     }
 
     async fn broadcast(
@@ -2129,18 +2126,7 @@ impl Session {
                 };
                 let t = now();
                 let changed = r.transcript.expire(t) || reloaded;
-                let allowed = |author: &str| !r.transcript.moderation.rules.is_blocked(author);
                 let incoming = match packet {
-                    Packet::ProfileOffer(items) => Incoming::Replies(r.transcript.profiles.need(
-                        &r.transcript.room().id,
-                        items,
-                        allowed,
-                    )?),
-                    Packet::ProfileNeed(items) => Incoming::Replies(r.transcript.profiles.serve(
-                        &r.transcript.room().id,
-                        items,
-                        allowed,
-                    )?),
                     Packet::Hello => {
                         let Incoming::Replies(mut replies) =
                             r.transcript.receive(Packet::Hello, t)?

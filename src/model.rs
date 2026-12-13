@@ -319,7 +319,12 @@ impl Model {
             }
             tx.commit()?;
         }
-        db.execute("DELETE FROM rooms WHERE touched<=?1 AND NOT EXISTS (SELECT 1 FROM records WHERE records.room=rooms.id)", [time - WEEK])?;
+        db.execute(
+            "DELETE FROM rooms WHERE touched<=?1
+             AND NOT EXISTS (SELECT 1 FROM records WHERE records.room=rooms.id)
+             AND NOT EXISTS (SELECT 1 FROM room_profiles WHERE room_profiles.room=rooms.id)",
+            [time - WEEK],
+        )?;
         let mut volatile = Connection::open_in_memory()?;
         setup(&volatile)?;
         policy::setup(&mut volatile, false, time)?;
@@ -360,8 +365,8 @@ impl Model {
             "too many configured favorite rooms"
         );
         lifecycle::restore(&scope, &db, &mut listings)?;
-        // Restore existing private legacy default rooms only when unexpired history or
-        // withdrawal receipts remain on disk, even if the legacy `rooms` row was removed.
+        // Restore private legacy defaults when signed state remains on disk,
+        // even if the legacy `rooms` row was removed.
         for room in scope.legacy_default_rooms() {
             if listings.len() >= ROOMS {
                 break;
@@ -369,8 +374,11 @@ impl Model {
             if room.history
                 && !listings.contains_key(&room.id)
                 && db
-                    .prepare_cached("SELECT 1 FROM records WHERE room=?1 LIMIT 1")?
-                    .exists([&room.id])?
+                    .prepare_cached(
+                        "SELECT EXISTS(SELECT 1 FROM records WHERE room=?1)
+                         OR EXISTS(SELECT 1 FROM room_profiles WHERE room=?1)",
+                    )?
+                    .query_row([&room.id], |r| r.get::<_, bool>(0))?
             {
                 listings.insert(
                     room.id.clone(),
@@ -971,18 +979,8 @@ impl Model {
                 )?;
             }
         }
-        // Persist directory metadata with the first retained item, so a room learned
-        // in the background can be restored without having ever been viewed.
         if j.room.history && retained {
-            if j.room.owner.is_some() {
-                tx.execute(
-                    "UPDATE managed_rooms SET visited=1 WHERE id=?1 AND visited=0",
-                    [room],
-                )?;
-            } else {
-                tx.execute("INSERT INTO rooms(id,name,touched) VALUES(?1,?2,?3) ON CONFLICT(id) DO UPDATE SET touched=MAX(touched,excluded.touched)",
-                    params![room, j.room.name, rec.stamp])?;
-            }
+            Self::retain_room_metadata(tx, &j.room, rec.stamp)?;
         }
         if let Some(tx) = live_tx.take() {
             tx.commit()?;
@@ -1161,18 +1159,36 @@ impl Model {
             .or_else(|| self.background.get(id))
     }
 
+    // Keep the directory entry when a background subscription learns signed state.
+    fn retain_room_metadata(db: &Connection, room: &Room, time: i64) -> Result<()> {
+        if room.owner.is_some() {
+            db.execute(
+                "UPDATE managed_rooms SET visited=1 WHERE id=?1 AND visited=0",
+                [&room.id],
+            )?;
+        } else {
+            db.execute(
+                "INSERT INTO rooms(id,name,touched) VALUES(?1,?2,?3)
+                 ON CONFLICT(id) DO UPDATE SET touched=MAX(touched,excluded.touched)",
+                params![room.id, room.name, time],
+            )?;
+        }
+        Ok(())
+    }
+
     fn background_snapshot(&self) -> Result<Cmd> {
         let time = now();
         let mut stmt = self.durable.prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM records WHERE room=?1 AND stamp>?2 AND (dead=0 OR stamp>?3))",
+            "SELECT EXISTS(SELECT 1 FROM records WHERE room=?1 AND stamp>?2 AND (dead=0 OR stamp>?3))
+             OR EXISTS(SELECT 1 FROM room_profiles WHERE room=?1)",
         )?;
         let mut rooms = Vec::with_capacity(self.background.len());
         for j in self.background.values() {
-            let has_history = stmt.query_row(
+            let holding = stmt.query_row(
                 params![j.room.id, time - self.history.age_ms(), time - WEEK],
                 |r| r.get::<_, bool>(0),
             )?;
-            rooms.push((j.room.clone(), has_history));
+            rooms.push((j.room.clone(), holding));
         }
         Ok(Cmd::SyncRooms(rooms))
     }

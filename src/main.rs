@@ -242,7 +242,7 @@ async fn auth(State(api): State<Api>, request: Request, next: Next) -> Response 
     // Bound the large body before the JSON extractor buffers it, without
     // delaying state, room changes or moderation during downloads.
     let slots = match request.uri().path() {
-        "/api/send" | "/api/image" => Some(api.image_slots),
+        "/api/send" | "/api/image" | "/api/avatar" => Some(api.image_slots),
         "/api/thumbnail" => Some(api.thumbnail_slots),
         _ => None,
     };

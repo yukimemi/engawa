@@ -328,6 +328,7 @@ Use `Content-Type: application/json` for POST requests. A successful action retu
 cargo test --bin engawa
 cargo build --bin engawa
 python tests/peers.py target/debug/engawa
+python tests/avatars.py target/debug/engawa
 ```
 
 On Windows, pass `target/debug/engawa.exe`. The integration test uses temporary profiles and ephemeral ports, without posting to the public veranda. Leave `ENGAWA_PEER` unset for normal discovery; set it to `loopback` for an isolated seed, or `<endpoint-id>@127.0.0.1:<port>` to connect to one. An empty environment value also selects a seed, but some Windows launchers drop empty values.
