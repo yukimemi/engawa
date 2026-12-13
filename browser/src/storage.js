@@ -447,6 +447,10 @@ export function getManaged(scope, id, signature, visit) {
   }, visit ? 'readwrite' : 'readonly');
 }
 
+function countsTowardManagedCapacity(row, local) {
+  return local ? Boolean(row.seed) && !row.room.owner?.closed : !row.seed;
+}
+
 export function saveManaged(scope, id, expected, room, seed, capacity) {
   return transaction(['keys'], (tx, on, finish) => {
     const keys = tx.objectStore('keys'), key = ['managed', scope, id];
@@ -457,9 +461,18 @@ export function saveManaged(scope, id, expected, room, seed, capacity) {
         room: JSON.parse(room), seed: old?.seed ?? seed ?? null,
         visited: old?.visited ?? false, clock: old?.clock,
       }, finish);
-      if (old) write();
-      else on(keys.count(prefix(['managed', scope])), count => {
-        if (count < capacity) write(); else finish(null);
+      if (old) return write();
+      if (capacity <= 0) return finish(null);
+      // Local closed rooms stay as replay tombstones without consuming local creation
+      // or remote discovery capacity; remote discovery counts all remote rows.
+      const local = Boolean(seed);
+      let used = 0;
+      on(keys.openCursor(prefix(['managed', scope])), cursor => {
+        if (!cursor) return write();
+        if (countsTowardManagedCapacity(JSON.parse(cursor.value), local) && ++used >= capacity) {
+          return finish(null);
+        }
+        cursor.continue();
       });
     });
   });
