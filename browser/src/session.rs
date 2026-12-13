@@ -1331,11 +1331,12 @@ impl Session {
     }
 
     async fn publish_metadata(&mut self, topic: TopicId) -> Result<()> {
-        if self.lobby.is_some() {
-            let room_id = self.management.entries[&topic].room.id.clone();
-            if self.prefs.blocked_now(&room_id).await? {
-                return Ok(());
-            }
+        if self.lobby.is_some()
+            && !self
+                .prefs
+                .blocked_now(&self.management.entries[&topic].room.id)
+                .await?
+        {
             self.broadcast_metadata(topic).await?;
         }
         Ok(())
@@ -2114,43 +2115,40 @@ impl Session {
                     return Ok(false);
                 }
                 let mut changed = false;
+                let mut correct = false;
                 if room.owner.is_some() {
                     if self.management.unavailable {
                         return Ok(false);
                     }
                     let entry = match self.management.merge(topic, &room, None).await {
                         Ok(Some(entry)) => entry,
+                        Err(err) if current == Some(topic) => return Err(err),
                         // Unrelated notices must not end a live session on a storage failure.
                         Ok(None) | Err(_) => return Ok(false),
                     };
-                    let correct = entry.room.supersedes(&room);
+                    correct = entry.room.supersedes(&room)
+                        && self
+                            .last_correction
+                            .is_none_or(|last| last.elapsed() >= Duration::from_secs(1));
                     if entry.room.owner != room.owner {
                         room.clone_from(&entry.room);
                     }
-                    let closed = entry.room.closed();
                     changed |= self.apply_metadata(topic);
-                    if correct
-                        && !self.prefs.blocked(topic)
-                        && self
-                            .last_correction
-                            .is_none_or(|last| last.elapsed() >= Duration::from_secs(1))
-                        && !self.prefs.blocked_now(&room.id).await.unwrap_or(true)
-                    {
-                        self.last_correction = Some(time::Instant::now());
-                        self.broadcast_metadata(topic).await?;
-                    }
-                    if closed || kind == NoticeKind::Metadata {
-                        return Ok(changed);
-                    }
                 }
-                if kind == NoticeKind::Metadata {
-                    return Ok(changed);
-                }
+                let observe = !room.closed() && kind != NoticeKind::Metadata;
                 // Fail closed when storage cannot verify whether the room is blocked,
                 // without terminating an active live chat.
-                if self.prefs.blocked(topic)
+                if !(correct || observe)
+                    || self.prefs.blocked(topic)
                     || self.prefs.blocked_now(&room.id).await.unwrap_or(true)
                 {
+                    return Ok(changed);
+                }
+                if correct {
+                    self.last_correction = Some(time::Instant::now());
+                    self.broadcast_metadata(topic).await?;
+                }
+                if !observe {
                     return Ok(changed);
                 }
                 let p = self.lobby.as_mut().expect("directory");

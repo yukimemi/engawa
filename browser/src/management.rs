@@ -126,26 +126,21 @@ impl Registry {
         Ok(registry)
     }
 
-    fn capacity(local: bool) -> usize {
-        if local { 2 * ROOMS } else { ROOMS }
-    }
-
-    fn counts_toward_capacity(entry: &Entry, local: bool) -> bool {
-        if local {
-            entry.key.is_some() && !entry.room.closed()
-        } else {
-            entry.key.is_none()
-        }
-    }
-
-    fn has_capacity_for(&self, topic: TopicId, local: bool) -> bool {
-        self.entries.contains_key(&topic)
-            || self
+    fn at_capacity(&self, topic: TopicId, local: bool, capacity: usize) -> bool {
+        !self.entries.contains_key(&topic)
+            && self
                 .entries
                 .values()
-                .filter(|entry| Self::counts_toward_capacity(entry, local))
+                .filter(|entry| {
+                    if local {
+                        entry.key.is_some() && !entry.room.closed()
+                    } else {
+                        entry.key.is_none()
+                    }
+                })
+                .take(capacity)
                 .count()
-                < Self::capacity(local)
+                == capacity
     }
 
     fn adopt_rows(
@@ -255,17 +250,17 @@ impl Registry {
                 "部屋の管理情報がありません",
             )
         })?;
+        // Keep separate quotas: local creation counts open local rooms,
+        // while remote discovery counts all remote rows (including closed).
+        let local = key.is_some();
+        let capacity = if local { 2 * ROOMS } else { ROOMS };
         loop {
             let old = self.entries.get(&topic);
             if old.is_some_and(|e| !room.supersedes(&e.room)) {
                 self.reload(room, false).await?;
                 break;
             }
-            // Keep separate quotas: local creation counts open local rooms,
-            // while remote discovery counts all remote rows (including closed).
-            let local = key.is_some();
-            let capacity = Self::capacity(local);
-            if !self.has_capacity_for(topic, local) {
+            if self.at_capacity(topic, local, capacity) {
                 return Ok(None);
             }
             let expected = old
@@ -366,12 +361,12 @@ mod tests {
         }
 
         let (extra_topic, _, _) = make_room(&scope, "extra-local");
-        assert!(!registry.has_capacity_for(extra_topic, true));
+        assert!(registry.at_capacity(extra_topic, true, 2 * ROOMS));
 
         // Existing entries can still be revised or closed when local capacity is full.
         let (first_topic, first_room, first_key) = local_entries.remove(0);
-        assert!(registry.has_capacity_for(first_topic, true));
-        assert!(registry.has_capacity_for(first_topic, false));
+        assert!(!registry.at_capacity(first_topic, true, 2 * ROOMS));
+        assert!(!registry.at_capacity(first_topic, false, ROOMS));
 
         let closed = scope
             .revise_room(&first_room, &first_key, &first_room.name, true)
@@ -389,7 +384,7 @@ mod tests {
         // Closure tombstone stays retained for replay protection, yet frees local creation quota.
         assert!(registry.entries[&first_topic].room.closed());
         assert!(registry.entries[&first_topic].key.is_some());
-        assert!(registry.has_capacity_for(extra_topic, true));
+        assert!(!registry.at_capacity(extra_topic, true, 2 * ROOMS));
     }
 
     #[test]
@@ -417,7 +412,7 @@ mod tests {
         }
 
         let (probe_topic, _, _) = make_room(&scope, "probe-remote");
-        assert!(registry.has_capacity_for(probe_topic, false));
+        assert!(!registry.at_capacity(probe_topic, false, ROOMS));
 
         let mut existing_remote = None;
         for i in 0..(ROOMS - 1) {
@@ -440,7 +435,7 @@ mod tests {
                 },
             );
         }
-        assert!(registry.has_capacity_for(probe_topic, false));
+        assert!(!registry.at_capacity(probe_topic, false, ROOMS));
 
         // The ROOMS-th remote row (even when closed) exhausts the remote discovery quota.
         let (last_topic, last_room, last_key) = make_room(&scope, "remote-closed-last");
@@ -456,10 +451,10 @@ mod tests {
                 clock: (3 * ROOMS) as u64,
             },
         );
-        assert!(!registry.has_capacity_for(probe_topic, false));
+        assert!(registry.at_capacity(probe_topic, false, ROOMS));
 
         // Existing remote rows can still be updated at full remote capacity.
-        assert!(registry.has_capacity_for(existing_remote.unwrap(), false));
+        assert!(!registry.at_capacity(existing_remote.unwrap(), false, ROOMS));
     }
 
     #[test]

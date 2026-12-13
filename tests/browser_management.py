@@ -14,22 +14,21 @@ from browser_actions import create_room, rename_room
 from browser_picker import Quiet
 
 
-def storage_module_path(site):
-    matches = sorted((site / 'pkg' / 'snippets').glob('engawa-browser-*/src/storage.js'))
-    if not matches:
-        raise SystemExit('Could not find built storage.js under target/invite-site/pkg/snippets')
-    return '/' + matches[0].relative_to(site).as_posix()
+ROOT = Path(__file__).resolve().parents[1]
 
 
-def storage_capacity_scenario(browser, base, storage_url):
+def storage_capacity_scenario(browser, base):
     context = browser.new_context(viewport={'width': 390, 'height': 844},
                                   is_mobile=True, has_touch=True, locale='en-US')
     try:
         context.set_default_timeout(30_000)
         page = context.new_page()
+        page.route(base, lambda route: route.fulfill(body='<!doctype html>', content_type='text/html'))
+        page.route(base + 'storage.js', lambda route: route.fulfill(
+            path=ROOT / 'browser/src/storage.js', content_type='text/javascript'))
         page.goto(base)
-        page.evaluate("""async (storageUrl) => {
-            const {saveManaged, getManaged} = await import(storageUrl);
+        page.evaluate("""async () => {
+            const {saveManaged, getManaged} = await import('./storage.js');
             const assert = (cond, msg) => {
                 if (!cond) throw new Error(msg);
             };
@@ -85,12 +84,17 @@ def storage_capacity_scenario(browser, base, storage_url):
 
             // Remote discovery (capacity 2) succeeds despite 3 local rows (including 2 tombstones).
             const r1 = await saveManaged(scope, 'r1', null, roomJson('r1', 'Remote 1', 1, false, 'sig-r1-1'), null, 2);
-            const r2 = await saveManaged(scope, 'r2', null, roomJson('r2', 'Remote 2', 2, true, 'sig-r2-2'), null, 2);
-            assert(r1 !== null && r2 !== null, 'local rows and tombstones must not consume remote discovery quota');
+            assert(r1 !== null, 'local rows and tombstones must not consume remote discovery quota');
+
+            // Two concurrent transactions compete for the last remote slot; exactly one may take it.
+            const competing = await Promise.all(['r2', 'r3'].map(id =>
+                saveManaged(scope, id, null, roomJson(id, id, 2, true, `sig-${id}-2`), null, 2)));
+            assert(competing.filter(row => row !== null).length === 1,
+                'concurrent remote registrations must serialize admission to the last slot');
 
             // Remote discovery remains bounded (closed remote rows still count toward remote quota).
-            const r3 = await saveManaged(scope, 'r3', null, roomJson('r3', 'Remote 3', 1, false, 'sig-r3-1'), null, 2);
-            assert(r3 === null, 'remote discovery must stop at remote capacity including closed remote rows');
+            const r4 = await saveManaged(scope, 'r4', null, roomJson('r4', 'Remote 4', 1, false, 'sig-r4-1'), null, 2);
+            assert(r4 === null, 'remote discovery must stop at remote capacity including closed remote rows');
 
             // Existing remote entry updates still work when remote capacity is full.
             const r1Updated = await saveManaged(scope, 'r1', 'sig-r1-1', roomJson('r1', 'Remote 1 renamed', 2, false, 'sig-r1-2'), null, 2);
@@ -104,7 +108,7 @@ def storage_capacity_scenario(browser, base, storage_url):
             // Capacity is isolated per scope.
             const otherScope = await saveManaged('other-scope', 'r1', null, roomJson('r1', 'Other', 1, false, 'sig-o1'), null, 1);
             assert(otherScope !== null, 'other scopes must have independent capacity');
-        }""", storage_url)
+        }""")
     finally:
         context.close()
 
@@ -157,20 +161,23 @@ def live_session_resilience_scenario(browser, base):
                 req.onsuccess = () => resolve(req.result);
                 req.onerror = () => reject(req.error);
             });
-            const knownIds = await new Promise((resolve, reject) => {
+            const knownRooms = await new Promise((resolve, reject) => {
                 const tx = db.transaction(['keys'], 'readonly');
-                const req = tx.objectStore('keys').getAllKeys(IDBKeyRange.bound(['managed'], ['managed', []]));
-                req.onsuccess = () => resolve(req.result.map(k => k[2]));
+                const req = tx.objectStore('keys').getAll(IDBKeyRange.bound(['managed'], ['managed', []]));
+                req.onsuccess = () => resolve(req.result.map(row => JSON.parse(row).room));
                 req.onerror = () => reject(req.error);
             });
             db.close();
 
             window.__faults = {
-                knownIds: new Set(knownIds),
+                knownIds: new Set(knownRooms.map(room => room.id)),
+                activeId: knownRooms.find(room => room.name === 'Active live').id,
                 failNoticeSave: false,
+                failCurrentNoticeSave: false,
                 failNoticeBlocked: false,
                 failRefresh: false,
                 noticeSaveHits: 0,
+                currentNoticeSaveHits: 0,
                 noticeBlockedHits: 0,
                 refreshHits: 0,
             };
@@ -179,12 +186,15 @@ def live_session_resilience_scenario(browser, base):
             IDBObjectStore.prototype.get = function(key) {
                 const f = window.__faults;
                 if (this.name === 'keys' && Array.isArray(key)) {
-                    if (f.failNoticeSave && this.transaction.mode === 'readwrite'
-                        && key[0] === 'managed' && !f.knownIds.has(key[2])) {
-                        f.noticeSaveHits++;
-                        const req = origGet.apply(this, arguments);
-                        this.transaction.abort();
-                        return req;
+                    if (this.transaction.mode === 'readwrite' && key[0] === 'managed') {
+                        const unrelated = f.failNoticeSave && !f.knownIds.has(key[2]);
+                        const current = f.failCurrentNoticeSave && key[2] === f.activeId;
+                        if (unrelated || current) {
+                            f[unrelated ? 'noticeSaveHits' : 'currentNoticeSaveHits']++;
+                            const req = origGet.apply(this, arguments);
+                            this.transaction.abort();
+                            return req;
+                        }
                     }
                     if (f.failNoticeBlocked && this.transaction.mode === 'readonly'
                         && key[0] === 'room-pref' && !f.knownIds.has(key[2])) {
@@ -288,12 +298,17 @@ def live_session_resilience_scenario(browser, base):
         expect(h('#room-name')).to_have_text('#Renamed after recovery')
         expect(g('#room-name')).to_have_text('#Renamed after recovery')
 
+        # 5. A failed metadata update for the current room must reach session recovery.
+        guest.evaluate('() => { window.__faults.failCurrentNoticeSave = true; }')
+        rename_room(host, 'Current notice storage failure')
+        expect(g('#retry')).to_be_visible()
+        wait_fault(guest, 'currentNoticeSaveHits')
+
 
 def run():
-    site = Path(__file__).resolve().parents[1] / 'target/invite-site'
+    site = ROOT / 'target/invite-site'
     if not (site / 'pkg/engawa_browser_bg.wasm').exists():
         raise SystemExit('Build the site with python browser/build.py first')
-    storage_url = storage_module_path(site)
     with ExitStack() as stack:
         server = stack.enter_context(ThreadingHTTPServer(('127.0.0.1', 0), partial(Quiet, directory=str(site))))
         threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -302,7 +317,7 @@ def run():
         browser = pw.webkit.launch()
         stack.callback(browser.close)
         base = f'http://127.0.0.1:{server.server_port}/'
-        storage_capacity_scenario(browser, base, storage_url)
+        storage_capacity_scenario(browser, base)
         live_session_resilience_scenario(browser, base)
     print('PASS: managed-room capacity policy and live-session storage-failure resilience')
 
