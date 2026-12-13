@@ -1320,15 +1320,23 @@ impl Session {
         changed
     }
 
-    async fn publish_metadata(&mut self, topic: TopicId) -> Result<()> {
+    async fn broadcast_metadata(&mut self, topic: TopicId) -> Result<()> {
         if let Some(p) = &self.lobby {
             let room = &self.management.entries[&topic].room;
-            if self.prefs.blocked_now(&room.id).await? {
-                return Ok(());
-            }
             self.sequence += 1;
             let wire = signed_metadata(&self.scope, &self.key, seconds(), self.sequence, room)?;
             p.sub.tx.broadcast(wire.into()).await?;
+        }
+        Ok(())
+    }
+
+    async fn publish_metadata(&mut self, topic: TopicId) -> Result<()> {
+        if self.lobby.is_some() {
+            let room_id = self.management.entries[&topic].room.id.clone();
+            if self.prefs.blocked_now(&room_id).await? {
+                return Ok(());
+            }
+            self.broadcast_metadata(topic).await?;
         }
         Ok(())
     }
@@ -1350,7 +1358,10 @@ impl Session {
             .map(|(id, _)| *id);
         let batch: [_; 4] = std::array::from_fn(|_| updates.next());
         for topic in batch.into_iter().flatten() {
-            self.publish_metadata(topic).await?;
+            let room_id = self.management.entries[&topic].room.id.clone();
+            if !self.prefs.blocked_now(&room_id).await.unwrap_or(true) {
+                self.broadcast_metadata(topic).await?;
+            }
             self.metadata_cursor = Some(topic);
         }
         Ok(())
@@ -2107,8 +2118,10 @@ impl Session {
                     if self.management.unavailable {
                         return Ok(false);
                     }
-                    let Some(entry) = self.management.merge(topic, &room, None).await? else {
-                        return Ok(false);
+                    let entry = match self.management.merge(topic, &room, None).await {
+                        Ok(Some(entry)) => entry,
+                        // Unrelated notices must not end a live session on a storage failure.
+                        Ok(None) | Err(_) => return Ok(false),
                     };
                     let correct = entry.room.supersedes(&room);
                     if entry.room.owner != room.owner {
@@ -2121,9 +2134,10 @@ impl Session {
                         && self
                             .last_correction
                             .is_none_or(|last| last.elapsed() >= Duration::from_secs(1))
+                        && !self.prefs.blocked_now(&room.id).await.unwrap_or(true)
                     {
                         self.last_correction = Some(time::Instant::now());
-                        self.publish_metadata(topic).await?;
+                        self.broadcast_metadata(topic).await?;
                     }
                     if closed || kind == NoticeKind::Metadata {
                         return Ok(changed);
@@ -2132,7 +2146,11 @@ impl Session {
                 if kind == NoticeKind::Metadata {
                     return Ok(changed);
                 }
-                if self.prefs.blocked(topic) || self.prefs.blocked_now(&room.id).await? {
+                // Fail closed when storage cannot verify whether the room is blocked,
+                // without terminating an active live chat.
+                if self.prefs.blocked(topic)
+                    || self.prefs.blocked_now(&room.id).await.unwrap_or(true)
+                {
                     return Ok(changed);
                 }
                 let p = self.lobby.as_mut().expect("directory");
@@ -2365,8 +2383,11 @@ impl Session {
     async fn refresh(&mut self, force_hello: bool) -> Result<bool> {
         let mut changed = self.refresh_prefs().await?;
         if self.lobby.is_some() {
-            for topic in self.management.refresh().await? {
-                changed |= self.apply_metadata(topic);
+            // Storage may fail after connect; live-only rooms must keep working.
+            if let Ok(topics) = self.management.refresh().await {
+                for topic in topics {
+                    changed |= self.apply_metadata(topic);
+                }
             }
         }
         changed |= self.expire_directory();
