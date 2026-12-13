@@ -467,9 +467,13 @@ impl Model {
             })
             .collect();
         let (invite, lobby_invite) = self.invites();
+        let identity = self
+            .identity
+            .as_ref()
+            .map(|(name, key)| json!({"name": name, "trip": key.is_some()}));
         Ok(
             json!({"language": self.language, "rooms": rooms, "hidden_rooms": hidden_rooms, "room": current, "current_room":current_room, "moderation": self.joined.as_ref().map(|j| &j.policy.rules), "messages": messages, "status": self.status,
-            "history": self.history, "rich_messages": true,
+            "history": self.history, "rich_messages": true, "identity": identity,
             "veranda": self.veranda_name, "invite": invite, "lobby_invite": lobby_invite}),
         )
     }

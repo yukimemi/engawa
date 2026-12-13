@@ -266,28 +266,19 @@ async fn no_store(request: Request, next: Next) -> Response {
     let headers = res.headers_mut();
     headers.insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
     headers.insert(header::REFERRER_POLICY, "no-referrer".parse().unwrap());
-    headers.insert(header::CONTENT_SECURITY_POLICY, "default-src 'none'; img-src 'self' blob:; script-src 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'".parse().unwrap());
+    headers.insert(header::CONTENT_SECURITY_POLICY, "default-src 'none'; img-src 'self' blob:; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'".parse().unwrap());
     res
 }
 
-// Only compile-time dashboard copy goes through this template; peer data never does.
 fn dashboard(language: config::Language) -> Html<axum::body::Bytes> {
-    let source = include_str!("web.html");
-    let mut rendered = String::with_capacity(source.len());
-    let mut rest = source;
-    while let Some((prefix, token)) = rest.split_once("{{") {
-        let (pair, tail) = token
-            .split_once("}}")
-            .expect("closed dashboard translation");
-        let (en, ja) = pair
-            .split_once('|')
-            .expect("bilingual dashboard translation");
-        rendered.push_str(prefix);
-        rendered.push_str(language.text(en, ja));
-        rest = tail;
-    }
-    rendered.push_str(rest);
-    Html(rendered.into())
+    let (prefix, body) = include_str!("../site/index.html")
+        .split_once("<head>")
+        .expect("dashboard has a head");
+    let language = language.text("en", "ja");
+    Html(
+        format!("{prefix}<head>\n  <meta name=\"engawa-native\" content=\"{language}\">{body}")
+            .into(),
+    )
 }
 
 fn browser_launch_failed(
@@ -542,13 +533,15 @@ async fn worker(
                 };
                 let result = if op == "state" {
                     model.state().map(|mut state| {
-                    state["invite_base"] = json!(invite_base);
-                    if !online || commands.is_closed() {
-                        state["invite"] = Value::Null;
-                        state["lobby_invite"] = Value::Null;
-                    }
-                    if let Some(error) = failure { state["status"] = json!(error); }
-                    state
+                        let network_online = online && !commands.is_closed();
+                        state["invite_base"] = json!(invite_base);
+                        state["network_online"] = json!(network_online);
+                        if !network_online {
+                            state["invite"] = Value::Null;
+                            state["lobby_invite"] = Value::Null;
+                        }
+                        if let Some(error) = failure { state["status"] = json!(error); }
+                        state
                     })
                 } else if op == "image" {
                     queue_image(model.image_request(&data), ImageReply::Editor(reply), online && !commands.is_closed(), &fetches, &mut transfers);
@@ -726,7 +719,7 @@ async fn main() -> Result<()> {
         thumbnail_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(2)),
     };
     let dashboard = dashboard(language);
-    let app = Router::new()
+    let mut app = Router::new()
         .route("/api/state", get(state))
         .route(
             "/api/{op}",
@@ -745,36 +738,43 @@ async fn main() -> Result<()> {
             post(send).layer(DefaultBodyLimit::max(MAX_IMAGE_JSON)),
         )
         .route_layer(middleware::from_fn_with_state(api.clone(), auth))
-        .route("/", get(move || std::future::ready(dashboard.clone())))
-        .route(
+        .route("/", get(move || std::future::ready(dashboard.clone())));
+    const JAVASCRIPT: &str = "text/javascript; charset=utf-8";
+    for (path, content_type, source) in [
+        ("/app.js", JAVASCRIPT, include_str!("../site/app.js")),
+        (
+            "/language.js",
+            JAVASCRIPT,
+            include_str!("../site/language.js"),
+        ),
+        ("/native.js", JAVASCRIPT, include_str!("../site/native.js")),
+        (
+            "/verandas.js",
+            JAVASCRIPT,
+            include_str!("../site/verandas.js"),
+        ),
+        (
             "/assets/conversation.css",
-            get(|| async {
-                (
-                    [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
-                    include_str!("../assets/conversation.css"),
-                )
-            }),
-        )
-        .route(
+            "text/css; charset=utf-8",
+            include_str!("../assets/conversation.css"),
+        ),
+        (
             "/assets/icon.svg",
-            get(|| async {
-                (
-                    [(header::CONTENT_TYPE, "image/svg+xml")],
-                    include_str!("../assets/icon.svg"),
-                )
-            }),
-        )
-        .route(
+            "image/svg+xml",
+            include_str!("../assets/icon.svg"),
+        ),
+        (
             "/assets/logo.svg",
-            get(|| async {
-                (
-                    [(header::CONTENT_TYPE, "image/svg+xml")],
-                    include_str!("../assets/logo.svg"),
-                )
-            }),
-        )
-        .layer(middleware::from_fn(no_store))
-        .with_state(api);
+            "image/svg+xml",
+            include_str!("../assets/logo.svg"),
+        ),
+    ] {
+        app = app.route(
+            path,
+            get(move || std::future::ready(([(header::CONTENT_TYPE, content_type)], source))),
+        );
+    }
+    let app = app.layer(middleware::from_fn(no_store)).with_state(api);
     let (stop_tx, mut stop_rx) = oneshot::channel();
     if stdio {
         println!("{}", json!({"url": url, "token": token}));
@@ -846,12 +846,14 @@ mod tests {
     }
 
     #[test]
-    fn dashboard_template_renders_empty_lobby_guidance_in_both_languages() {
-        let en = String::from_utf8(dashboard(config::Language::En).0.to_vec()).unwrap();
-        let ja = String::from_utf8(dashboard(config::Language::Ja).0.to_vec()).unwrap();
-        assert!(en.contains("Create the first room"));
-        assert!(en.contains("All known rooms are hidden on this device."));
-        assert!(ja.contains("最初の部屋を作る"));
-        assert!(ja.contains("この端末では、わかっている部屋がすべて非表示です。"));
+    fn dashboard_marks_native_mode_with_the_configured_language() {
+        for (language, tag) in [(config::Language::En, "en"), (config::Language::Ja, "ja")] {
+            let html = dashboard(language).0;
+            let (head, _) = std::str::from_utf8(&html)
+                .unwrap()
+                .split_once("</head>")
+                .unwrap();
+            assert!(head.contains(&format!("<meta name=\"engawa-native\" content=\"{tag}\">")));
+        }
     }
 }

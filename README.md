@@ -15,9 +15,9 @@ cargo install --locked engawa-chat
 engawa web
 ```
 
-Select a room in the dashboard, or create one and choose whether it keeps history. Stop the process with Ctrl-C. The browser UI runs on your own machine, not on a hosted website. For Neovim, see [engawa.nvim](https://github.com/yukimemi/engawa.nvim).
+Select a room in the dashboard, or create one and choose whether it keeps history. Stop the process with Ctrl-C. `engawa web` serves the same room and chat interface as [the browser client](https://yukimemi.github.io/engawa/), but runs locally and uses your native profile and settings. The hosted client uses a separate browser profile. For Neovim, see [engawa.nvim](https://github.com/yukimemi/engawa.nvim).
 
-The desktop dashboard shows rooms beside the conversation on wide windows. On narrow windows, use **← Rooms** to return to the list. The message composer stays below the scrollable conversation; room invitations, filters and management are in **⋯**.
+Both clients show rooms beside the conversation on wide windows. On narrow windows, use the room-list button to return to the list. Use **Actions** on a post to reply, mention or repost; room invitations, filters and management are in **⋯**.
 
 If the default browser cannot open, `engawa web` prints a private recovery URL when run in a terminal. Open it yourself; never share it. Redirected diagnostics omit the session credential.
 

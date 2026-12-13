@@ -12,6 +12,8 @@
     body { margin: auto; max-width: 43rem; padding: 1rem max(1rem, env(safe-area-inset-right)) max(1rem, env(safe-area-inset-bottom)) max(1rem, env(safe-area-inset-left)); background: var(--paper); color: var(--ink); }
     header { display: flex; align-items: center; gap: .8rem; margin: .5rem 0 1.2rem; }
     #show-picker { margin-inline-start: auto; min-width: 0; overflow-wrap: anywhere; }
+    #native-veranda { margin-inline-start: auto; overflow-wrap: anywhere; }
+    html:not(.native) [data-native-only], .native [data-pages-only] { display: none !important; }
     #language-setting label, #language { display: inline-block; width: auto; }
     #language-setting { margin-bottom: .75rem; } dialog #language-setting { padding-inline: 1rem; }
     header img { width: min(36vw, 165px); height: auto; }
@@ -97,10 +99,10 @@
   </style>
 </head>
 <body>
-  <header><img src="./assets/logo.svg" width="165" height="44" alt="Engawa"><button id="show-picker" type="button" aria-haspopup="dialog" aria-controls="picker-dialog" aria-expanded="false" hidden><bdi id="veranda-name" data-ja="縁側を選ぶ">Choose a veranda</bdi> <span aria-hidden="true">▾</span></button></header>
+  <header><img src="./assets/logo.svg" width="165" height="44" alt="Engawa"><button id="show-picker" data-pages-only type="button" aria-haspopup="dialog" aria-controls="picker-dialog" aria-expanded="false" hidden><bdi id="veranda-name" data-ja="縁側を選ぶ">Choose a veranda</bdi> <span aria-hidden="true">▾</span></button><bdi id="native-veranda" data-native-only></bdi></header>
   <main>
     <noscript>Enable JavaScript to open a veranda. <span lang="ja">縁側を開くには JavaScript を有効にしてください。</span></noscript>
-    <div id="language-setting"><label for="language" data-ja="言語">Language</label> <select id="language"><option value="en" lang="en">English</option><option value="ja" lang="ja">日本語</option></select><small id="language-notice" role="status"></small></div>
+    <div id="language-setting" data-pages-only><label for="language" data-ja="言語">Language</label> <select id="language"><option value="en" lang="en">English</option><option value="ja" lang="ja">日本語</option></select><small id="language-notice" role="status"></small></div>
     <p id="status" role="status" data-ja="読み込み中…">Loading…</p>
     <p id="error" role="alert" hidden></p>
     <dialog id="picker-dialog" aria-labelledby="picker-title"></dialog>
@@ -202,7 +204,7 @@
       <header id="room-header">
         <button id="back-to-lobby" type="button" data-ja="← 部屋一覧">← Rooms</button>
         <h1 id="room-name" class="room-heading" dir="auto" tabindex="-1"></h1>
-        <span id="connection-indicator" role="status"></span>
+        <span id="connection-indicator" data-pages-only role="status"></span>
         <button id="open-settings" type="button" aria-haspopup="dialog" aria-controls="settings-dialog" aria-expanded="false" aria-label="Room settings" data-ja-aria-label="部屋の設定">⋯</button>
       </header>
       <div id="room-connection"></div>
@@ -234,7 +236,10 @@
       <h2 data-ja="履歴・同期">History and sync</h2>
       <p id="room-policy" class="muted"></p>
       <button type="button" id="current-room-prefs" aria-haspopup="dialog" data-ja="自分用の表示設定">My display settings</button>
-      <p id="live-exit-note" class="muted" hidden data-ja="同じ縁側で部屋を移っても、入室中に届いた発言はメモリーに残ります（最近の16部屋、各7日・200件まで）。不在中は受信せず、縁側の切断・切り替え・再読み込みで消えます。">Posts received while you are in a room stay in memory when you visit other rooms on this veranda (the last 16 rooms, up to 7 days and 200 posts each). You receive nothing while away. Disconnecting, switching verandas, or reloading clears these posts.</p>
+      <p id="live-exit-note" class="muted" hidden>
+        <span data-pages-only data-ja="同じ縁側で部屋を移っても、入室中に届いた発言はメモリーに残ります（最近の16部屋、各7日・200件まで）。不在中は受信せず、縁側の切断・切り替え・再読み込みで消えます。">Posts received while you are in a room stay in memory when you visit other rooms on this veranda (the last 16 rooms, up to 7 days and 200 posts each). You receive nothing while away. Disconnecting, switching verandas, or reloading clears these posts.</span>
+        <span data-native-only data-ja="入室中の発言は engawa を終了するまでメモリーに残ります（最近の16部屋、各7日・200件まで）。不在中は受信せず、端末に保存しません。">Posts received while you are in a room stay in memory until engawa stops (the last 16 rooms, up to 7 days and 200 posts each). You receive nothing while away, and posts are not saved to disk.</span>
+      </p>
       <button id="share-room" type="button" hidden data-ja="この部屋の招待リンクをコピー">Copy room invitation</button>
       <input id="room-link" aria-label="Room invitation link" data-ja-aria-label="部屋の招待リンク" readonly spellcheck="false" hidden>
       <button id="room-management" type="button" aria-haspopup="dialog" aria-controls="room-manage" data-ja="作成者の部屋管理" hidden>Room owner controls</button>
@@ -250,7 +255,8 @@
         </form>
       </details>
       <small id="moderation-status" role="status"></small>
-      <details id="identity-settings"><summary data-ja="投稿名を変更">Posting identity</summary>
+      <p data-native-only class="muted" data-ja="投稿名・言語・保存する履歴は engawa の config.toml で設定します。">Set your posting identity, language, and retained history in the engawa config.toml file.</p>
+      <details id="identity-settings" data-pages-only><summary data-ja="投稿名を変更">Posting identity</summary>
         <form id="identity-form" autocomplete="off">
           <label for="handle" data-ja="固定ハンドル（48バイト以内・空欄で匿名）">Handle (up to 48 bytes; leave blank to post anonymously)</label>
           <input id="handle" maxlength="48" dir="auto" spellcheck="false" placeholder="Anonymous" data-ja-placeholder="名無しさん">
@@ -304,8 +310,9 @@
       </div>
       <p id="saving-note" class="muted" hidden data-ja="招待情報はこのブラウザーに保存されます。共有端末では保存せずに使えます。">Invitations are saved in this browser. On a shared device, you can join without saving.</p>
       <p id="veranda-notice" role="status"></p>
+      <p id="native-share-warning" class="muted" hidden data-native-only data-ja="招待リンクは信頼できる相手だけに共有してください。部屋への招待でも縁側全体に入れます。">Share private invitations only with people you trust. Even a room invitation grants access to the entire veranda.</p>
       <div id="manual-share" hidden><label for="share-link" data-ja="手動でコピーする招待リンク">Invitation link to copy manually</label><input id="share-link" readonly spellcheck="false" autocomplete="off"></div>
-      <details id="session-menu"><summary data-ja="接続の管理・切断">Manage connection or disconnect</summary>
+      <details id="session-menu" data-pages-only><summary data-ja="接続の管理・切断">Manage connection or disconnect</summary>
         <button id="leave" type="button" data-ja="切断して自分の縁側へ">Disconnect and return to my verandas</button>
       </details>
     </section>
