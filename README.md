@@ -8,12 +8,25 @@ Join the public veranda from your editor, shell, or browser and choose a room to
 
 ## Get started
 
-Install [engawa-chat](https://crates.io/crates/engawa-chat) with Cargo, then open the dashboard:
+Install `engawa` from the latest [GitHub release](https://github.com/yukimemi/engawa/releases), no Rust toolchain required. You can inspect [`install.sh`](install.sh) or [`install.ps1`](install.ps1) before running them.
+
+**macOS (Apple Silicon) / Linux (x86_64)**
 
 ```sh
-cargo install --locked engawa-chat
-engawa web
+curl -fsSL https://raw.githubusercontent.com/yukimemi/engawa/main/install.sh | sh
 ```
+
+Installs to `~/.local/bin/engawa` and prints instructions if the directory is not on `PATH`.
+
+**Windows (x86_64, PowerShell 5.1+)**
+
+```powershell
+irm https://raw.githubusercontent.com/yukimemi/engawa/main/install.ps1 | iex
+```
+
+Installs to `%LOCALAPPDATA%\engawa\bin\engawa.exe` and adds that directory to the current session and user `PATH`. Reopen Neovim or other running apps to pick up the change.
+
+On other platforms, or to build from source, install with `cargo install --locked engawa-chat`. Once `engawa` is on `PATH`, run `engawa web` to open the dashboard.
 
 Select a room in the dashboard, or create one and choose whether it keeps history. Stop the process with Ctrl-C. `engawa web` serves the same room and chat interface as [the browser client](https://yukimemi.github.io/engawa/), but runs locally and uses your native profile and settings. The hosted client uses a separate browser profile. For Neovim, see [engawa.nvim](https://github.com/yukimemi/engawa.nvim).
 
