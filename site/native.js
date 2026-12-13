@@ -74,6 +74,7 @@ export async function startNative(token, update, signal) {
     clearTimeout(timer);
     signal?.removeEventListener('abort', close);
     controller.abort(signal?.reason);
+    reading?.();
   }
   if (signal?.aborted) close();
   else signal?.addEventListener('abort', close, {once: true});
@@ -117,25 +118,31 @@ export async function startNative(token, update, signal) {
 
   async function poll() {
     if (stopped.aborted || writing || reading) return;
-    const read = reading = new AbortController();
+    const read = new AbortController();
+    let cancelled = false;
+    reading = () => {
+      cancelled = true;
+      read.abort();
+    };
+    const timeout = setTimeout(() => read.abort(), 6000);
     try {
       let snapshot;
       try {
-        snapshot = snapshotOf(await api('state', undefined,
-          AbortSignal.any([stopped, read.signal, AbortSignal.timeout(6000)])));
+        snapshot = snapshotOf(await api('state', undefined, read.signal));
       } catch {
-        if (!stopped.aborted && !read.signal.aborted) disconnected();
+        if (!cancelled) disconnected();
         return;
       }
-      if (!stopped.aborted && !read.signal.aborted) {
+      if (!read.signal.aborted) {
         offline = false;
         settling = false;
         last = snapshot;
         update(snapshot);
       }
     } finally {
+      clearTimeout(timeout);
       reading = null;
-      if (!writing) schedule(read.signal.aborted ? 0 : pollInterval);
+      if (!writing) schedule(cancelled ? 0 : pollInterval);
     }
   }
 
@@ -146,7 +153,7 @@ export async function startNative(token, update, signal) {
     writing = true;
     clearTimeout(timer);
     // A GET issued before this mutation must never publish after it starts.
-    reading?.abort();
+    reading?.();
     try {
       await api(op, body);
       stopped.throwIfAborted();

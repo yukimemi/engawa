@@ -127,7 +127,8 @@ function leaveRoom() {
     retrySession(s, true);
     return Promise.resolve(true);
   }
-  return mutate(s => s.guest.leave_room(), s => { s.mode = 'lobby'; roomExit = {session: s, id}; }, false);
+  return mutate(s => s.guest.leave_room(), s => { s.mode = 'lobby'; roomExit = {session: s, id}; },
+    {needsConnection: false, changesRoomInvite: true});
 }
 
 async function leaveByHistory() {
@@ -500,7 +501,7 @@ function changePortableTrip(forget) {
     if (s.currentRoom?.id !== id) return;
     clearTripCode();
     label($('portable-status'), msg(forget ? 'portableForgotten' : 'portableSaved'));
-  }, false);
+  }, {needsConnection: false});
 }
 $('import-trip').onclick = () => changePortableTrip(false);
 $('forget-trip').onclick = () => changePortableTrip(true);
@@ -657,7 +658,7 @@ function roomPref(action) {
       if (action === 'alias' && $('pref-alias').value === value) aliasEdited = false;
       label($('pref-notice'), msg('prefSaved'));
     }
-  }, false);
+  }, {needsConnection: false, changesRoomInvite: action === 'block' && session.currentRoom?.id === r.id});
 }
 $('pref-alias-form').onsubmit = e => { e.preventDefault(); roomPref('alias'); };
 for (const action of ['mute', 'block', 'show']) $('pref-' + action).onclick = () => roomPref(action);
@@ -1198,7 +1199,7 @@ function moderate(s, roomId, action, value) {
     label($('moderation-status'), msg('rulesSaved'));
     if (!dialog.open && document.activeElement === document.body)
       (settings.open ? $('room-moderation').querySelector('summary') : messages).focus({preventScroll: true});
-  }, false);
+  }, {needsConnection: false});
 }
 
 $('filter-word').oninput = controls;
@@ -1546,7 +1547,7 @@ function renderRooms(list, records) {
       row.append(settings);
       b.onclick = () => {
         if (owner === session && row.isConnected && !b.disabled && r.id !== session.room && confirmRoomChange()) {
-          mutate(s => s.guest.enter(r.id));
+          mutate(s => s.guest.enter(r.id), undefined, {changesRoomInvite: true});
         }
       };
     }
@@ -1835,10 +1836,11 @@ setInterval(() => {
   } else if (s.restoreRoom) restoreSelection(s);
 }, 5_000);
 
-async function mutate(action, accepted, needsConnection = true) {
+async function mutate(action, accepted, {needsConnection = true, changesRoomInvite = false} = {}) {
   const s = session;
   if (!s?.guest || s.recovering || (needsConnection && !s.ready) || s.busy) return false;
   const controller = s.controller;
+  if (nativeMode && changesRoomInvite) s.nativeRoomInvite = '';
   s.busy = true; error(); controls();
   let ok = false;
   try {
@@ -1954,14 +1956,15 @@ $('rename-form').onsubmit = event => {
   const room = managedRoom(), name = $('rename-name').value.trim();
   if (room && name) {
     label($('manage-notice'), '');
-    mutate(s => s.guest.rename_room(room.id, name), () => $('rename-form').reset(), false);
+    mutate(s => s.guest.rename_room(room.id, name), () => $('rename-form').reset(),
+      {needsConnection: false, changesRoomInvite: true});
   }
 };
 $('close-room').onclick = () => {
   const room = managedRoom();
   if (room && window.confirm(msg('closeConfirm', room.name)) && managedRoom()?.id === room.id) {
     label($('manage-notice'), '');
-    mutate(s => s.guest.close_room(room.id), undefined, false);
+    mutate(s => s.guest.close_room(room.id), undefined, {needsConnection: false, changesRoomInvite: true});
   }
 };
 
@@ -2007,7 +2010,7 @@ $('create').onsubmit = e => {
     $('create').reset();
     if (createDialog.open) createDialog.close();
     $('room-name').focus();
-  });
+  }, {changesRoomInvite: true});
 };
 for (const list of [$('rooms'), $('hidden-rooms')]) {
   list.onkeydown = e => {
