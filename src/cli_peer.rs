@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::{broadcast, watch};
 
-use crate::protocol::{MAX_IMAGE_BYTES, POSTS, RichInput, UploadImage};
+use crate::protocol::{MAX_IMAGE_BYTES, POSTS, PostImage, RichInput, UploadImage};
 pub(super) use session::Profile;
 
 #[derive(Subcommand)]
@@ -48,9 +48,12 @@ pub(super) enum Chat {
         /// Mention a room posting key; repeat for multiple people.
         #[arg(long)]
         mention: Vec<String>,
-        /// Attach a PNG, JPEG, GIF or WebP image (up to 10 MiB).
+        /// Attach a PNG, JPEG, GIF or WebP image (up to 10 MiB), removing metadata.
         #[arg(long)]
         image: Option<PathBuf>,
+        /// Share this attachment unchanged, including its metadata.
+        #[arg(long, requires = "image")]
+        keep_image_metadata: bool,
         #[arg(long)]
         json: bool,
     },
@@ -262,13 +265,25 @@ impl Chat {
                 repost_of,
                 mention,
                 image,
+                keep_image_metadata,
                 json,
             } => {
+                let image = image
+                    .as_deref()
+                    .map(|path| {
+                        let UploadImage { mime, data } = read_image(path)?;
+                        Ok::<_, anyhow::Error>(PostImage {
+                            mime,
+                            data,
+                            keep_metadata: keep_image_metadata,
+                        })
+                    })
+                    .transpose()?;
                 let rich = RichInput {
                     reply_to,
                     repost_of,
                     mentions: mention,
-                    image: image.as_deref().map(read_image).transpose()?,
+                    image,
                 };
                 (Operation::Send { room, text, rich }, json)
             }
@@ -380,6 +395,46 @@ fn display_to(op: &Operation, value: &Value, json: bool, out: &mut impl Write) -
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn cli_image_send_cannot_be_accepted_by_a_legacy_peer() -> Result<()> {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("source.gif");
+        let mut tagged =
+            STANDARD.decode("R0lGODlhAQABAIAAAP///wAAACH5BAEAAAAALAAAAAABAAEAAAICRAEAOw==")?;
+        tagged.pop();
+        tagged.extend_from_slice(b"\x21\xfe\x07private\0\x3b");
+        fs::write(&source, &tagged)?;
+
+        for keep_image_metadata in [false, true] {
+            let (op, _, _) = Chat::Send {
+                room: "test".into(),
+                text: "attachment".into(),
+                reply_to: None,
+                repost_of: None,
+                mention: vec![],
+                image: Some(source.clone()),
+                keep_image_metadata,
+                json: false,
+            }
+            .split()?;
+            let mut request = serde_json::to_value(op)?;
+
+            // Older peers decode this field as UploadImage and reject unknown fields.
+            let image = request.pointer_mut("/rich/image").unwrap();
+            let Err(error) = serde_json::from_value::<UploadImage>(image.clone()) else {
+                panic!("legacy peer could publish an image without honoring its metadata policy");
+            };
+            assert!(error.to_string().contains("unknown field `keep_metadata`"));
+
+            image.as_object_mut().unwrap().remove("keep_metadata");
+            let legacy: UploadImage = serde_json::from_value(image.take())?;
+            assert_eq!(legacy.bytes()?, tagged);
+        }
+        Ok(())
+    }
 
     #[test]
     fn image_export_never_overwrites_and_upload_reads_are_bounded() -> Result<()> {

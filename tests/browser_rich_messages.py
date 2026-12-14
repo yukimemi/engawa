@@ -7,10 +7,12 @@ import json
 import os
 from pathlib import Path
 import secrets
+import struct
 import subprocess
 import tempfile
 import threading
 from urllib.parse import parse_qs, urlsplit
+import zlib
 
 from playwright.sync_api import expect, sync_playwright
 
@@ -55,6 +57,95 @@ def repost(page, message):
     page.locator('#send').click()
 
 
+def png_with_text(raw):
+    chunk = b'tEXtComment\0private test metadata'
+    text = struct.pack('>I', len(chunk) - 4) + chunk + struct.pack('>I', zlib.crc32(chunk))
+    # Insert the text before the final 12-byte IEND chunk.
+    return raw[:-12] + text + raw[-12:]
+
+
+def attach_with_metadata(page, name, raw):
+    page.bring_to_front()
+    expect(page.locator('#pick-image')).to_be_enabled(timeout=30000)
+    page.locator('#image-file').set_input_files({'name': name, 'mimeType': 'image/png', 'buffer': raw})
+    remove = page.locator('#remove-image-metadata')
+    expect(remove).to_be_visible()
+    expect(remove).to_be_enabled()
+    expect(remove).to_be_checked()
+    return remove
+
+
+def send_and_check_image(sender, receiver, caption, expected):
+    sender.locator('#draft').fill(caption)
+    sender.locator('#send').click()
+    receiver.bring_to_front()
+    received = receiver.locator('#messages li').filter(has=receiver.get_by_text(caption, exact=True))
+    # Read the actual display Blob without fetching its URL, which CSP blocks.
+    capture = receiver.evaluate_handle('''() => {
+      const create = URL.createObjectURL, blobs = new Map();
+      URL.createObjectURL = function (blob) {
+        const url = create.call(this, blob);
+        blobs.set(url, blob);
+        return url;
+      };
+      return { blobs, restore: () => { URL.createObjectURL = create; } };
+    }''')
+    try:
+        received.locator('.image-toggle').click()
+        rendered = received.locator('.message-image')
+        expect(rendered).to_be_visible(timeout=90000)
+        actual = bytes(rendered.evaluate('''async (img, capture) => {
+          await img.decode();
+          return Array.from(new Uint8Array(await capture.blobs.get(img.src).arrayBuffer()));
+        }''', capture))
+    finally:
+        capture.evaluate('capture => capture.restore()')
+        capture.dispose()
+    assert actual == expected, f'{caption}: retrieved image bytes differ'
+
+
+def metadata_smoke(host, guest):
+    # Use a fresh room so these posts don't share the rich-message burst limit.
+    create_room(host, 'Image metadata', history=True)
+    invite = copy_room_invite(host)
+    guest.goto('about:blank')
+    guest.goto(invite)
+    guest.locator('#join').click()
+    expect(guest.locator('#room-name')).to_have_text('#Image metadata', timeout=60000)
+
+    kept = png_with_text(image(2, 2))
+    stripped = image(3, 2)
+    replacement = png_with_text(stripped)
+    for sender, receiver, name in ((guest, host, 'Guest'), (host, guest, 'Host')):
+        remove = attach_with_metadata(sender, 'original.png', kept)
+        note = sender.locator('#image-metadata-note')
+        expect(note).to_be_visible()
+        expect(remove).to_have_accessible_description(
+            "Removes EXIF, XMP and text metadata. Image orientation may change if it depends on EXIF. "
+            "Uncheck to share only this attachment's file unchanged.")
+        remove.uncheck()
+        send_and_check_image(sender, receiver, f'{name} keeps metadata', kept)
+        expect(remove).to_be_hidden()
+
+        # A new attachment after sending and a replacement before sending
+        # must both default to removal, even after the previous opt-out.
+        attach_with_metadata(sender, 'original.png', kept).uncheck()
+        attach_with_metadata(sender, 'replacement.png', replacement)
+        send_and_check_image(sender, receiver, f'{name} strips metadata', stripped)
+
+        # Corrupt the IEND CRC without invalidating the upload's image header.
+        corrupt = replacement[:-1] + bytes([replacement[-1] ^ 1])
+        remove = attach_with_metadata(sender, 'corrupt.png', corrupt)
+        caption = f'{name} corrupt image'
+        sender.locator('#draft').fill(caption)
+        sender.locator('#send').click()
+        expect(sender.locator('#error')).to_contain_text('turn off metadata removal for this attachment')
+        expect(remove).to_be_checked()
+        expect(sender.locator('#messages').get_by_text(caption, exact=True)).to_have_count(0)
+        expect(receiver.locator('#messages').get_by_text(caption, exact=True)).to_have_count(0)
+        sender.locator('#clear-rich').click()
+
+
 def smoke(binary, relay):
     site = Path(__file__).resolve().parents[1] / 'target/invite-site'
     assert (site / 'pkg/engawa_browser_bg.wasm').is_file(), 'Run python browser/build.py first'
@@ -77,7 +168,7 @@ def smoke(binary, relay):
         engine = pw.webkit.launch()
         stack.callback(engine.close)
         host = engine.new_page()
-        guest = engine.new_page(viewport={'width': 390, 'height': 844}, is_mobile=True, has_touch=True)
+        guest = engine.new_page(viewport={'width': 390, 'height': 844}, is_mobile=True, has_touch=True, locale='en-US')
         host.set_default_timeout(30000)
         guest.set_default_timeout(30000)
         host.goto(session['url'] + '/#token=' + session['token'])
@@ -190,7 +281,8 @@ def smoke(binary, relay):
         assert cached_size(guest, room, post) == len(raw)
         fallback.locator('.image-toggle').click()
         expect(fallback.locator('.message-image')).to_be_visible(timeout=90000)
-    print('PASS: cross-browser replies, reposts, mentions, automatic thumbnails and explicit original transfers')
+        metadata_smoke(host, guest)
+    print('PASS: cross-browser replies, reposts, mentions, automatic thumbnails, explicit original transfers and image metadata choices')
 
 
 if __name__ == '__main__':

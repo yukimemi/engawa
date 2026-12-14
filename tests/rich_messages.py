@@ -10,6 +10,7 @@ import sys
 import tempfile
 import zlib
 from pathlib import Path
+from urllib.error import HTTPError
 
 from peers import denied, peer, until
 
@@ -42,13 +43,25 @@ def run(binary, root):
     small, small_size = upload(512, 512)
     unseen, _ = upload(640, 640)
     config = root / 'private.toml'
-    config.write_text(f'auto_update = false\n[veranda]\nname = "Rich test"\nkey = "{secrets.token_hex(32)}"\n', encoding='utf-8')
+    config.write_text(f'auto_update = false\nlanguage = "en"\n[veranda]\nname = "Rich test"\nkey = "{secrets.token_hex(32)}"\n', encoding='utf-8')
     alice_dir, bob_dir = root / 'alice', root / 'bob'
     with peer(binary, alice_dir, config=config, request_timeout=120) as alice:
         addr = until(lambda: (s := alice()['status']).startswith('local peer ') and s[11:], 'seed address')
         alice('rooms', {'name': 'Rich messages', 'history': True})
         room = alice()['room']
         assert alice()['rich_messages']
+        corrupt = image(3, 2)
+        corrupt = corrupt[:-1] + bytes([corrupt[-1] ^ 1])
+        try:
+            alice('send', {'text': 'corrupt image', 'rich': {'image': {
+                'mime': 'image/png', 'data': base64.b64encode(corrupt).decode('ascii'),
+            }}})
+        except HTTPError as error:
+            assert error.code == 400
+            assert b'turn off metadata removal for this attachment' in error.read()
+        else:
+            raise AssertionError('API accepted a PNG with a damaged CRC')
+        assert not alice()['messages']
         alice('send', {'text': '', 'rich': {'image': large}})
         post, = alice()['messages']
         descriptor = post['rich']['image']

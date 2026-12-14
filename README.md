@@ -53,9 +53,11 @@ Room names match exactly; use the room ID from `rooms` if multiple rooms have th
 
 Both dashboards turn HTTP(S) URLs into links. Select a message to reply, repost it in the same room, or mention its posting key. You can also type `@` in the composer and select a suggestion by display name or key prefix; suggestions come from visible posts in that room, not a live membership list. Distinct posters with the same name (including anonymous posters) are distinguished by their posting keys. A mention is highlighted for the addressed peer. A reply or repost references the original message ID, rather than copying its text. If the original is unavailable, withdrawn, or hidden by your local filters, its content is not revealed by the reference.
 
-Attach a PNG, JPEG, GIF or WebP file up to 10 MiB and 4096 pixels per side. Room gossip carries only the signed image hash, MIME type and size. Both dashboards automatically show a small thumbnail for newly uploaded images as their messages become visible. The thumbnail is a separately signed JPEG preview (up to 256 pixels per side and 16 KiB), retrieved from peers without downloading the original. Tap the preview to fetch and verify the full-resolution image. If a preview is unavailable, including for images posted by earlier clients, the original-image button still works. There is no central file storage.
+Attach a PNG, JPEG, GIF or WebP file up to 10 MiB and 4096 pixels per side. Engawa removes EXIF, XMP and common text metadata from new attachments by default without recompressing the image or losing transparency or animation. If metadata cannot be removed safely, the post fails rather than sharing the unmodified file. In either dashboard, uncheck **Remove image metadata** to share that file byte for byte. The box is checked again each time you attach or replace an image. Removing EXIF orientation can change how the full-resolution image and its preview are rotated.
 
-Uploaded and explicitly downloaded original images are cached locally. Retained rooms can serve cached images within the usual history sharing window; live-only images are kept in memory and disappear with the session. The original-image cache is bounded to 256 MiB per retained profile and 64 MiB for live-only rooms, evicting older cached images when full. Previews use separate 16 MiB retained and 4 MiB live caches. A withdrawal or history expiry removes the corresponding local attachment and preview. Local moderation also applies to image access. External images in links are never loaded automatically.
+Room gossip carries only the signed image hash, MIME type and size. Both dashboards automatically show a small thumbnail for newly uploaded images as their messages become visible. The thumbnail is a separately signed JPEG preview (up to 256 pixels per side and 16 KiB), retrieved from peers without downloading the full image. Tap the preview to fetch and verify the full-resolution bytes shared when the image was posted, not the pre-removal file. If a preview is unavailable, including for images posted by earlier clients, **Show image** still works. There is no central file storage.
+
+Full-resolution images you upload or explicitly download are cached locally. Retained rooms can serve cached images within the usual history sharing window; live-only images are kept in memory and disappear with the session. The full-resolution image cache is bounded to 256 MiB per retained profile and 64 MiB for live-only rooms, evicting older cached images when full. Previews use separate 16 MiB retained and 4 MiB live caches. A withdrawal or history expiry removes the corresponding local attachment and preview. Local moderation also applies to image access. External images in links are never loaded automatically.
 
 In the CLI, take message IDs and `sender_key` values from `read --json` or `watch --jsonl`:
 
@@ -67,9 +69,11 @@ engawa send '#engawa-dev' 'Screenshot' --image screenshot.png
 engawa image '#engawa-dev' <message-id> --out screenshot.png
 ```
 
+Use `--keep-image-metadata` with `--image` to disable metadata removal for that attachment. After upgrading, restart any running `engawa peer` before sending an attachment. An older running peer rejects image sends from the updated CLI rather than sharing the unmodified file.
+
 Plain posts retain their original wire format. Clients without rich-message support cannot receive the new posts; upgrade them to see references and attachments. Do not downgrade a profile after it has saved rich posts: older clients cannot decode those records. Use an independent data directory if you need an older client.
 
-Engawa v0.14 clients can still read new image posts and fetch their original images: thumbnails use a separate protocol and do not change the signed post format.
+Engawa v0.14 clients can still read new image posts and fetch their full-resolution images: thumbnails use a separate protocol and do not change the signed post format.
 
 ### Profile avatars
 
@@ -317,12 +321,14 @@ Start `engawa serve --stdio` as a child process. Read one line of JSON from stdo
 | POST | `/api/send` | `{"text":"Hello"}`; optionally include `rich` (see below). |
 | POST | `/api/retract` | `{"id":"<your message id>"}` |
 | POST | `/api/moderate` | `{"room":"<current room id>","action":"mute","value":"<sender_key>"}`. Use `block` or `allow` for a key, `add_word` or `remove_word` for a literal. Rules appear in `state.moderation`; visible posts expose `sender_key`. |
-| POST | `/api/image` | `{"id":"<message id>"}` — returns `{"mime":"image/png","data":"<base64>"}` for a visible attachment in the current room. |
-| POST | `/api/thumbnail` | `{"id":"<message id>"}` — returns `{"mime":"image/jpeg","data":"<base64>"}` for an available verified preview of a visible image. It does not fetch the original. |
+| POST | `/api/image` | `{"id":"<message id>"}` — returns `{"mime":"image/png","data":"<base64>"}` for a visible attachment in the current room, using the full-resolution bytes shared at posting time. |
+| POST | `/api/thumbnail` | `{"id":"<message id>"}` — returns `{"mime":"image/jpeg","data":"<base64>"}` for an available verified preview of a visible image. It does not fetch the full image. |
 
 Use `Content-Type: application/json` for POST requests. A successful action returns `204 No Content` (except `/api/image` and `/api/thumbnail`, which return JSON); it is not a delivery receipt.
 
-`state.rich_messages` indicates support. A send's optional `rich` object may contain `reply_to`, `repost_of` (mutually exclusive, message IDs), `mentions` (up to eight distinct room posting keys), and `image` (`mime`, `data` in standard base64, at most 10 MiB decoded). The text may be empty when posting an image or repost. Each visible message exposes only the image descriptor (`mime`, BLAKE3 `hash`, byte `size`), never the bytes. Fetch the image separately by message ID; the request may take up to 90 seconds while fetching from peers. The `mentioned` flag is true if the post mentions the local posting key.
+`state.rich_messages` indicates support. A send's optional `rich` object may contain `reply_to`, `repost_of` (mutually exclusive, message IDs), `mentions` (up to eight distinct room posting keys), and `image` (`mime`, `data` in standard base64, at most 10 MiB decoded). Set `rich.image.keep_metadata` to `true` to preserve the input bytes for that attachment. If omitted or `false`, metadata is removed before sharing. The text may be empty when posting an image or repost.
+
+Each visible message exposes only the image descriptor (`mime`, BLAKE3 `hash`, byte `size`), never the bytes. The hash and size describe the bytes actually shared. Fetch them separately by message ID; the request may take up to 90 seconds while fetching from peers. Existing posts and their images are unchanged. The `mentioned` flag is true if the post mentions the local posting key.
 
 ## Run the checks
 

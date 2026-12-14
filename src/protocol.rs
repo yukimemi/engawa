@@ -44,6 +44,7 @@ pub(crate) enum Validation {
     Unsigned,
     Rich,
     Image,
+    ImageMetadata,
 }
 
 impl Validation {
@@ -98,6 +99,10 @@ impl Validation {
             Self::Image => (
                 "Use a PNG, JPEG, GIF or WebP image up to 10 MiB and 4096 pixels per side.",
                 "10 MiB以下、各辺4096ピクセル以下のPNG・JPEG・GIF・WebP画像を指定してください。",
+            ),
+            Self::ImageMetadata => (
+                "Could not safely remove image metadata. Check the file or turn off metadata removal for this attachment.",
+                "画像のメタデータを安全に削除できませんでした。ファイルを確認するか、この添付のメタデータ削除をオフにしてください。",
             ),
         };
         if japanese { ja } else { en }
@@ -467,16 +472,7 @@ impl UploadImage {
     }
 
     pub(crate) fn bytes(&self) -> Result<Vec<u8>> {
-        ensure!(
-            self.data.len() <= MAX_IMAGE_BYTES.div_ceil(3) * 4,
-            Validation::Image
-        );
-        let bytes = STANDARD.decode(&self.data).map_err(|_| Validation::Image)?;
-        ensure!(
-            image_mime(&bytes) == Some(self.mime.as_str()),
-            Validation::Image
-        );
-        Ok(bytes)
+        decode_upload(&self.mime, &self.data)
     }
 
     pub(crate) fn from_verified(image: &Image, bytes: &[u8]) -> Self {
@@ -485,6 +481,27 @@ impl UploadImage {
             data: STANDARD.encode(bytes),
         }
     }
+}
+
+fn decode_upload(mime: &str, data: &str) -> Result<Vec<u8>> {
+    ensure!(
+        data.len() <= MAX_IMAGE_BYTES.div_ceil(3) * 4,
+        Validation::Image
+    );
+    let bytes = STANDARD.decode(data).map_err(|_| Validation::Image)?;
+    ensure!(image_mime(&bytes) == Some(mime), Validation::Image);
+    Ok(bytes)
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PostImage {
+    pub mime: String,
+    pub data: String,
+    // Always serialize the policy: older CLI peers must reject the unfamiliar
+    // field rather than silently share an unsanitized attachment.
+    #[serde(default)]
+    pub keep_metadata: bool,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -497,14 +514,20 @@ pub(crate) struct RichInput {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub mentions: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub image: Option<UploadImage>,
+    pub image: Option<PostImage>,
 }
 
 impl RichInput {
     pub(crate) fn decode(self) -> Result<(Rich, Option<Vec<u8>>)> {
         let (image, bytes) = match self.image {
             Some(upload) => {
-                let bytes = upload.bytes()?;
+                let bytes = decode_upload(&upload.mime, &upload.data)?;
+                let bytes = if upload.keep_metadata {
+                    bytes
+                } else {
+                    crate::image_metadata::strip(&upload.mime, bytes)
+                        .ok_or(Validation::ImageMetadata)?
+                };
                 (Some(Image::from_bytes(&bytes)?), Some(bytes))
             }
             None => (None, None),
@@ -1014,10 +1037,11 @@ mod tests {
     #[test]
     fn attachment_descriptor_is_signed_and_gossip_never_contains_image_bytes() -> Result<()> {
         let key = SigningKey::from_bytes(&[1; 32]);
-        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jP1sAAAAASUVORK5CYII=";
-        let upload = UploadImage {
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=";
+        let upload = PostImage {
             mime: "image/png".into(),
             data: png.into(),
+            keep_metadata: false,
         };
         let (rich, bytes) = RichInput {
             image: Some(upload),
