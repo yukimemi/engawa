@@ -46,7 +46,7 @@ tokio = { version = "1.55.0", features = ["io-util", "macros", "rt-multi-thread"
 toml = "1.2.3"
 url = "2.5.9"
 uuid = { version = "1.30.0", features = ["v4"] }
-webbrowser = "1.2.8"
+webbrowser = "1.2.9"
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1.7", features = ["process"] }
