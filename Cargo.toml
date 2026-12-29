@@ -35,7 +35,7 @@ iroh = { version = "1.7.0", default-features = false, features = ["tls-ring"] }
 iroh-gossip = { version = "0.103", default-features = false, features = ["net"] }
 kaishin = "0.7.5"
 n0-future = "0.3.2"
-nostr-sdk = "0.45.7"
+nostr-sdk = "0.45.8"
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs"] }
 serde = { version = "1.0.230", features = ["derive"] }
