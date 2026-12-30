@@ -22,9 +22,10 @@ use crate::history::{History, LIVE_ROOMS};
 use crate::network::{Cmd, Event};
 use crate::presence::Presence;
 use crate::protocol::{
-    Body, FRAME, PAGE, POSTS, PRESENCE, Packet, ROOMS, Record, RichInput, Room, SKEW, WEEK, digest,
-    is_hex,
+    Body, FRAME, POSTS, PRESENCE, Packet, ROOMS, Record, RichInput, Room, SKEW, WINDOW, digest,
+    is_hex, valid_page,
 };
+use crate::reconcile::{self, Archive, Listed, Position, Window};
 use crate::scope::Scope;
 use crate::sync_rooms::Rotation;
 
@@ -67,15 +68,15 @@ fn setup(db: &Connection) -> Result<()> {
 
 fn expire(db: &Connection, time: i64, history: History) -> Result<()> {
     db.execute(
-        "DELETE FROM records WHERE stamp<=?1",
+        "DELETE FROM records WHERE dead=0 AND stamp<=?1",
         [time - history.age_ms()],
     )?;
-    if history.days > 7 {
-        db.execute(
-            "DELETE FROM records WHERE dead=1 AND stamp<=?1",
-            [time - WEEK],
-        )?;
-    }
+    // Withdrawals outlive a shorter archive. Without them, extending it again would let
+    // peers that missed a withdrawal bring the post back.
+    db.execute(
+        "DELETE FROM records WHERE dead=1 AND stamp<=?1",
+        [time - WINDOW],
+    )?;
     Ok(())
 }
 
@@ -86,19 +87,104 @@ fn trim_posts(db: &Connection, room: &str, count: usize) -> Result<()> {
     Ok(())
 }
 
+fn beyond_count(db: &Connection, room: &str, stamp: i64, id: &str, count: usize) -> Result<bool> {
+    Ok(db
+        .prepare_cached(
+            "SELECT (?3,?4)<(stamp,id) FROM records WHERE room=?1 AND dead=0
+             ORDER BY stamp DESC,id DESC LIMIT 1 OFFSET ?2",
+        )?
+        .query_row(params![room, count as i64 - 1, stamp, id], |r| r.get(0))
+        .optional()?
+        .unwrap_or(false))
+}
+
 // Take the cutoff and read the replies in the same SQLite snapshot, including when another
-// session is writing this profile. Receipts don't consume any of the 200 post slots.
-fn transfer_floor(db: &Connection, room: &str, time: i64) -> Result<(i64, String)> {
+// session is writing this profile. Receipts don't consume any of the post slots.
+fn transfer_floor(
+    db: &Connection,
+    room: &str,
+    time: i64,
+    history: History,
+) -> Result<Option<Position>> {
     Ok(db
         .prepare_cached(
             "SELECT stamp,id FROM records WHERE room=?1 AND dead=0 AND stamp>?2
         ORDER BY stamp DESC,id DESC LIMIT 1 OFFSET ?3",
         )?
-        .query_row(params![room, time - WEEK, POSTS as i64 - 1], |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })
-        .optional()?
-        .unwrap_or_else(|| (time - WEEK, String::new())))
+        .query_row(
+            params![
+                room,
+                time - history.sync_ms(),
+                history.sync_posts() as i64 - 1
+            ],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?)
+}
+
+/// A retained room as peers may see it, read from a single database snapshot.
+struct Retained<'a> {
+    db: &'a Connection,
+    room: &'a str,
+    rules: &'a crate::moderation::Rules,
+    history: History,
+    time: i64,
+}
+
+impl Archive for Retained<'_> {
+    fn window(&self) -> Result<Window> {
+        Ok(Window::new(
+            self.time - self.history.sync_ms(),
+            transfer_floor(self.db, self.room, self.time, self.history)?,
+        ))
+    }
+
+    // Stream the primary key: a flood of withdrawals must not be collected in memory.
+    fn scan(
+        &self,
+        window: &Window,
+        prefix: &str,
+        visit: &mut dyn FnMut(&str, bool, i64),
+    ) -> Result<()> {
+        // 'g' sorts right after the last hex digit.
+        let mut stmt = self.db.prepare_cached(
+            "SELECT id,stamp,dead,CASE WHEN ?4 AND dead=0 THEN packet END FROM records
+             WHERE room=?1 AND id>=?2 AND id<?3 ORDER BY id",
+        )?;
+        let mut rows = stmt.query(params![
+            self.room,
+            prefix,
+            format!("{prefix}g"),
+            !self.rules.blocked_authors().is_empty()
+        ])?;
+        while let Some(row) = rows.next()? {
+            let id = row.get_ref(0)?.as_str()?;
+            let stamp = row.get(1)?;
+            let dead = row.get(2)?;
+            if !window.contains(stamp, id, dead) {
+                continue;
+            }
+            let packet = row.get_ref(3)?;
+            if packet != rusqlite::types::ValueRef::Null
+                && self
+                    .rules
+                    .is_blocked(&policy::sender_key(packet.as_blob()?)?)
+            {
+                continue;
+            }
+            visit(id, dead, stamp);
+        }
+        Ok(())
+    }
+
+    fn lacks(&self, (id, dead, _): &Listed) -> Result<bool> {
+        let withdrawn: Option<bool> = self
+            .db
+            .prepare_cached("SELECT dead FROM records WHERE room=?1 AND id=?2")?
+            .query_row(params![self.room, id], |r| r.get(0))
+            .optional()?;
+        Ok(withdrawn.is_none_or(|withdrawn| *dead && !withdrawn))
+    }
 }
 
 fn load_trip_key(db: &mut Connection) -> Result<SigningKey> {
@@ -171,8 +257,7 @@ struct Joined {
     since: i64,
     visible: Vec<View>,
     policy: Policy,
-    offer_after: Option<String>,
-    last_offer: Option<i64>,
+    last_digest: Option<i64>,
     last_profile_hello: Option<i64>,
     last_profile_offer: Option<i64>,
 }
@@ -194,11 +279,14 @@ impl Joined {
             since: time,
             visible: vec![],
             policy: Policy::default(),
-            offer_after: None,
-            last_offer: None,
+            last_digest: None,
             last_profile_hello: None,
             last_profile_offer: None,
         }
+    }
+
+    fn digest_due(&self, time: i64) -> bool {
+        self.last_digest.is_some_and(|last| last <= time - 60_000)
     }
 
     fn profile_hello_due(&mut self, time: i64) -> bool {
@@ -243,7 +331,6 @@ pub struct Model {
     favorites: Vec<String>,
     joined: Option<Joined>,
     background: BTreeMap<String, Joined>,
-    offer_progress: BTreeMap<String, String>,
     holdings: BTreeMap<String, i64>,
     rotation: Rotation,
     invite_endpoint: Option<(String, String)>,
@@ -323,7 +410,7 @@ impl Model {
             "DELETE FROM rooms WHERE touched<=?1
              AND NOT EXISTS (SELECT 1 FROM records WHERE records.room=rooms.id)
              AND NOT EXISTS (SELECT 1 FROM room_profiles WHERE room_profiles.room=rooms.id)",
-            [time - WEEK],
+            [time - WINDOW],
         )?;
         let mut volatile = Connection::open_in_memory()?;
         setup(&volatile)?;
@@ -450,7 +537,6 @@ impl Model {
             session,
             identity,
             background: BTreeMap::new(),
-            offer_progress: BTreeMap::new(),
             holdings: BTreeMap::new(),
             rotation: Rotation::default(),
             listings,
@@ -490,7 +576,7 @@ impl Model {
             .joined
             .as_ref()
             .filter(|j| j.room.history)
-            .map_or(WEEK, |_| self.history.age_ms());
+            .map_or(WINDOW, |_| self.history.age_ms());
         let mut authors = BTreeSet::new();
         let messages: Vec<_> = self
             .joined
@@ -500,7 +586,7 @@ impl Model {
             .map(|m| {
                 authors.insert(m.sender_key.as_str());
                 let mut value = json!({"id": m.id, "text": m.text, "mine": m.mine, "sender_key": m.sender_key,
-                    "retractable": m.mine && m.stamp > time - WEEK,
+                    "retractable": m.mine && m.stamp > time - WINDOW,
                     "author": m.author.as_deref().unwrap_or(self.language.text("Anonymous", "名無しさん"))});
                 m.add_rich_json(&mut value);
                 value
@@ -788,8 +874,8 @@ impl Model {
                 );
                 let (bytes, receipt): (Vec<u8>, Option<String>) = self.db(j.room.history).query_row(
                         "SELECT packet,local_withdrawal FROM records WHERE room=?1 AND id=?2 AND dead=0 AND stamp>?3",
-                        params![j.room.id,id,time-WEEK], |r| Ok((r.get(0)?, r.get(1)?)))
-                        .optional()?.context(self.language.text("Only messages from the last 7 days can be retracted.", "直近7日以内の発言だけ取り消せます"))?;
+                        params![j.room.id,id,time-WINDOW], |r| Ok((r.get(0)?, r.get(1)?)))
+                        .optional()?.context(self.language.text("Only messages from the last 30 days can be retracted.", "直近30日以内の発言だけ取り消せます"))?;
                 let Packet::Item(mut item) = serde_json::from_slice(&bytes)? else {
                     bail!(
                         self.language
@@ -937,7 +1023,12 @@ impl Model {
             .transpose()?;
         let tx: &Connection = live_tx.as_deref().unwrap_or(&policy_tx);
         if !rec.dead() {
-            let admission = policy::charge(tx, room, &id, &rec)?;
+            // Other peers' sync can carry posts older than this archive keeps. Trimming would
+            // drop them right away, so don't let them use up the sender's quota.
+            if j.room.history && beyond_count(tx, room, rec.stamp, &id, limit)? {
+                return Ok(Admission::BeyondCount);
+            }
+            let admission = policy::charge(tx, room, &id, &rec, j.room.history)?;
             if !matches!(admission, Admission::Accepted) {
                 return Ok(admission);
             }
@@ -1062,15 +1153,29 @@ impl Model {
         Ok(Admission::Accepted)
     }
 
-    // Keyset paging bounds both the gossip fanout and memory, even with many unexpired withdrawals.
-    fn offers(&mut self, time: i64, first: bool) -> Result<Vec<Cmd>> {
-        let Some(id) = self.joined.as_ref().map(|j| j.room.id.clone()) else {
+    // Start a comparison with every peer in the room. Those that already agree stay silent.
+    fn digest_room(&mut self, id: &str, time: i64) -> Result<Vec<Cmd>> {
+        let foreground = self.joined.as_ref().is_some_and(|j| j.room.id == id);
+        let joined = if foreground {
+            self.joined.as_mut()
+        } else {
+            self.background.get_mut(id)
+        };
+        let Some(j) = joined.filter(|j| j.last_digest.is_none_or(|last| last <= time - 2000))
+        else {
             return Ok(vec![]);
         };
-        self.offers_room(&id, time, first)
+        j.last_digest = Some(time);
+        self.compare_history(id, time, |archive| reconcile::root(archive))
     }
 
-    fn offers_room(&mut self, id: &str, time: i64, first: bool) -> Result<Vec<Cmd>> {
+    // Dispatch checks each reply against the latest local rules again.
+    fn compare_history(
+        &mut self,
+        id: &str,
+        time: i64,
+        compare: impl FnOnce(&Retained) -> Result<Vec<Packet>>,
+    ) -> Result<Vec<Cmd>> {
         let foreground = self.joined.as_ref().is_some_and(|j| j.room.id == id);
         let mut no_watchers = None;
         let (j, watchers) = if foreground {
@@ -1083,73 +1188,21 @@ impl Model {
         if !j.room.history {
             return Ok(vec![]);
         }
-        if first {
-            if j.last_offer.is_some_and(|last| last > time - 2000) {
-                return Ok(vec![]);
-            }
-            j.offer_after.get_or_insert_with(String::new);
-            j.last_offer = Some(time);
-        }
-        if j.offer_after.is_none() {
-            return Ok(vec![]);
-        }
-        const CHUNK: usize = PAGE * 10;
         let tx = self.durable.unchecked_transaction()?;
-        if !preferences::available(&tx, &j.room.id)? {
+        if !preferences::available(&tx, id)? {
             return Ok(vec![]);
         }
         policy::sync(&tx, j, watchers)?;
-        let after = j.offer_after.as_ref().unwrap();
-        let (stamp, id) = transfer_floor(&tx, &j.room.id, time)?;
-        let mut stmt = tx.prepare_cached(
-            "SELECT id,dead,CASE WHEN ?7 AND dead=0 THEN packet END FROM records WHERE room=?1 AND id>?2 AND stamp>?3
-             AND (dead=1 OR (stamp,id)>=(?5,?6)) ORDER BY id LIMIT ?4",
-        )?;
-        let mut batch = Vec::with_capacity(PAGE);
-        let mut cmds = Vec::new();
-        let mut rows = stmt.query(params![
-            j.room.id,
-            after,
-            time - WEEK,
-            CHUNK as i64,
-            stamp,
-            id,
-            !j.policy.rules.blocked_authors().is_empty()
-        ])?;
-        let mut next = None;
-        let mut n = 0;
-        while let Some(r) = rows.next()? {
-            let id: String = r.get(0)?;
-            n += 1;
-            if n == CHUNK {
-                next = Some(id.clone());
-            }
-            let packet = r.get_ref(2)?;
-            if packet != rusqlite::types::ValueRef::Null
-                && j.policy
-                    .rules
-                    .is_blocked(&policy::sender_key(packet.as_blob()?)?)
-            {
-                continue;
-            }
-            batch.push((id, r.get(1)?));
-            if batch.len() == PAGE {
-                cmds.push(room_send(
-                    &j.room.id,
-                    foreground,
-                    Packet::Offer(std::mem::take(&mut batch)).encode()?,
-                ));
-            }
-        }
-        if !batch.is_empty() {
-            cmds.push(room_send(
-                &j.room.id,
-                foreground,
-                Packet::Offer(batch).encode()?,
-            ));
-        }
-        j.offer_after = next;
-        Ok(cmds)
+        compare(&Retained {
+            db: &tx,
+            room: id,
+            rules: &j.policy.rules,
+            history: self.history,
+            time,
+        })?
+        .iter()
+        .map(|packet| Ok(room_send(id, foreground, packet.encode()?)))
+        .collect()
     }
 
     fn room_context(&self, id: &str) -> Option<&Joined> {
@@ -1185,7 +1238,7 @@ impl Model {
         let mut rooms = Vec::with_capacity(self.background.len());
         for j in self.background.values() {
             let holding = stmt.query_row(
-                params![j.room.id, time - self.history.age_ms(), time - WEEK],
+                params![j.room.id, time - self.history.age_ms(), time - WINDOW],
                 |r| r.get::<_, bool>(0),
             )?;
             rooms.push((j.room.clone(), holding));
@@ -1217,15 +1270,8 @@ impl Model {
             priority,
         );
         let mut changed = false;
-        self.background.retain(|id, j| {
+        self.background.retain(|id, _| {
             let retain = ids.binary_search(id).is_ok();
-            if !retain
-                && self.listings.contains_key(id)
-                && let Some(after) = &j.offer_after
-            {
-                self.offer_progress.insert(id.clone(), after.clone());
-            }
-            // Keep only the small keyset cursor across rotations, not room bodies.
             changed |= !retain;
             retain
         });
@@ -1237,8 +1283,7 @@ impl Model {
                     changed = true;
                 }
             } else {
-                let mut room = Joined::from_session(room.clone(), time, &self.session);
-                room.offer_after = self.offer_progress.remove(&id);
+                let room = Joined::from_session(room.clone(), time, &self.session);
                 self.background.insert(id, room);
                 changed = true;
             }
@@ -1261,7 +1306,6 @@ impl Model {
         }
         for id in &removed {
             self.background.remove(id);
-            self.offer_progress.remove(id);
         }
         let cmds = if removed.is_empty() {
             vec![]
@@ -1391,7 +1435,7 @@ impl Model {
                         j.subscribed = true;
                     }
                     j.last_profile_hello = Some(time);
-                    let mut cmds = self.offers_room(&id, time, true)?;
+                    let mut cmds = self.digest_room(&id, time)?;
                     cmds.extend(self.profile_offer(&id, time)?);
                     cmds.push(room_send(&id, foreground, Packet::Hello.encode()?));
                     return Ok(cmds);
@@ -1404,7 +1448,7 @@ impl Model {
                 }
                 if let Some(j) = self.background.get_mut(&id) {
                     j.subscribed = false;
-                    j.last_offer = None;
+                    j.last_digest = None;
                     j.last_profile_hello = None;
                     j.last_profile_offer = None;
                 }
@@ -1422,10 +1466,12 @@ impl Model {
                 };
                 match packet {
                     Packet::Item(r) => {
-                        let oldest = if j.room.history || r.dead() {
-                            time - WEEK
+                        let oldest = if r.dead() {
+                            time - WINDOW
+                        } else if j.room.history {
+                            time - self.history.sync_ms()
                         } else {
-                            (j.since - SKEW).max(time - WEEK)
+                            (j.since - SKEW).max(time - WINDOW)
                         };
                         if !j.room.history
                             && !r.dead()
@@ -1439,11 +1485,7 @@ impl Model {
                             self.apply_room(&id, r, &bytes)?;
                         }
                     }
-                    Packet::Hello => {
-                        let mut cmds = self.offers_room(&id, time, true)?;
-                        cmds.extend(self.profile_offer(&id, time)?);
-                        return Ok(cmds);
-                    }
+                    Packet::Hello => return self.profile_offer(&id, time),
                     Packet::Profile(update) => self.receive_avatar(&id, update, &bytes)?,
                     Packet::ProfileOffer(items) if crate::profile::valid_page(&items) => {
                         return self.profile_packets(&id, avatars::Transfer::Need(items));
@@ -1451,30 +1493,18 @@ impl Model {
                     Packet::ProfileNeed(items) if crate::profile::valid_page(&items) => {
                         return self.profile_packets(&id, avatars::Transfer::Serve(items));
                     }
-                    Packet::Offer(items) if j.room.history && items.len() <= PAGE => {
-                        let mut stmt = self
-                            .durable
-                            .prepare_cached("SELECT dead FROM records WHERE room=?1 AND id=?2")?;
-                        let mut need = Vec::new();
-                        for (key, dead) in items {
-                            if !is_hex(&key, 64) {
-                                return Ok(vec![]);
-                            }
-                            let local: Option<bool> =
-                                stmt.query_row(params![id, key], |r| r.get(0)).optional()?;
-                            if local.is_none() || (local == Some(false) && dead) {
-                                need.push((key, dead));
-                            }
-                        }
-                        if !need.is_empty() {
-                            return Ok(vec![room_send(
-                                &id,
-                                foreground,
-                                Packet::Need(need).encode()?,
-                            )]);
-                        }
+                    Packet::Digest(digest) => {
+                        return self.compare_history(&id, time, |archive| digest.answer(archive));
                     }
-                    Packet::Need(mut keys) if j.room.history && keys.len() <= PAGE => {
+                    Packet::Listing(listing) => {
+                        return self.compare_history(&id, time, |archive| listing.answer(archive));
+                    }
+                    Packet::Offer(items) => {
+                        return self.compare_history(&id, time, |archive| {
+                            reconcile::request(archive, items)
+                        });
+                    }
+                    Packet::Need(mut keys) if j.room.history && valid_page(&keys) => {
                         let tx = self.durable.unchecked_transaction()?;
                         let mut no_watchers = None;
                         let (j, watchers) = if foreground {
@@ -1486,7 +1516,9 @@ impl Model {
                         if !preferences::available(&tx, &id)? {
                             return Ok(vec![]);
                         }
-                        let (stamp, floor_id) = transfer_floor(&tx, &id, time)?;
+                        let oldest = time - self.history.sync_ms();
+                        let (stamp, floor_id) = transfer_floor(&tx, &id, time, self.history)?
+                            .unwrap_or_else(|| (oldest, String::new()));
                         let mut stmt = tx.prepare_cached(
                             "SELECT packet,dead FROM records WHERE room=?1 AND id=?2 AND stamp>?3
                             AND dead>=?4 AND (dead=1 OR (stamp,id)>=(?5,?6))",
@@ -1495,11 +1527,8 @@ impl Model {
                         keys.dedup();
                         let mut cmds = Vec::new();
                         for (key, dead) in keys {
-                            if !is_hex(&key, 64) {
-                                return Ok(vec![]);
-                            }
                             let mut rows =
-                                stmt.query(params![id, key, time - WEEK, dead, stamp, floor_id])?;
+                                stmt.query(params![id, key, oldest, dead, stamp, floor_id])?;
                             if let Some(row) = rows.next()?
                                 && (row.get::<_, bool>(1)?
                                     || j.policy.rules.blocked_authors().is_empty()
@@ -1544,7 +1573,7 @@ impl Model {
         self.version = version;
         let current = self.joined.as_ref().map(|j| &j.room.id);
         self.volatile
-            .execute("DELETE FROM records WHERE stamp<=?1", [time - WEEK])?;
+            .execute("DELETE FROM records WHERE stamp<=?1", [time - WINDOW])?;
         self.holdings.retain(|_, seen| *seen > time - PRESENCE);
         self.listings.retain(|id, l| {
             l.presence.advance((time / 1000) as u64);
@@ -1554,8 +1583,6 @@ impl Model {
                 || self.holdings.contains_key(id)
                 || self.live_rooms.iter().any(|r| r.id == *id)
         });
-        self.offer_progress
-            .retain(|id, _| self.listings.contains_key(id));
         updates.extend(self.refresh_background(time, None, true)?);
         let mut profile_hellos = Vec::new();
         if let Some(j) = self.joined.as_mut() {
@@ -1565,34 +1592,32 @@ impl Model {
             let age = if j.room.history {
                 self.history.age_ms()
             } else {
-                WEEK
+                WINDOW
             };
             j.visible.retain(|v| v.stamp > time - age);
-            // Reconcile again after dropped packets without continuously replaying chat bodies.
-            let restart =
-                j.last_offer.is_some_and(|s| s <= time - 60_000) && j.offer_after.is_none();
             if j.profile_hello_due(time) {
                 profile_hellos.push((j.room.id.clone(), true));
             }
-            updates.extend(self.offers(time, restart)?);
+            // Reconcile again after dropped packets without continuously replaying chat bodies.
+            if j.digest_due(time) {
+                let id = j.room.id.clone();
+                updates.extend(self.digest_room(&id, time)?);
+            }
         }
         let backgrounds: Vec<_> = self
             .background
             .iter_mut()
             .filter(|(_, j)| j.subscribed)
-            .map(|(id, j)| {
+            .filter_map(|(id, j)| {
                 if j.profile_hello_due(time) {
                     profile_hellos.push((id.clone(), false));
                 }
-                (
-                    id.clone(),
-                    j.last_offer.is_some_and(|s| s <= time - 60_000) && j.offer_after.is_none(),
-                )
+                j.digest_due(time).then(|| id.clone())
             })
             .collect();
-        for (id, restart) in backgrounds {
+        for id in backgrounds {
             // A failure for one room must not suppress the other rooms' reconciliation.
-            match self.offers_room(&id, time, restart) {
+            match self.digest_room(&id, time) {
                 Ok(batch) => updates.extend(batch),
                 Err(e) => eprintln!("engawa: background history synchronization failed: {e:#}"),
             }

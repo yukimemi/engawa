@@ -228,16 +228,16 @@ On the public veranda, the three built-in rooms (`雑談`, `もくもく`, `質�
 
 History synchronization follows the selected veranda rather than the displayed room. Retained rooms can be discovered and reconciled without opening each one; devices that only share history are not counted. Switching verandas ends synchronization of the previous veranda. Live-only rooms are not synchronized in the background, and a legacy direct invitation remains room-scoped until the lobby is explicitly opened.
 
-- **Live only:** Switching rooms on the same veranda keeps already received messages in this session's memory (up to 16 recent live rooms, 200 posts per room). You don't receive posts while away from the room. Leaving the veranda, closing the session or reloading the page discards these copies. No live-only history is written to disk or replayed to other peers.
-- **With history:** A peer shares the latest 200 posts it received in that room within seven days, **across all authors**, plus eligible signed withdrawals. A fresh peer cannot fetch anything if nobody with that history is online. By default the local window is also seven days and 200 posts. To keep more **on this device only**, set the following in `config.toml` (or use the standalone browser's device history settings):
+- **Live only:** Switching rooms on the same veranda keeps already received messages in this session's memory (up to 16 recent live rooms, 1,000 posts per room). You don't receive posts while away from the room. Leaving the veranda, closing the session or reloading the page discards these copies. No live-only history is written to disk or replayed to other peers.
+- **With history:** A peer shares the latest 1,000 posts it received in that room within 30 days, **across all authors**, plus eligible signed withdrawals. A fresh peer cannot fetch anything if nobody with that history is online. Peers compare short hashes of their histories and exchange only what differs, so a room that is already in sync costs about one small packet per peer each minute. By default the local window is also 30 days and 1,000 posts. To keep more **on this device only**, set the following in `config.toml` (or use the standalone browser's device history settings):
 
   ```toml
   [history]
-  days = 30
-  posts = 1000
+  days = 365
+  posts = 5000
   ```
 
-  Limits are per retained room (7–365 days, 200–5000 posts). A larger local archive is never a source of extra history for network requests. Old local copies may therefore outlive what a new peer sees, and a withdrawal cannot be broadcast after the synchronization window expires.
+  Limits are per retained room (7–365 days, 200–5000 posts). With smaller limits, this device also stores and shares only that much. A larger local archive is never a source of extra history for network requests. Old local copies may therefore outlive what a new peer sees, and a withdrawal cannot be broadcast after the synchronization window expires.
 
 The history policy is part of the room ID. Two rooms can share a display name without sharing messages. Withdrawing your own post sends a signed removal notice; it can't erase screenshots, backups, or copies kept by other clients.
 
@@ -251,7 +251,7 @@ No account or real name is required. Anyone in a veranda can read and record its
 
 ## Limit floods and filter a room
 
-Engawa limits new posts per **room and verified posting key**: five per fixed 10-second UTC interval and 30 per fixed 10-minute interval. Your client checks before sending, and receiving clients check independently. Replaying the same valid post does not count twice; withdrawals do not count as posts. The limits use signed post times, so receiving a week's normal conversation in a single sync is not itself a flood. These are not rolling windows or a lifetime share of the room's 200 posts.
+Engawa limits new posts per **room and verified posting key**: five per fixed 10-second UTC interval and 30 per fixed 10-minute interval. Your client checks before sending, and receiving clients check independently. Replaying the same valid post does not count twice; withdrawals do not count as posts. The limits use signed post times, so receiving a month's normal conversation in a single sync is not itself a flood. These are not rolling windows or a lifetime share of the room's 1,000 posts.
 
 Choose a received message to filter its sender. The rules are private to this profile and room, not a moderation decision for the whole veranda:
 

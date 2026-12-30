@@ -8,7 +8,7 @@ use wasm_bindgen::prelude::*;
 use crate::blob::{BlobKey, Kind};
 use crate::history::History;
 use crate::moderation::{LONG_LIMIT, LONG_MS, Rules, SHORT_LIMIT, SHORT_MS, buckets};
-use crate::protocol::{MAX_BLOB_CACHE_BYTES, POSTS, Record, SKEW, WEEK, is_hex};
+use crate::protocol::{DAY, MAX_BLOB_CACHE_BYTES, POSTS, Record, SKEW, WINDOW, is_hex};
 use crate::thumbnail::{MAX_THUMBNAIL_CACHE_BYTES, MAX_THUMBNAIL_WIRE, Preview};
 
 type Position = (i64, String);
@@ -413,7 +413,7 @@ fn floor(outcome: &Outcome, now: i64) -> Result<Option<Position>> {
             "保存した履歴の境界が不正です"
         )
     );
-    Ok((stamp > now - WEEK).then_some((stamp, id)))
+    Ok((stamp > now - WINDOW).then_some((stamp, id)))
 }
 
 pub async fn existing_rooms(ids: &[&str], now: i64) -> Result<Vec<String>> {
@@ -433,7 +433,6 @@ pub async fn existing_rooms(ids: &[&str], now: i64) -> Result<Vec<String>> {
 pub async fn load(room: &str, now: i64) -> Result<Stored> {
     let outcome = load_room(room, now as f64).await.map_err(storage_error)?;
     let history = history(&outcome)?;
-    let oldest = now - history.age_ms();
     let bytes = outcome.key();
     let mut key = [0; 32];
     ensure!(
@@ -450,14 +449,18 @@ pub async fn load(room: &str, now: i64) -> Result<Stored> {
     for value in rows.iter() {
         if let Some(wire) = value.as_string()
             && let Ok(record) = serde_json::from_str::<Record>(&wire)
-            && record.verified(room, oldest, now)
-            && (!record.dead() || record.stamp > now - WEEK)
+            && let age = if record.dead() {
+                WINDOW
+            } else {
+                history.age_ms()
+            }
+            && record.verified(room, now - age, now)
         {
             records.push(record);
         }
     }
     if outcome.seed_budget() {
-        let oldest = buckets(now - WEEK).1;
+        let oldest = buckets(now - WINDOW).1;
         let marks: Vec<_> = records
             .iter()
             .filter(|r| !r.dead() && buckets(r.stamp).1 >= oldest)
@@ -533,7 +536,7 @@ pub async fn put(
             )
         })?;
         ensure!(
-            saved.dead() && saved.verified(room, now - WEEK, now) && saved.id(room) == id,
+            saved.dead() && saved.verified(room, now - WINDOW, now) && saved.id(room) == id,
             tr(
                 "Could not verify the saved withdrawal",
                 "保存した取り消しを検証できません"
@@ -598,7 +601,7 @@ pub async fn blob(
         return Ok(None);
     };
     let record: Record = serde_json::from_str(&wire)?;
-    let oldest = now - if sharing { WEEK } else { 365 * (WEEK / 7) };
+    let oldest = now - if sharing { WINDOW } else { 365 * DAY };
     if !record.verified(&key.room, oldest, now)
         || record.id(&key.room) != key.post
         || record.rich_data().and_then(|r| r.image.as_ref()) != Some(&key.image)

@@ -11,6 +11,7 @@ mod presence;
 mod profile;
 mod protocol;
 mod public_lobby;
+mod reconcile;
 mod rendezvous;
 mod scope;
 mod sync_rooms;

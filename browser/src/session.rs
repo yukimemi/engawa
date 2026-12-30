@@ -498,7 +498,7 @@ impl Joined {
         prefs: &Preferences,
     ) -> Result<()> {
         if self.refresh_if_stale().await.is_ok() {
-            let mut pages = self.transcript.inventory(now())?;
+            let mut pages = self.transcript.digest(now())?;
             pages.extend(self.profile_offer().await?);
             self.broadcast_pages(pages, scope, key, sequence, prefs)
                 .await?;
@@ -1409,7 +1409,7 @@ impl Session {
         let wire = room.set_avatar(choice, &mut self.live_avatars).await?;
         if let Some(wire) = wire {
             if room.sub.rx.is_joined() {
-                // Already saved. The next inventory retries delivery after disconnection.
+                // Already saved. The next digest retries delivery after disconnection.
                 let _ = self.broadcast(wire).await;
             }
             return Ok(true);
@@ -2287,8 +2287,10 @@ impl Session {
                     packet,
                     Packet::Hello | Packet::ProfileOffer(_) | Packet::ProfileNeed(_)
                 ) || (r.transcript.retained()
-                    && matches!(packet, Packet::Need(_) | Packet::Offer(_)))
-                {
+                    && matches!(
+                        packet,
+                        Packet::Need(_) | Packet::Offer(_) | Packet::Digest(_) | Packet::Listing(_)
+                    )) {
                     match r.refresh_if_stale().await {
                         Ok(refreshed) => refreshed,
                         Err(_) => return Ok((true, true)),
@@ -2306,11 +2308,7 @@ impl Session {
                 }
                 let incoming = match packet {
                     Packet::Hello => {
-                        let Incoming::Replies(mut replies) =
-                            r.transcript.receive(Packet::Hello, t)?
-                        else {
-                            unreachable!("hello produces replies only")
-                        };
+                        let mut replies = Vec::new();
                         if r.last_profile_offer
                             .is_none_or(|last| last.elapsed() >= Duration::from_secs(2))
                         {
