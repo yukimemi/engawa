@@ -20,6 +20,8 @@ mod profile;
 mod protocol;
 #[path = "../../src/public_lobby.rs"]
 mod public_lobby;
+#[path = "../../src/reconcile.rs"]
+mod reconcile;
 #[path = "../../src/rendezvous.rs"]
 mod rendezvous;
 #[path = "../../src/scope.rs"]

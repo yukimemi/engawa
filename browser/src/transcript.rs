@@ -3,6 +3,7 @@ use crate::tr;
 use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet, VecDeque},
+    ops::Bound,
     rc::Rc,
 };
 
@@ -14,8 +15,9 @@ use crate::blob::BlobKey;
 use crate::history::History;
 use crate::moderation::{buckets, has_capacity};
 use crate::protocol::{
-    Body, Image, MAX_LIVE_BLOB_BYTES, PAGE, POSTS, Packet, Record, Rich, Room, SKEW, WEEK, is_hex,
+    Body, Image, MAX_LIVE_BLOB_BYTES, Packet, Record, Rich, Room, SKEW, WINDOW, valid_page,
 };
+use crate::reconcile::{self, Archive, Listed, Position, Window};
 use crate::storage::{Rejection, RoomRules};
 use crate::thumbnail::{MAX_LIVE_THUMBNAIL_BYTES, Preview};
 
@@ -32,8 +34,6 @@ impl Entry {
         record
     }
 }
-
-type Position = (i64, String);
 
 // One live ledger per session, independent of the smaller transcript cache.
 // Leaving, withdrawing, and evicting a transcript do not reset its sender's quota.
@@ -94,7 +94,7 @@ impl LiveBudget {
     }
 
     fn expire(&mut self, now: i64) {
-        let oldest = buckets(now - WEEK).1;
+        let oldest = buckets(now - WINDOW).1;
         while self
             .windows
             .first_key_value()
@@ -181,6 +181,56 @@ impl LiveBlobs {
     }
 }
 
+/// A retained transcript as peers may see it at one point in time.
+struct Retained<'a> {
+    transcript: &'a Transcript,
+    now: i64,
+}
+
+impl Archive for Retained<'_> {
+    fn window(&self) -> Result<Window> {
+        let t = self.transcript;
+        Ok(Window::new(
+            self.now - t.history.sync_ms(),
+            t.post_cutoff(self.now).cloned(),
+        ))
+    }
+
+    fn scan(
+        &self,
+        window: &Window,
+        prefix: &str,
+        visit: &mut dyn FnMut(&str, bool, i64),
+    ) -> Result<()> {
+        let t = self.transcript;
+        let range = t
+            .entries
+            .range::<str, _>((Bound::Included(prefix), Bound::Unbounded));
+        for (id, entry) in range.take_while(|(id, _)| id.starts_with(prefix)) {
+            let record = entry.record();
+            let dead = record.dead();
+            if window.contains(record.stamp, id, dead)
+                && (dead || !t.moderation.rules.is_blocked(&record.author))
+            {
+                visit(id, dead, record.stamp);
+            }
+        }
+        Ok(())
+    }
+
+    fn lacks(&self, (id, dead, stamp): &Listed) -> Result<bool> {
+        let t = self.transcript;
+        Ok(match t.entries.get(id) {
+            Some(entry) => *dead && !entry.record().dead(),
+            // Unknown records at or below the floor would be rejected again.
+            None => t
+                .floor
+                .as_ref()
+                .is_none_or(|(s, key)| (*stamp, id) > (*s, key)),
+        })
+    }
+}
+
 pub struct Transcript {
     room: Room,
     key: SigningKey,
@@ -198,7 +248,6 @@ pub struct Transcript {
     receipts: BTreeSet<Position>,
     // If a receipt must be evicted, reject *all* older records rather than resurrecting a post.
     floor: Option<Position>,
-    last_offer: Option<i64>,
 }
 
 impl Transcript {
@@ -219,7 +268,6 @@ impl Transcript {
             posts: BTreeSet::new(),
             receipts: BTreeSet::new(),
             floor: None,
-            last_offer: None,
         }
     }
 
@@ -232,7 +280,7 @@ impl Transcript {
         // been suspended since the read started, so check the display window again.
         for record in stored.records {
             let age = if record.dead() {
-                WEEK
+                WINDOW
             } else {
                 transcript.history.age_ms()
             };
@@ -332,7 +380,6 @@ impl Transcript {
 
     pub fn resume(&mut self, now: i64) {
         self.since = now;
-        self.last_offer = None;
         self.expire(now);
     }
 
@@ -408,7 +455,7 @@ impl Transcript {
             .with_context(|| tr("Post not found", "発言が見つかりません"))?
             .record();
         ensure!(
-            record.stamp > now - WEEK && !record.dead(),
+            record.stamp > now - WINDOW && !record.dead(),
             tr("Post not found", "発言が見つかりません")
         );
         let mut withdrawal = record.clone();
@@ -490,7 +537,7 @@ impl Transcript {
             }
         };
         let id = record.id(&self.room.id);
-        let allowed = broadcast && merged.kept && record.stamp > now - WEEK;
+        let allowed = broadcast && merged.kept && record.stamp > now - WINDOW;
         if !allowed {
             return Ok((self.insert(id, record) || changed, None));
         }
@@ -541,7 +588,7 @@ impl Transcript {
         let old_clock = std::mem::replace(&mut self.clock, now);
         for (positions, age) in [
             (&mut self.posts, self.history.age_ms()),
-            (&mut self.receipts, WEEK),
+            (&mut self.receipts, WINDOW),
         ] {
             while positions.first().is_some_and(|p| p.0 <= now - age)
                 || positions.len() > self.history.posts
@@ -551,26 +598,36 @@ impl Transcript {
             }
         }
         before != self.posts.len()
-            || (self.history.age_ms() > WEEK
+            || (self.history.age_ms() > WINDOW
                 && now > old_clock
                 && self
                     .posts
-                    .range((old_clock - WEEK + 1, String::new())..(now - WEEK + 1, String::new()))
+                    .range(
+                        (old_clock - WINDOW + 1, String::new())..(now - WINDOW + 1, String::new()),
+                    )
                     .any(|(_, id)| self.entries[id].record().author == self.author))
     }
 
-    fn in_sync(positions: &BTreeSet<Position>, now: i64) -> impl Iterator<Item = &Position> {
-        positions
-            .range((now - WEEK + 1, String::new())..(now + SKEW + 1, String::new()))
-            .rev()
+    fn post_cutoff(&self, now: i64) -> Option<&Position> {
+        self.posts
+            .range(
+                (now - self.history.sync_ms() + 1, String::new())..(now + SKEW + 1, String::new()),
+            )
+            .nth_back(self.history.sync_posts() - 1)
     }
 
-    fn post_cutoff(&self, now: i64) -> Option<&Position> {
-        if self.posts.len() > POSTS {
-            Self::in_sync(&self.posts, now).nth(POSTS - 1)
-        } else {
-            None
-        }
+    fn compare(
+        &self,
+        now: i64,
+        compare: impl FnOnce(&Retained) -> Result<Vec<Packet>>,
+    ) -> Result<Vec<Vec<u8>>> {
+        compare(&Retained {
+            transcript: self,
+            now,
+        })?
+        .iter()
+        .map(Packet::encode)
+        .collect()
     }
 
     fn shareable(
@@ -582,7 +639,7 @@ impl Transcript {
     ) -> Option<&Entry> {
         let entry = self.entries.get(id)?;
         let record = entry.record();
-        let eligible = record.stamp > now - WEEK
+        let eligible = record.stamp > now - self.history.sync_ms()
             && record.stamp <= now + SKEW
             && (record.dead()
                 || (!dead
@@ -608,20 +665,28 @@ impl Transcript {
     // used to assemble it. Recheck it without dropping unrelated withdrawals.
     pub fn refresh_wire(&self, wire: Vec<u8>, now: i64) -> Result<Option<Vec<u8>>> {
         let cutoff = self.post_cutoff(now);
+        let refresh = |page: &mut Vec<Listed>| {
+            page.retain_mut(|(id, dead, _)| {
+                if let Some(entry) = self.shareable(id, *dead, cutoff, now) {
+                    *dead = entry.record().dead();
+                    true
+                } else {
+                    false
+                }
+            });
+        };
         match serde_json::from_slice(&wire)? {
             Packet::Item(r) => self.reply(&r.id(&self.room.id), r.dead(), cutoff, now),
             Packet::Offer(mut page) => {
-                page.retain_mut(|(id, dead)| {
-                    if let Some(entry) = self.shareable(id, *dead, cutoff, now) {
-                        *dead = entry.record().dead();
-                        true
-                    } else {
-                        false
-                    }
-                });
+                refresh(&mut page);
                 (!page.is_empty())
                     .then(|| Packet::Offer(page).encode())
                     .transpose()
+            }
+            // An empty listing still asks for everything under its prefix.
+            Packet::Listing(mut listing) => {
+                refresh(&mut listing.items);
+                Packet::Listing(listing).encode().map(Some)
             }
             Packet::Profile(update) => {
                 if self.moderation.rules.is_blocked(&update.author) {
@@ -651,33 +716,13 @@ impl Transcript {
         self.reply(id, false, self.post_cutoff(now), now)
     }
 
-    pub fn inventory(&mut self, now: i64) -> Result<Vec<Vec<u8>>> {
+    /// Start a comparison with every peer in the room. Those that already agree stay silent.
+    pub fn digest(&mut self, now: i64) -> Result<Vec<Vec<u8>>> {
         if !self.retained() {
             return Ok(Vec::new());
         }
         self.expire(now);
-        self.last_offer = Some(now);
-        let mut replies = Vec::new();
-        let mut page = Vec::with_capacity(PAGE);
-        for (_, id) in Self::in_sync(&self.posts, now)
-            .take(POSTS)
-            .filter(|(_, id)| {
-                !self
-                    .moderation
-                    .rules
-                    .is_blocked(&self.entries[id].record().author)
-            })
-            .chain(Self::in_sync(&self.receipts, now))
-        {
-            page.push((id.clone(), self.entries[id].record().dead()));
-            if page.len() == PAGE {
-                replies.push(Packet::Offer(std::mem::take(&mut page)).encode()?);
-            }
-        }
-        if !page.is_empty() {
-            replies.push(Packet::Offer(page).encode()?);
-        }
-        Ok(replies)
+        self.compare(now, |archive| reconcile::root(archive))
     }
 
     pub(super) fn profile_offer(&self) -> Result<Vec<Vec<u8>>> {
@@ -690,19 +735,22 @@ impl Transcript {
         let mut replies = Vec::new();
         match packet {
             Packet::Item(record) => {
-                let oldest = if self.retained() || record.dead() {
-                    now - WEEK
+                let oldest = if record.dead() {
+                    now - WINDOW
+                } else if self.retained() {
+                    now - self.history.sync_ms()
                 } else {
-                    (self.since - SKEW).max(now - WEEK)
+                    (self.since - SKEW).max(now - WINDOW)
                 };
                 if record.verified(&self.room.id, oldest, now) {
                     return Ok(Incoming::Verified(record));
                 }
             }
-            Packet::Hello if self.retained() => {
-                if self.last_offer.is_none_or(|last| now - last >= 2000) {
-                    replies = self.inventory(now)?;
-                }
+            Packet::Digest(digest) if self.retained() => {
+                replies = self.compare(now, |archive| digest.answer(archive))?;
+            }
+            Packet::Listing(listing) if self.retained() => {
+                replies = self.compare(now, |archive| listing.answer(archive))?;
             }
             Packet::ProfileOffer(items) => {
                 replies = self.profiles.need(&self.room.id, items, |author| {
@@ -714,15 +762,8 @@ impl Transcript {
                     !self.moderation.rules.is_blocked(author)
                 })?;
             }
-            Packet::Offer(mut keys) if self.retained() && valid_page(&keys) => {
-                keys.retain(|(id, dead)| {
-                    self.entries
-                        .get(id)
-                        .is_none_or(|e| *dead && !e.record().dead())
-                });
-                if !keys.is_empty() {
-                    replies.push(Packet::Need(keys).encode()?);
-                }
+            Packet::Offer(items) if self.retained() => {
+                replies = self.compare(now, |archive| reconcile::request(archive, items))?;
             }
             Packet::Need(mut keys) if self.retained() && valid_page(&keys) => {
                 keys.sort_unstable();
@@ -803,7 +844,7 @@ impl Serialize for Messages<'_> {
                 id,
                 text,
                 mine: record.author == t.author,
-                retractable: record.author == t.author && record.stamp > t.clock - WEEK,
+                retractable: record.author == t.author && record.stamp > t.clock - WINDOW,
                 anonymous: entry.label.is_none(),
                 author: entry.label.as_deref().unwrap_or(anonymous),
                 sender_key: &record.author,
@@ -812,8 +853,4 @@ impl Serialize for Messages<'_> {
             })
         }))
     }
-}
-
-fn valid_page(keys: &[(String, bool)]) -> bool {
-    keys.len() <= PAGE && keys.iter().all(|(id, _)| is_hex(id, 64))
 }

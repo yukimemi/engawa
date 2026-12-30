@@ -1,5 +1,6 @@
 use super::*;
 use crate::moderation::{LONG_MS, Rules, SHORT_MS, buckets, has_capacity};
+use crate::reconcile::Listing;
 use rusqlite::TransactionBehavior;
 use serde::Deserialize;
 use std::borrow::Cow;
@@ -55,7 +56,7 @@ pub(super) fn setup(db: &mut Connection, durable: bool, time: i64) -> Result<()>
         // receipt alone is not evidence that we ever admitted the corresponding body.
         let mut source =
             tx.prepare("SELECT room,id,packet,stamp FROM records WHERE dead=0 AND stamp>=?1")?;
-        let mut rows = source.query([(time - WEEK).div_euclid(LONG_MS) * LONG_MS])?;
+        let mut rows = source.query([(time - WINDOW).div_euclid(LONG_MS) * LONG_MS])?;
         let mut insert = tx.prepare("INSERT INTO post_budget VALUES(?1,?2,?3,?4)")?;
         while let Some(row) = rows.next()? {
             let key = sender_key(row.get_ref(2)?.as_blob()?)?;
@@ -74,7 +75,7 @@ pub(super) fn setup(db: &mut Connection, durable: bool, time: i64) -> Result<()>
 pub(super) fn expire(db: &Connection, time: i64) -> Result<()> {
     // Keep the whole last eligible bucket, not just the eligible suffix of that bucket.
     db.prepare_cached("DELETE FROM post_budget WHERE stamp < ?1")?
-        .execute([(time - WEEK).div_euclid(LONG_MS) * LONG_MS])?;
+        .execute([(time - WINDOW).div_euclid(LONG_MS) * LONG_MS])?;
     Ok(())
 }
 
@@ -169,6 +170,7 @@ impl Model {
 pub(super) enum Admission {
     Accepted,
     Duplicate,
+    BeyondCount,
     Blocked,
     RoomBlocked,
     Rate,
@@ -180,6 +182,7 @@ impl Admission {
     pub(super) fn require_send(self, lang: Language) -> Result<()> {
         let error = match self {
             Self::Accepted | Self::Duplicate => return Ok(()),
+            Self::BeyondCount => lang.text("This room already holds newer posts than this one could be. Check this device's clock.", "この部屋にはこの投稿より新しい発言が上限まであります。端末の時計を確認してください。"),
             Self::RoomBlocked => lang.text("Restore this blocked room first.", "先に部屋のブロックを解除してください。"),
             Self::Blocked => lang.text("Unblock your posting key in this room before sending.", "送信するには、この部屋で自分の投稿鍵のブロックを解除してください。"),
             Self::Rate => lang.text("Posting limit reached (5 per 10 seconds, 30 per 10 minutes). Wait for the next UTC window and retry.", "投稿上限に達しました（10秒に5件、10分に30件）。次のUTC時間枠まで待って再送してください。"),
@@ -190,15 +193,29 @@ impl Admission {
     }
 }
 
-pub(super) fn charge(db: &Connection, room: &str, id: &str, rec: &Record) -> Result<Admission> {
-    if db
+pub(super) fn charge(
+    db: &Connection,
+    room: &str,
+    id: &str,
+    rec: &Record,
+    retained: bool,
+) -> Result<Admission> {
+    let (held, charged): (bool, bool) = db
         .prepare_cached(
-            "SELECT 1 FROM post_budget WHERE room=?1 AND id=?2 UNION ALL
-        SELECT 1 FROM records WHERE room=?1 AND id=?2 LIMIT 1",
+            "SELECT EXISTS(SELECT 1 FROM records WHERE room=?1 AND id=?2),
+             EXISTS(SELECT 1 FROM post_budget WHERE room=?1 AND id=?2)",
         )?
-        .exists(params![room, id])?
-    {
+        .query_row(params![room, id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    if held {
         return Ok(Admission::Duplicate);
+    }
+    if charged {
+        // A trimmed post may return to a slot that a withdrawal freed, without a new charge.
+        return Ok(if retained {
+            Admission::Accepted
+        } else {
+            Admission::Duplicate
+        });
     }
     let (short, long) = buckets(rec.stamp);
     let (s, l): (i64, i64) = db
@@ -388,14 +405,14 @@ fn permits_packet(
                     *bytes = packet.encode()?;
                 }
             }
-            Packet::Offer(items) => {
+            Packet::Offer(items) | Packet::Listing(Listing { items, .. }) => {
                 let n = items.len();
                 let mut stmt = tx.prepare_cached(
                     "SELECT packet FROM records WHERE room=?1 AND id=?2 AND dead=0",
                 )?;
                 let mut keep = 0;
                 for i in 0..n {
-                    let (id, dead) = &items[i];
+                    let (id, dead, _) = &items[i];
                     let allowed = if *dead {
                         true
                     } else {
@@ -412,7 +429,8 @@ fn permits_packet(
                         keep += 1;
                     }
                 }
-                if keep == 0 {
+                // An empty listing still asks for everything under its prefix.
+                if keep == 0 && n != 0 {
                     return Ok(false);
                 }
                 if keep != n {

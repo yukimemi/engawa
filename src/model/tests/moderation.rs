@@ -248,8 +248,13 @@ fn stale_sessions_enforce_block_at_ingest_transfer_and_dispatch_without_erasing_
         &reader,
         &mut Cmd::Join(reader.joined.as_ref().unwrap().room.clone()),
     )?;
-    let mut old_offer =
-        Cmd::Send(Packet::Offer(vec![(id.clone(), false), (other_id.clone(), false)]).encode()?);
+    let mut old_offer = Cmd::Send(
+        Packet::Offer(vec![
+            (id.clone(), false, t),
+            (other_id.clone(), false, t + 1),
+        ])
+        .encode()?,
+    );
     let mut q = VecDeque::new();
     let watcher = reader
         .peer_command(Operation::Watch { room: room.clone() }, &mut q)?
@@ -264,13 +269,15 @@ fn stale_sessions_enforce_block_at_ingest_transfer_and_dispatch_without_erasing_
         unreachable!()
     };
     assert!(
-        matches!(serde_json::from_slice(&bytes)?, Packet::Offer(items) if items == [(other_id.clone(),false)])
+        matches!(serde_json::from_slice(&bytes)?, Packet::Offer(items) if items == [(other_id.clone(), false, t + 1)])
     );
-    let offers = sent(reader.offers(now(), true)?);
-    assert_eq!(offers.len(), 1);
-    assert!(
-        matches!(serde_json::from_slice(&offers[0])?, Packet::Offer(items) if items == [(other_id,false)])
-    );
+    let fresh = tempdir()?;
+    let mut newcomer = public_model(fresh.path())?;
+    enter(&mut newcomer, "block-test", true)?;
+    let digest = reader.digest_room(&room, now())?;
+    let shared = settle(&mut reader, &mut newcomer, &room, digest)?;
+    assert_eq!(shared.len(), 1);
+    assert_eq!(shared[0].id(&room), other_id);
     let unseen = Record::new(&author, &room, t + 2, "never store me")?;
     let lost = unseen.id(&room);
     receive(&mut reader, &room, unseen)?;
@@ -539,7 +546,7 @@ fn migration_keeps_old_archive_filterable_and_counts_preexisting_verified_bodies
     let room = Room::new("migrated", true)?;
     let key = SigningKey::from_bytes(&[35; 32]);
     let t = (now().div_euclid(LONG_MS) - 1) * LONG_MS;
-    let old = now() - WEEK - 86_400_000;
+    let old = now() - WINDOW - 86_400_000;
     let db = Connection::open(dir.path().join("history.sqlite3"))?;
     setup(&db)?;
     for (stamp, text) in [
@@ -570,7 +577,7 @@ fn migration_keeps_old_archive_filterable_and_counts_preexisting_verified_bodies
             None,
             None,
             History {
-                days: 30,
+                days: 60,
                 posts: POSTS,
             },
             Language::En,
@@ -689,9 +696,9 @@ fn ledger_expiry_releases_only_whole_ineligible_buckets_and_their_room_counts() 
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?)
     };
-    policy::expire(&m.durable, t + WEEK + 2)?;
+    policy::expire(&m.durable, t + WINDOW + 2)?;
     assert_eq!(sizes(&a)?, (2, Some(1)));
-    policy::expire(&m.durable, t + WEEK + LONG_MS)?;
+    policy::expire(&m.durable, t + WINDOW + LONG_MS)?;
     assert_eq!(sizes(&a)?, (1, None));
     assert_eq!(sizes(&b)?, (1, Some(1)));
     Ok(())

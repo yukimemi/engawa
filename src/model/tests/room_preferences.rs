@@ -133,7 +133,7 @@ fn same_profile_room_block_cancels_watch_ingest_invites_and_queued_sync() -> Res
     assert!(!policy.permits(&active, &mut queued)?);
     for packet in [
         Packet::Hello,
-        Packet::Offer(vec![(post.clone(), false)]),
+        Packet::Offer(vec![(post.clone(), false, now())]),
         Packet::Need(vec![(post.clone(), false)]),
     ] {
         assert!(!policy.permits(&active, &mut Cmd::Send(packet.encode()?))?);

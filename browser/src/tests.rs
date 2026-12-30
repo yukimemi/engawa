@@ -1,7 +1,7 @@
 use serde_json::{Value, json};
 
 use super::*;
-use protocol::{Packet, Room, SKEW, WEEK};
+use protocol::{Packet, Room, SKEW, WINDOW};
 use transcript::Transcript;
 
 fn new_transcript(room: Room, now: i64) -> Transcript {
@@ -24,9 +24,28 @@ fn incoming(ledger: &mut Transcript, packet: Packet, time: i64) -> Vec<Packet> {
     }
 }
 
+/// Deliver `a`'s digest and every reply until both peers are silent. Returns the records sent.
+fn settle(a: &mut Transcript, b: &mut Transcript, time: i64) -> Vec<protocol::Record> {
+    let mut records = Vec::new();
+    let mut queue: std::collections::VecDeque<_> = a
+        .digest(time)
+        .unwrap()
+        .into_iter()
+        .map(|wire| (true, serde_json::from_slice::<Packet>(&wire).unwrap()))
+        .collect();
+    while let Some((from_a, packet)) = queue.pop_front() {
+        if let Packet::Item(record) = &packet {
+            records.push(record.clone());
+        }
+        let to = if from_a { &mut *b } else { &mut *a };
+        queue.extend(incoming(to, packet, time).into_iter().map(|p| (!from_a, p)));
+    }
+    records
+}
+
 #[test]
 fn retained_avatar_removal_is_a_holding_without_posts() {
-    let time = 2 * WEEK;
+    let time = 2 * WINDOW;
     for retained in [false, true] {
         let room = Room::new("only a removal", retained).unwrap();
         let mut guest = new_transcript(room.clone(), time);
@@ -34,7 +53,7 @@ fn retained_avatar_removal_is_a_holding_without_posts() {
         let sender = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
         let removal = crate::profile::Update::new(&sender, &room.id, 2, None);
         assert!(guest.apply_profile(removal));
-        guest.expire(time + 2 * WEEK);
+        guest.expire(time + 2 * WINDOW);
         assert!(messages(&guest).is_empty());
         assert_eq!(guest.has_holdings(), retained);
     }
@@ -81,7 +100,7 @@ fn browser_avatar_sync_replaces_profiles_and_relays_removals_without_the_owner()
 
     let first = avatar([220, 40, 40]);
     let replacement = avatar([40, 220, 40]);
-    let time = 3 * WEEK;
+    let time = 3 * WINDOW;
     for retained in [true, false] {
         let room = Room::new("browser avatars", retained).unwrap();
         let mut author = new_transcript(room.clone(), time);
@@ -152,7 +171,7 @@ fn rich_images_reconcile_as_descriptors_and_remain_locally_filtered() {
     }
     bytes.extend_from_slice(&[0, 0x3b]);
     let image = Image::from_bytes(&bytes).unwrap();
-    let time = 3 * WEEK;
+    let time = 3 * WINDOW;
     let receiver_key = ed25519_dalek::SigningKey::from_bytes(&[42; 32]);
     let mention = hex::encode(receiver_key.verifying_key().to_bytes());
     for scope in [
@@ -186,8 +205,8 @@ fn rich_images_reconcile_as_descriptors_and_remain_locally_filtered() {
         incoming(&mut sender, post, time);
         assert_eq!(messages(&sender)[0]["mentioned"], false);
 
-        let offer = incoming(&mut sender, Packet::Hello, time).pop().unwrap();
-        let need = incoming(&mut recipient, offer, time).pop().unwrap();
+        let shared = messages(&sender)[0]["id"].as_str().unwrap().to_owned();
+        let need = Packet::Need(vec![(shared, false)]);
         let transcript::Incoming::Replies(wires) = sender.receive(need, time).unwrap() else {
             panic!("expected history response");
         };
@@ -207,7 +226,7 @@ fn rich_images_reconcile_as_descriptors_and_remain_locally_filtered() {
         // IndexedDB history contains signed descriptors and never the binary body.
         let saved: protocol::Record =
             serde_json::from_str(&serde_json::to_string(&record).unwrap()).unwrap();
-        assert!(saved.verified(&room.id, time - WEEK, time));
+        assert!(saved.verified(&room.id, time - WINDOW, time));
         incoming(&mut recipient, Packet::Item(record), time);
         let snapshot = messages(&recipient);
         assert_eq!(snapshot[1]["id"], id);
@@ -285,7 +304,7 @@ fn rich_images_reconcile_as_descriptors_and_remain_locally_filtered() {
         assert!(restored.image(&id).is_none());
         assert!(restored.shared_image(&id, time + 1).is_none());
         assert!(messages(&restored).is_empty());
-        recipient.expire(time + WEEK);
+        recipient.expire(time + WINDOW);
         assert!(recipient.image(&id).is_none());
 
         // No kind of room packet may exceed the ordinary gossip limit.
@@ -301,7 +320,7 @@ fn live_image_cache_is_lazy_and_drops_bytes_for_withdrawn_or_expired_records() {
     use base64::{Engine, engine::general_purpose::STANDARD};
     use protocol::{Image, Rich};
     let room = Room::new("live image", false).unwrap();
-    let time = 2 * WEEK;
+    let time = 2 * WINDOW;
     let mut sender = new_transcript(room.clone(), time);
     let mut receiver = new_transcript(room.clone(), time);
     let bytes = STANDARD
@@ -362,7 +381,7 @@ fn live_image_cache_is_lazy_and_drops_bytes_for_withdrawn_or_expired_records() {
     let id = messages(&receiver)[0]["id"].as_str().unwrap().to_owned();
     let key = blob::BlobKey { post: id, ..key };
     cache.insert(key.clone(), bytes);
-    receiver.expire(time + WEEK + 2);
+    receiver.expire(time + WINDOW + 2);
     cache.retain(|k| receiver.attachment(&k.post) == Some(&k.image));
     assert!(cache.get(&key).is_none());
 }
@@ -374,7 +393,7 @@ fn live_preview_is_signed_by_posting_key_and_not_sent_in_the_transcript() {
     use thumbnail::Preview;
 
     let room = Room::new("live preview", false).unwrap();
-    let time = 2 * WEEK;
+    let time = 2 * WINDOW;
     let mut sender = new_transcript(room.clone(), time);
     let mut receiver = new_transcript(room.clone(), time);
     let trip_key = ed25519_dalek::SigningKey::from_bytes(&[19; 32]);
@@ -512,7 +531,7 @@ fn live_image_cache_evicts_oldest_bytes_across_rooms() {
 #[test]
 fn repost_snapshot_contains_only_the_reference_even_when_original_is_missing() {
     let room = Room::new("repost", false).unwrap();
-    let time = 2 * WEEK;
+    let time = 2 * WINDOW;
     let mut sender = new_transcript(room, time);
     let id = "1".repeat(64);
     let post = sender
@@ -568,7 +587,7 @@ fn guest_attachment_metadata_choices_and_localized_failure() {
 #[test]
 fn language_switch_only_changes_trusted_labels_and_errors() {
     assert!(!japanese());
-    let time = 2 * WEEK;
+    let time = 2 * WINDOW;
     let (room, owner) = scope::Scope::Public
         .create_room("名無しさん", false)
         .unwrap();
@@ -602,7 +621,7 @@ fn language_switch_only_changes_trusted_labels_and_errors() {
     t.resume(time + 2);
     assert_eq!(t.room().name, "Anonymous");
     assert_eq!(messages(&t)[1]["author"], "名無しさん");
-    assert!(t.inventory(time + 2).unwrap().is_empty());
+    assert!(t.digest(time + 2).unwrap().is_empty());
     set_language("ja");
     assert!(!changes.has_changed().unwrap());
     set_language("unsupported");
@@ -613,16 +632,13 @@ fn language_switch_only_changes_trusted_labels_and_errors() {
 #[test]
 fn retained_room_reconciles_posts_and_receipts_across_ephemeral_signers() {
     let room = Room::new("テスト", true).unwrap();
-    let now = 2 * WEEK;
+    let now = 2 * WINDOW;
     let mut incumbent = new_transcript(room.clone(), now - 1000);
     let mut newcomer = new_transcript(room.clone(), now);
     let original = incumbent.post("履歴", now - 500, None, None).unwrap();
     let replay = original.encode().unwrap();
     incoming(&mut incumbent, original, now);
-    let offer = incoming(&mut incumbent, Packet::Hello, now).pop().unwrap();
-    let need = incoming(&mut newcomer, offer, now).pop().unwrap();
-    let item = incoming(&mut incumbent, need, now).pop().unwrap();
-    incoming(&mut newcomer, item, now);
+    assert_eq!(settle(&mut incumbent, &mut newcomer, now).len(), 1);
     let view = messages(&newcomer);
     assert_eq!(view.len(), 1);
     assert_eq!(view[0]["text"], "履歴");
@@ -633,12 +649,9 @@ fn retained_room_reconciles_posts_and_receipts_across_ephemeral_signers() {
     let deletion = incumbent.retract(id, now).unwrap();
     incoming(&mut incumbent, deletion, now);
     let later = now + 3000;
-    let offer = incoming(&mut incumbent, Packet::Hello, later)
-        .pop()
-        .unwrap();
-    let need = incoming(&mut newcomer, offer, later).pop().unwrap();
-    let receipt = incoming(&mut incumbent, need, later).pop().unwrap();
-    incoming(&mut newcomer, receipt, later);
+    let receipts = settle(&mut newcomer, &mut incumbent, later);
+    assert!(matches!(&receipts[..], [r] if r.dead()));
+    assert!(settle(&mut incumbent, &mut newcomer, later).is_empty());
     incoming(
         &mut newcomer,
         serde_json::from_slice(&replay).unwrap(),
@@ -650,7 +663,7 @@ fn retained_room_reconciles_posts_and_receipts_across_ephemeral_signers() {
 #[test]
 fn live_room_ignores_reconciliation_and_old_or_tampered_posts() {
     let room = Room::new("ライブ", false).unwrap();
-    let now = 2 * WEEK;
+    let now = 2 * WINDOW;
     let mut guest = new_transcript(room.clone(), now);
     let old = guest.post("以前", now - SKEW - 1, None, None).unwrap();
     incoming(&mut guest, old, now);
@@ -670,11 +683,11 @@ fn live_room_ignores_reconciliation_and_old_or_tampered_posts() {
     for packet in [
         Packet::Hello,
         Packet::Need(vec![(key.clone(), false)]),
-        Packet::Offer(vec![(key, true)]),
+        Packet::Offer(vec![(key, true, now)]),
     ] {
         assert!(incoming(&mut guest, packet, now).is_empty());
     }
-    assert!(guest.expire(now + WEEK));
+    assert!(guest.expire(now + WINDOW));
     assert!(messages(&guest).is_empty());
 }
 
@@ -760,7 +773,7 @@ fn evicting_a_withdrawal_does_not_make_its_message_replayable() {
 
     let room = Room::new("上限", true).unwrap();
     let key = SigningKey::from_bytes(&[42; 32]);
-    let now = 2 * WEEK;
+    let now = 2 * WINDOW;
     let mut guest = new_transcript(room.clone(), now);
     let mut posts = Vec::new();
     for i in 0..=POSTS {
@@ -951,7 +964,7 @@ fn lobby_parser_never_guesses_the_version_or_ignores_a_present_field() {
 
 #[test]
 fn live_reentry_keeps_local_posts_without_serving_them() {
-    let time = 2 * WEEK;
+    let time = 2 * WINDOW;
     let mut ledger = new_transcript(Room::new("中継のみ", false).unwrap(), time);
     let packet = ledger.post("切り替え前", time, None, None).unwrap();
     incoming(&mut ledger, packet, time);
@@ -961,7 +974,7 @@ fn live_reentry_keeps_local_posts_without_serving_them() {
     assert_eq!(messages(&ledger)[0]["id"], id);
     let receipt = ledger.retract(&id, rejoined).unwrap();
     assert!(incoming(&mut ledger, Packet::Need(vec![(id, false)]), rejoined).is_empty());
-    assert!(ledger.inventory(rejoined).unwrap().is_empty());
+    assert!(ledger.digest(rejoined).unwrap().is_empty());
     incoming(&mut ledger, receipt, rejoined);
     assert!(messages(&ledger).is_empty());
     assert_eq!(
@@ -972,7 +985,7 @@ fn live_reentry_keeps_local_posts_without_serving_them() {
 
 #[test]
 fn restored_signer_can_withdraw_its_post_and_sync_offline_work() {
-    let time = 2 * WEEK;
+    let time = 2 * WINDOW;
     let room = Room::new("再入室", true).unwrap();
     let secret = [21; 32];
     let key = ed25519_dalek::SigningKey::from_bytes(&secret);
@@ -995,10 +1008,7 @@ fn restored_signer_can_withdraw_its_post_and_sync_offline_work() {
     assert_eq!(messages(&guest)[0]["mine"], true);
     assert_eq!(messages(&guest)[0]["author"], label);
     let mut peer = new_transcript(room, time + 1);
-    let offer = incoming(&mut guest, Packet::Hello, time + 1).pop().unwrap();
-    let need = incoming(&mut peer, offer, time + 1).pop().unwrap();
-    let item = incoming(&mut guest, need, time + 1).pop().unwrap();
-    incoming(&mut peer, item, time + 1);
+    assert_eq!(settle(&mut guest, &mut peer, time + 1).len(), 1);
     assert_eq!(messages(&peer)[0]["text"], "一人で投稿");
     assert_eq!(messages(&peer)[0]["author"], label);
     assert_eq!(messages(&peer)[0]["mine"], false);
@@ -1009,15 +1019,15 @@ fn restored_signer_can_withdraw_its_post_and_sync_offline_work() {
 }
 
 #[test]
-fn private_archive_is_readable_but_hello_and_explicit_need_only_serve_the_wire_window() {
-    let time = 3 * WEEK;
+fn private_archive_is_readable_but_sync_and_explicit_need_only_serve_the_wire_window() {
+    let time = 3 * WINDOW;
     let room = scope::Scope::from_key_hex(&"73".repeat(32))
         .unwrap()
         .room("個人用", true)
         .unwrap();
     let secret = [45; 32];
     let key = ed25519_dalek::SigningKey::from_bytes(&secret);
-    let old = protocol::Record::new(&key, &room.id, time - WEEK, "端末のみ").unwrap();
+    let old = protocol::Record::new(&key, &room.id, time - WINDOW, "端末のみ").unwrap();
     let mut records = vec![old.clone()];
     for i in 0..=protocol::POSTS {
         records.push(protocol::Record::new(&key, &room.id, time - 500 + i as i64, "投稿").unwrap());
@@ -1034,8 +1044,8 @@ fn private_archive_is_readable_but_hello_and_explicit_need_only_serve_the_wire_w
             records,
             floor: None,
             history: history::History {
-                days: 30,
-                posts: 1000,
+                days: 60,
+                posts: 2000,
             },
         },
     );
@@ -1046,18 +1056,12 @@ fn private_archive_is_readable_but_hello_and_explicit_need_only_serve_the_wire_w
     assert_eq!(view[0]["mine"], true);
     assert_eq!(view[0]["retractable"], false);
     assert!(t.retract(&id(&old), time).is_err());
-    let offered: std::collections::BTreeSet<_> = incoming(&mut t, Packet::Hello, time)
-        .into_iter()
-        .flat_map(|p| {
-            let Packet::Offer(items) = p else {
-                panic!("expected inventory")
-            };
-            items
-        })
-        .collect();
-    assert_eq!(offered.len(), protocol::POSTS);
+    let mut newcomer = new_transcript(room.clone(), time);
+    let shared: std::collections::BTreeSet<_> =
+        settle(&mut newcomer, &mut t, time).iter().map(id).collect();
+    assert_eq!(shared.len(), protocol::POSTS);
     for r in [&old, &excess] {
-        assert!(!offered.contains(&(id(r), false)));
+        assert!(!shared.contains(&id(r)));
         assert!(incoming(&mut t, Packet::Need(vec![(id(r), false)]), time).is_empty());
     }
     assert_eq!(
@@ -1075,7 +1079,7 @@ fn private_archive_is_readable_but_hello_and_explicit_need_only_serve_the_wire_w
 
 #[test]
 fn handle_changes_and_equal_names_never_change_old_labels_or_ownership() {
-    let time = 2 * WEEK;
+    let time = 2 * WINDOW;
     let room = Room::new("投稿名", true).unwrap();
     let mut me = new_transcript(room.clone(), time);
     let peer = new_transcript(room, time);
@@ -1103,7 +1107,7 @@ fn handle_changes_and_equal_names_never_change_old_labels_or_ownership() {
 
 #[test]
 fn restore_floor_and_unseen_withdrawal_prevent_peer_replays() {
-    let time = 2 * WEEK;
+    let time = 2 * WINDOW;
     let room = Room::new("保持境界", true).unwrap();
     let secret = [31; 32];
     let key = ed25519_dalek::SigningKey::from_bytes(&secret);
@@ -1112,6 +1116,8 @@ fn restore_floor_and_unseen_withdrawal_prevent_peer_replays() {
     let mut receipt = post.clone();
     receipt.erase(&key, &room.id).unwrap();
     let floor = Some((old.stamp, old.id(&room.id)));
+    let mut peer = new_transcript(room.clone(), time);
+    incoming(&mut peer, Packet::Item(old.clone()), time);
     let mut guest = Transcript::restore(
         room,
         time,
@@ -1127,13 +1133,45 @@ fn restore_floor_and_unseen_withdrawal_prevent_peer_replays() {
         incoming(&mut guest, Packet::Item(replay), time);
     }
     assert!(messages(&guest).is_empty());
-    let replies = incoming(&mut guest, Packet::Hello, time);
-    assert!(matches!(replies.as_slice(), [Packet::Offer(items)] if items.len() == 1 && items[0].1));
+    // The peer learns of the withdrawal, and its older post is not requested again.
+    let shared = settle(&mut peer, &mut guest, time);
+    assert!(matches!(&shared[..], [r] if r.dead()));
+}
+
+#[test]
+fn an_eviction_floor_still_lets_a_held_post_be_withdrawn() {
+    let time = 2 * WINDOW;
+    let room = Room::new("保持境界", true).unwrap();
+    let key = ed25519_dalek::SigningKey::from_bytes(&[32; 32]);
+    let held = protocol::Record::new(&key, &room.id, time - 2, "保存済み").unwrap();
+    let unseen = protocol::Record::new(&key, &room.id, time - 2, "未取得").unwrap();
+    let evicted = protocol::Record::new(&key, &room.id, time - 1, "破棄済み").unwrap();
+    let mut peer = new_transcript(room.clone(), time);
+    for post in [&held, &unseen] {
+        let mut receipt = post.clone();
+        receipt.erase(&key, &room.id).unwrap();
+        incoming(&mut peer, Packet::Item(receipt), time);
+    }
+    let mut guest = Transcript::restore(
+        room.clone(),
+        time,
+        storage::Stored {
+            revision: 0,
+            history: history::History::default(),
+            key: [33; 32],
+            records: vec![held.clone()],
+            floor: Some((evicted.stamp, evicted.id(&room.id))),
+        },
+    );
+    assert_eq!(messages(&guest).len(), 1);
+    // IndexedDB applies this withdrawal below the floor; the other one has nothing to erase.
+    let shared = settle(&mut peer, &mut guest, time);
+    assert!(matches!(&shared[..], [r] if r.dead() && r.id(&room.id) == held.id(&room.id)));
 }
 
 #[test]
 fn stale_tab_adopts_transaction_winner_and_does_not_forward_replayed_body() {
-    let time = 2 * WEEK;
+    let time = 2 * WINDOW;
     let room = Room::new("複数タブ", true).unwrap();
     let key = ed25519_dalek::SigningKey::from_bytes(&[15; 32]);
     let post = protocol::Record::new(&key, &room.id, time, "古い表示").unwrap();
@@ -1164,7 +1202,7 @@ fn stale_tab_adopts_transaction_winner_and_does_not_forward_replayed_body() {
 
 #[test]
 fn only_in_window_room_bound_records_reach_persistence() {
-    let time = 2 * WEEK;
+    let time = 2 * WINDOW;
     let room = Room::new("検証", true).unwrap();
     let foreign = Room::new("別室", true).unwrap();
     let key = ed25519_dalek::SigningKey::from_bytes(&[17; 32]);
@@ -1175,7 +1213,7 @@ fn only_in_window_room_bound_records_reach_persistence() {
     for invalid in [
         invalid_receipt,
         protocol::Record::new(&key, &foreign.id, time, "別室の発言").unwrap(),
-        protocol::Record::new(&key, &room.id, time - WEEK, "期限切れ").unwrap(),
+        protocol::Record::new(&key, &room.id, time - WINDOW, "期限切れ").unwrap(),
         protocol::Record::new(&key, &room.id, time + SKEW + 1, "未来").unwrap(),
     ] {
         assert!(matches!(
@@ -1187,14 +1225,14 @@ fn only_in_window_room_bound_records_reach_persistence() {
 
 #[test]
 fn local_rules_filter_the_snapshot_not_the_signed_archive() {
-    let time = 3 * WEEK;
+    let time = 3 * WINDOW;
     let room = Room::new("filtered archive", true).unwrap();
     let author = ed25519_dalek::SigningKey::from_bytes(&[13; 32]);
     let other = ed25519_dalek::SigningKey::from_bytes(&[14; 32]);
     let record = |key, stamp, text| {
         protocol::Record::named(key, &room.id, stamp, text, "same label", None).unwrap()
     };
-    let old = record(&author, time - WEEK, "OLD Secret");
+    let old = record(&author, time - WINDOW, "OLD Secret");
     let visible = record(&other, time - 1, "not secret");
     let post = record(&author, time, "[Secret] body");
     let id = post.id(&room.id);
@@ -1208,7 +1246,7 @@ fn local_rules_filter_the_snapshot_not_the_signed_archive() {
         storage::Stored {
             revision: 0,
             history: history::History {
-                days: 30,
+                days: 60,
                 posts: 500,
             },
             key: author.to_bytes(),
@@ -1227,17 +1265,17 @@ fn local_rules_filter_the_snapshot_not_the_signed_archive() {
     t.moderation.rules.apply("mute", &key).unwrap();
     assert_eq!(messages(&t), vec![original[1].clone()]);
     let pending = t.current_wire(&id, time).unwrap().unwrap();
-    let old_offer = Packet::Offer(vec![(id.clone(), false)]).encode().unwrap();
+    let old_offer = Packet::Offer(vec![(id.clone(), false, time)])
+        .encode()
+        .unwrap();
     t.moderation.rules.apply("block", &key).unwrap();
     assert!(t.refresh_wire(pending.clone(), time).unwrap().is_none());
     assert!(t.refresh_wire(old_offer.clone(), time).unwrap().is_none());
     assert!(t.post("blocked locally", time, None, None).is_err());
     assert!(t.retract(&id, time).is_ok());
     incoming(&mut t, Packet::Item(fresh), time);
-    let offers = incoming(&mut t, Packet::Hello, time);
-    assert!(
-        matches!(&offers[..], [Packet::Offer(items)] if items.len() == 1 && items[0].0 == original[1]["id"])
-    );
+    let shared = settle(&mut t, &mut new_transcript(room.clone(), time), time);
+    assert!(matches!(&shared[..], [r] if original[1]["id"] == r.id(&room.id)));
     assert!(incoming(&mut t, Packet::Need(vec![(id.clone(), false)]), time).is_empty());
     t.moderation.rules.apply("allow", &key).unwrap();
     assert_eq!(messages(&t), original);
@@ -1249,7 +1287,7 @@ fn local_rules_filter_the_snapshot_not_the_signed_archive() {
     );
     let wire = t.refresh_wire(old_offer, time).unwrap().unwrap();
     assert!(
-        matches!(serde_json::from_slice::<Packet>(&wire).unwrap(), Packet::Offer(entries) if entries == vec![(id.clone(), true)])
+        matches!(serde_json::from_slice::<Packet>(&wire).unwrap(), Packet::Offer(entries) if entries == vec![(id.clone(), true, time)])
     );
     let replies = incoming(&mut t, Packet::Need(vec![(id, true)]), time);
     assert!(matches!(&replies[..], [Packet::Item(r)] if r.dead()));
@@ -1261,8 +1299,8 @@ fn local_rules_filter_the_snapshot_not_the_signed_archive() {
 fn signed_buckets_ignore_replays_invalid_items_and_receipt_only_ids() {
     use moderation::{LONG_MS, SHORT_MS};
     let room = Room::new("signed windows", true).unwrap();
-    let start = 2 * WEEK; // Exactly on both UTC boundaries.
-    let arrival = start + WEEK - 1;
+    let start = 2 * WINDOW; // Exactly on both UTC boundaries.
+    let arrival = start + WINDOW - 1;
     let author = ed25519_dalek::SigningKey::from_bytes(&[22; 32]);
     let other = ed25519_dalek::SigningKey::from_bytes(&[23; 32]);
     let item = |key, stamp| protocol::Record::new(key, &room.id, stamp, "post").unwrap();
@@ -1316,7 +1354,7 @@ fn signed_buckets_ignore_replays_invalid_items_and_receipt_only_ids() {
 #[test]
 fn live_sender_budget_survives_the_display_cache_and_is_room_scoped() {
     let room = Room::new("first", false).unwrap();
-    let time = 2 * WEEK;
+    let time = 2 * WINDOW;
     let key = ed25519_dalek::SigningKey::from_bytes(&[9; 32]);
     let mut first = Transcript::new(room.clone(), time, key.clone());
     for _ in 0..5 {

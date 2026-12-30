@@ -132,7 +132,7 @@
       <p id="no-verandas" class="muted" hidden data-ja="この端末に保存した招待制の縁側はありません。">No invite-only verandas are saved on this device.</p>
       <details id="device-history"><summary data-ja="この端末の履歴設定">History on this device</summary>
         <form id="archive-form" autocomplete="off">
-          <p class="muted" data-ja="履歴ありの部屋ごとに、このブラウザーに残す範囲を選べます。初期値は7日・200件。同期は常に直近7日・最大200件と取り消し通知だけです。短くすると範囲外のコピーを削除します。">Choose how much history this browser keeps per room. The default is 7 days and 200 posts. Only the last 7 days (up to 200 posts) and withdrawal notices are synced. Reducing a limit deletes older local copies.</p>
+          <p class="muted" data-ja="履歴ありの部屋ごとに、このブラウザーに残す範囲を選べます。初期値は30日・1000件。同期は最大でも直近30日・1000件と取り消し通知だけです。短くすると範囲外のコピーを削除します。">Choose how much history this browser keeps per room. The default is 30 days and 1,000 posts. At most the last 30 days (up to 1,000 posts) and withdrawal notices are synced. Reducing a limit deletes older local copies.</p>
           <label for="archive-days" data-ja="保存期間（日）">Days to keep</label><input id="archive-days" type="number" min="7" max="365" required>
           <label for="archive-posts" data-ja="部屋ごとの最大件数">Maximum posts per room</label><input id="archive-posts" type="number" min="200" max="5000" required>
           <button id="save-archive" type="submit" disabled data-ja="履歴設定を保存">Save history settings</button>
@@ -200,7 +200,7 @@
         <form id="create" autocomplete="off">
           <label for="name" data-ja="部屋の名前（96バイト以内）">Room name (up to 96 bytes)</label><input id="name" maxlength="96" required spellcheck="false">
           <label for="history" data-ja="履歴（作成後は変更できません）">History (cannot be changed later)</label>
-          <select id="history"><option value="off" data-ja="その場だけ · 履歴なし">Live only · No history</option><option value="on" data-ja="履歴あり · 同期は直近7日・最大200件">With history · Syncs up to 200 posts from the last 7 days</option></select>
+          <select id="history"><option value="off" data-ja="その場だけ · 履歴なし">Live only · No history</option><option value="on" data-ja="履歴あり · 同期は直近30日・最大1000件">With history · Syncs up to 1,000 posts from the last 30 days</option></select>
           <button class="primary" type="submit" disabled data-ja="作成して入室">Create and enter</button>
         </form>
         <p class="muted" data-pages-only data-ja="作成した部屋はこのブラウザーだけで改名・閉鎖できます。サイトデータを消すと管理鍵も失われます。">Only this browser can rename or close a room you create here. Clearing site data also removes its management key.</p>
@@ -254,8 +254,8 @@
       <p id="room-policy" class="muted"></p>
       <button type="button" id="current-room-prefs" aria-haspopup="dialog" data-ja="自分用の表示設定">My display settings</button>
       <p id="live-exit-note" class="muted" hidden>
-        <span data-pages-only data-ja="同じ縁側で部屋を移っても、入室中に届いた発言はメモリーに残ります（最近の16部屋、各7日・200件まで）。不在中は受信せず、縁側の切断・切り替え・再読み込みで消えます。">Posts received while you are in a room stay in memory when you visit other rooms on this veranda (the last 16 rooms, up to 7 days and 200 posts each). You receive nothing while away. Disconnecting, switching verandas, or reloading clears these posts.</span>
-        <span data-native-only data-ja="入室中の発言は engawa を終了するまでメモリーに残ります（最近の16部屋、各7日・200件まで）。不在中は受信せず、端末に保存しません。">Posts received while you are in a room stay in memory until engawa stops (the last 16 rooms, up to 7 days and 200 posts each). You receive nothing while away, and posts are not saved to disk.</span>
+        <span data-pages-only data-ja="同じ縁側で部屋を移っても、入室中に届いた発言はメモリーに残ります（最近の16部屋、各30日・1000件まで）。不在中は受信せず、縁側の切断・切り替え・再読み込みで消えます。">Posts received while you are in a room stay in memory when you visit other rooms on this veranda (the last 16 rooms, up to 30 days and 1,000 posts each). You receive nothing while away. Disconnecting, switching verandas, or reloading clears these posts.</span>
+        <span data-native-only data-ja="入室中の発言は engawa を終了するまでメモリーに残ります（最近の16部屋、各30日・1000件まで）。不在中は受信せず、端末に保存しません。">Posts received while you are in a room stay in memory until engawa stops (the last 16 rooms, up to 30 days and 1,000 posts each). You receive nothing while away, and posts are not saved to disk.</span>
       </p>
       <button id="share-room" type="button" hidden data-ja="この部屋の招待リンクをコピー">Copy room invitation</button>
       <input id="room-link" aria-label="Room invitation link" data-ja-aria-label="部屋の招待リンク" readonly spellcheck="false" hidden>
