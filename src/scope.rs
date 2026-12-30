@@ -361,7 +361,7 @@ mod tests {
         for packet in [
             Packet::Hello,
             Packet::Item(post),
-            Packet::Offer(vec![(id.clone(), false)]),
+            Packet::Offer(vec![(id.clone(), false, 1000)]),
             Packet::Need(vec![(id, true)]),
             Packet::Item(dead),
         ] {

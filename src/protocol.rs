@@ -7,9 +7,13 @@ use icu_properties::props::{DefaultIgnorableCodePoint, GeneralCategory};
 use icu_properties::{CodePointMapData, CodePointSetData};
 use serde::{Deserialize, Serialize};
 
-pub(crate) const WEEK: i64 = 7 * 24 * 60 * 60 * 1000;
+pub(crate) const DAY: i64 = 24 * 60 * 60 * 1000;
+/// How long a post stays eligible for sync, withdrawal, and rate accounting.
+/// browser/src/storage.js repeats this as `syncDays`.
+pub(crate) const WINDOW: i64 = 30 * DAY;
 pub(crate) const SKEW: i64 = 60_000;
-pub(crate) const POSTS: usize = 200;
+/// Newest posts per room that peers exchange within the window.
+pub(crate) const POSTS: usize = 1000;
 pub(crate) const FRAME: usize = 3600;
 pub(crate) const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
 pub(crate) const MAX_BLOB_CACHE_BYTES: usize = 256 * 1024 * 1024;
@@ -173,6 +177,10 @@ pub(crate) fn is_hex(s: &str, len: usize) -> bool {
     s.len() == len
         && s.bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+pub(crate) fn valid_page(keys: &[(String, bool)]) -> bool {
+    keys.len() <= PAGE && keys.iter().all(|(id, _)| is_hex(id, 64))
 }
 
 pub(crate) const TRIP_ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
@@ -978,8 +986,10 @@ impl Record {
 pub(crate) enum Packet {
     Item(Record),
     Hello,
-    Offer(Vec<(String, bool)>),
+    Offer(Vec<crate::reconcile::Listed>),
     Need(Vec<(String, bool)>),
+    Digest(crate::reconcile::Digest),
+    Listing(crate::reconcile::Listing),
     Profile(crate::profile::Update),
     ProfileOffer(Vec<crate::profile::Entry>),
     ProfileNeed(Vec<crate::profile::Entry>),

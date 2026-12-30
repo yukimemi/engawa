@@ -275,9 +275,9 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("config.toml");
         for (settings, days, posts) in [
-            ("", 7, 200),
-            ("days=30", 30, 200),
-            ("posts=1000", 7, 1000),
+            ("", 30, 1000),
+            ("days=7", 7, 1000),
+            ("posts=200", 30, 200),
             ("days=365\nposts=5000", 365, 5000),
         ] {
             std::fs::write(&path, format!("[history]\n{settings}"))?;

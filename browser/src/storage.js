@@ -62,13 +62,14 @@ function prefix(parts) {
   return IDBKeyRange.bound(parts, [...parts, []]);
 }
 
-function erase(index, range, on, done) {
+function erase(index, range, on, done, postsOnly = false) {
   const store = index.objectStore;
   const attachments = store.name === 'records'
     ? ['blobs', 'thumbnails'].map(name => store.transaction.objectStore(name))
     : ['blobs', 'thumbnails'].includes(store.name) ? [store] : [];
-  on(index.openKeyCursor(range), cursor => {
+  on(postsOnly ? index.openCursor(range) : index.openKeyCursor(range), cursor => {
     if (!cursor) return done();
+    if (postsOnly && cursor.value.dead) return cursor.continue();
     if (!attachments.includes(store)) store.delete(cursor.primaryKey);
     const remove = i => {
       if (i === attachments.length) return cursor.continue();
@@ -102,10 +103,11 @@ async function transaction(stores, work, mode = 'readwrite') {
 
 const policyKey = ['history'];
 const day = 86400000;
+const syncDays = 30; // WINDOW in src/protocol.rs.
 
 function readPolicy(keys, on, next) {
   on(keys.get(policyKey), saved => {
-    const policy = saved === undefined ? {days: 7, posts: 200} : saved;
+    const policy = saved === undefined ? {days: syncDays, posts: 1000} : saved;
     if (!Number.isInteger(policy?.days) || policy.days < 7 || policy.days > 365 ||
         !Number.isInteger(policy.posts) || policy.posts < 200 || policy.posts > 5000) {
       throw storageFailure('InvalidHistory');
@@ -121,17 +123,23 @@ export function getHistory() {
 function sweep(tx, on, now, policy, work) {
   const records = tx.objectStore('records');
   const floors = tx.objectStore('floors');
-  erase(records.index('stamp'), IDBKeyRange.upperBound(now - day * policy.days), on, () => {
-    erase(floors.index('stamp'), IDBKeyRange.upperBound(now - 7 * day), on, () => {
-      sweepBudget(tx, on, now, () => {
-        work(tx.objectStore('keys'), records, floors);
-      });
+  const stamps = records.index('stamp');
+  const oldest = now - day * policy.days, synced = now - day * syncDays;
+  const rest = () => erase(floors.index('stamp'), IDBKeyRange.upperBound(synced), on, () => {
+    sweepBudget(tx, on, now, () => {
+      work(tx.objectStore('keys'), records, floors);
     });
+  });
+  // Withdrawals outlive a shorter archive. Without them, extending it again would
+  // let peers that missed a withdrawal bring the post back.
+  erase(stamps, IDBKeyRange.upperBound(Math.min(oldest, synced)), on, () => {
+    if (oldest <= synced) return rest();
+    erase(stamps, IDBKeyRange.bound(synced, oldest, true), on, rest, true);
   });
 }
 
 // Room revisions cover all durable changes in the same transaction. A second tab
-// must not serve a withdrawn body or leak a post pushed outside the newest 200.
+// must not serve a withdrawn body or leak a post pushed outside the sync window.
 function readRevision(keys, room, on, next) {
   const key = ['revision', room];
   on(keys.get(key), value => next(value ?? 0, key));
@@ -483,8 +491,8 @@ function encodeFloor(floor) {
 }
 
 function pruneWithdrawals(records, room, on, now, policy, done) {
-  if (policy.days === 7) return done(); // Already removed by the global age sweep.
-  const expired = IDBKeyRange.bound([room, 1], [room, 1, now - 7 * day, []]);
+  if (policy.days <= syncDays) return done(); // Already removed by the global age sweep.
+  const expired = IDBKeyRange.bound([room, 1], [room, 1, now - syncDays * day, []]);
   erase(records.index('rank'), expired, on, done);
 }
 
@@ -513,7 +521,7 @@ export function existingRooms(rooms, now) {
     const floors = tx.objectStore('floors');
     readPolicy(keys, on, policy => {
       const postCutoff = now - day * policy.days;
-      const receiptCutoff = now - 7 * day;
+      const receiptCutoff = now - syncDays * day;
       const found = [];
       let pending = ids.length;
       const done = () => { if (--pending === 0) finish(found); };
@@ -587,7 +595,7 @@ function sweepBudget(tx, on, now, next) {
   const store = tx.objectStore('budget'), keys = tx.objectStore('keys');
   const expired = new Map();
   let total = 0;
-  on(store.index('through').openKeyCursor(IDBKeyRange.upperBound(now - 7 * day)), cursor => {
+  on(store.index('through').openKeyCursor(IDBKeyRange.upperBound(now - syncDays * day)), cursor => {
     if (cursor) {
       const [room] = cursor.primaryKey;
       expired.set(room, (expired.get(room) ?? 0) + 1);
@@ -643,7 +651,8 @@ function admit(keys, on, room, author, id, stamp, policy, done) {
   const group = [room, long, author], burst = [...group, Math.floor(stamp / shortMs)];
   const mark = [...burst, id], sizeKey = roomSizeKey(room);
   on(budget.getKey(mark), existing => {
-    if (existing !== undefined) return done('duplicate');
+    // Already counted. A trimmed post may return to a slot that a withdrawal freed.
+    if (existing !== undefined) return done();
     on(keys.get(['legacy-budget-floor', room]), floor => {
       if (long <= floor) return done('profile-full');
       on(budget.count(prefix(burst)), shortCount => {
@@ -685,7 +694,7 @@ export async function putRecord(scope, room, id, wire, withdrawn, now, limits, d
         let modified = false;
         const result = (bound, kept, withdrawal = null) =>
           finish({ floor: encodeFloor(bound), kept, withdrawal }, modified);
-        if (stamp <= now - 7 * day) {
+        if (stamp <= now - syncDays * day) {
           return result(floor, false);
         }
         on(records.get([room, id]), previous => {
@@ -723,7 +732,6 @@ export async function putRecord(scope, room, id, wire, withdrawn, now, limits, d
             if (row?.rules.blocked.includes(author)) return reject('blocked');
             if (previous) return store();
             admit(keys, on, room, author, id, stamp, policyLimits, mark => {
-              if (mark === 'duplicate') return result(floor, false);
               if (typeof mark === 'string') reject(mark); else store(mark);
             });
           });
@@ -810,7 +818,8 @@ function withBlobRecord(tx, on, scope, room, id, now, sharing, posts, skew, done
     on(keys.get(['managed', scope, room]), managed => {
       if (managed && JSON.parse(managed).room.owner?.closed) return done(null);
       readPolicy(keys, on, policy => on(records.get([room, id]), row => {
-        if (!row || row.dead || row.stamp <= now - day * (sharing ? 7 : policy.days) || row.stamp > now + skew)
+        const days = sharing ? Math.min(syncDays, policy.days) : policy.days;
+        if (!row || row.dead || row.stamp <= now - day * days || row.stamp > now + skew)
           return done(null);
         const {author, body} = JSON.parse(row.wire);
         if (!body.message?.rich?.image) return done(null);

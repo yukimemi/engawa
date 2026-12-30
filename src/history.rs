@@ -1,8 +1,8 @@
 use serde::{Deserialize, Serialize};
 
-use crate::protocol::{POSTS, WEEK};
+use crate::protocol::{DAY, POSTS, WINDOW};
 
-/// This device's archive for retained rooms, never the size of the wire window.
+/// This device's archive for retained rooms. Peers exchange the part within the wire window.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct History {
@@ -13,7 +13,7 @@ pub(crate) struct History {
 impl Default for History {
     fn default() -> Self {
         Self {
-            days: 7,
+            days: WINDOW / DAY,
             posts: POSTS,
         }
     }
@@ -21,11 +21,20 @@ impl Default for History {
 
 impl History {
     pub fn valid(self) -> bool {
-        (7..=365).contains(&self.days) && (POSTS..=5000).contains(&self.posts)
+        (7..=365).contains(&self.days) && (200..=5000).contains(&self.posts)
     }
 
     pub fn age_ms(self) -> i64 {
-        self.days * (WEEK / 7)
+        self.days * DAY
+    }
+
+    /// Age limit for exchanging records: the wire window, or a shorter local archive.
+    pub fn sync_ms(self) -> i64 {
+        self.age_ms().min(WINDOW)
+    }
+
+    pub fn sync_posts(self) -> usize {
+        self.posts.min(POSTS)
     }
 }
 

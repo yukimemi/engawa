@@ -181,7 +181,7 @@ impl Model {
         let age = if joined.room.history {
             self.history.age_ms()
         } else {
-            WEEK
+            WINDOW
         };
         let mut messages: Vec<_> = joined
             .visible

@@ -206,7 +206,12 @@ impl Model {
             unavailable
         );
         policy::sync(&policy_tx, joined, &mut self.watchers)?;
-        let cutoff = now() - if durable { self.history.age_ms() } else { WEEK };
+        let cutoff = now()
+            - if durable {
+                self.history.age_ms()
+            } else {
+                WINDOW
+            };
         let live_tx = (!durable)
             .then(|| self.volatile.transaction())
             .transpose()?;
@@ -294,19 +299,19 @@ impl Model {
             return Ok(None);
         }
         let (db, cutoff) = if room.history {
-            (&*tx, time - self.history.age_ms().min(WEEK))
+            (&*tx, time - self.history.sync_ms())
         } else {
             if !self.joined.as_ref().is_some_and(|j| j.room.id == key.room) {
                 return Ok(None);
             }
-            (&self.volatile, time - WEEK)
+            (&self.volatile, time - WINDOW)
         };
         let Some(item) = record(db, &key.room, &key.post, cutoff)? else {
             return Ok(None);
         };
         if room.history {
-            let floor = transfer_floor(db, &key.room, time)?;
-            if (item.stamp, key.post.as_str()) < (floor.0, floor.1.as_str()) {
+            let floor = transfer_floor(db, &key.room, time, self.history)?;
+            if floor.is_some_and(|(stamp, id)| (item.stamp, &key.post) < (stamp, &id)) {
                 return Ok(None);
             }
         }
