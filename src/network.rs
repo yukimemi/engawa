@@ -410,7 +410,7 @@ pub async fn run(
                     Err(e) => {
                         eprintln!("engawa: veranda unavailable: {e:#}");
                         let status = if public {
-                            language.text("DHT discovery is unavailable. Public peer discovery and invitations are still available.", "DHT探索を利用できません（公開ピア探索と招待で参加できます）").into()
+                            language.text("DHT discovery is unavailable. The public veranda's participant search and invitations still work.", "DHT探索を利用できません（公開の縁側の参加者検索と招待は使えます）").into()
                         } else {
                             language.text("Cannot connect to the private veranda. You can still join by invitation.", "非公開の縁側に接続できません（招待で参加できます）").into()
                         };
