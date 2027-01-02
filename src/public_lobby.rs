@@ -57,16 +57,16 @@ pub(crate) fn status(joined: bool, available: Option<bool>) -> &'static str {
 pub(crate) fn status_pair(joined: bool, available: Option<bool>) -> (&'static str, &'static str) {
     match (joined, available) {
         (true, Some(false)) => (
-            "Connected to the public veranda. Public peer discovery is unavailable; retrying.",
-            "公開の縁側に接続中（公開ピア探索は利用できません。再試行中）",
+            "Connected to the public veranda. You can chat, but the search for new participants is paused; retrying.",
+            "公開の縁側に接続中（会話はできます。新しい参加者の検索は一時停止中、再試行しています）",
         ),
         (true, _) => (
             "Connected to the public veranda.",
             "公開の縁側に接続しました",
         ),
         (false, Some(false)) => (
-            "No peers connected. Public peer discovery is unavailable; retrying. You can still join by invitation.",
-            "接続中のピアはいません。公開ピア探索は利用できません。再試行中です（招待で参加できます）",
+            "No peers connected. The search for new participants is paused; retrying. You can still join by invitation.",
+            "接続中のピアはいません。新しい参加者の検索は一時停止中で、再試行しています（招待で参加できます）",
         ),
         (false, _) => (
             "No peers connected. Waiting for other participants.",

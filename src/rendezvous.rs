@@ -34,9 +34,17 @@ pub(crate) enum Update {
 
 #[cfg(not(feature = "rendezvous-test"))]
 fn relay_urls() -> Vec<NostrUrl> {
-    ["wss://relay.damus.io", "wss://nos.lol"]
-        .map(|s| NostrUrl::parse(s).expect("fixed Nostr relay URL"))
-        .into()
+    // Independently operated; one working relay is enough to meet. Keep the existing
+    // entries when adding more so peers on older releases still share a meeting point.
+    [
+        "wss://relay.damus.io",
+        "wss://nos.lol",
+        "wss://relay.primal.net",
+        "wss://offchain.pub",
+        "wss://yabu.me",
+    ]
+    .map(|s| NostrUrl::parse(s).expect("fixed Nostr relay URL"))
+    .into()
 }
 
 #[cfg(feature = "rendezvous-test")]
